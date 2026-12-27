@@ -782,4 +782,13 @@ class AutoMixDecisionTest {
         assertFalse(autoMixPreRollShouldReset(incomingPreRollStarted = true, nowElapsedMs = 2_000L, preRollStartedElapsedMs = 1_000L, currentPositionMs = 19_800L, outgoingStartMs = 20_000L))
         assertFalse(autoMixPreRollShouldReset(incomingPreRollStarted = false, nowElapsedMs = 20_000L, preRollStartedElapsedMs = 1_000L, currentPositionMs = 10_000L, outgoingStartMs = 20_000L))
     }
+
+    @Test
+    fun outgoingBoundaryGuardReplacesPauseAtEndWithoutPausing() {
+        assertFalse(autoMixOutgoingReachedBoundary(outgoingPositionMs = 190_000L, observedDurationMs = 200_000L, playbackState = Player.STATE_READY))
+        // Within 150ms of asset EOF: finish overlap right away, without Media3 pausing the deck.
+        assertTrue(autoMixOutgoingReachedBoundary(outgoingPositionMs = 199_860L, observedDurationMs = 200_000L, playbackState = Player.STATE_READY))
+        assertTrue(autoMixOutgoingReachedBoundary(outgoingPositionMs = 0L, observedDurationMs = 0L, playbackState = Player.STATE_ENDED))
+        assertFalse(autoMixOutgoingReachedBoundary(outgoingPositionMs = 199_900L, observedDurationMs = C.TIME_UNSET, playbackState = Player.STATE_READY))
+    }
 }

@@ -488,7 +488,7 @@ class AutoMixController internal constructor(
         retryJob?.cancel()
         player.removeListener(this)
         deckListeners.forEach { (deck, listener) -> deck.removeListener(listener) }
-        activeTransition?.outgoingDeck?.setPauseAtEndOfMediaItems(false)
+        activeTransition?.outgoingDeck?.let { if (it.pauseAtEndOfMediaItems) it.setPauseAtEndOfMediaItems(false) }
         activeTransition = null
         _status.value = AutoMixStatus()
         _mixTracks.value = null
@@ -748,7 +748,7 @@ class AutoMixController internal constructor(
         val items = List(player.mediaItemCount, player::getMediaItemAt)
         standby.stop()
         standby.clearMediaItems()
-        standby.setPauseAtEndOfMediaItems(false)
+        if (standby.pauseAtEndOfMediaItems) standby.setPauseAtEndOfMediaItems(false)
         standby.playWhenReady = false
         standby.volume = 0f
         // Tempo rates flow through AutoMixEffectState (pitchRateLane/pitchFallbackRate) directly
@@ -1517,7 +1517,7 @@ class AutoMixController internal constructor(
             standby.playWhenReady = false
             standby.volume = 0f
             standby.playbackParameters = PlaybackParameters.DEFAULT
-            standby.setPauseAtEndOfMediaItems(false)
+            if (standby.pauseAtEndOfMediaItems) standby.setPauseAtEndOfMediaItems(false)
         }
     }
 
@@ -1700,7 +1700,7 @@ class AutoMixController internal constructor(
             autoMixSmart?.getOrNull(outgoingSlot)?.clear()
         }
         autoMixSmart?.getOrNull(incomingSlot)?.clear()
-        outgoing.setPauseAtEndOfMediaItems(true)
+        if (outgoing.pauseAtEndOfMediaItems) outgoing.setPauseAtEndOfMediaItems(false)
         outgoing.volume = 1f
         outgoing.playbackParameters = PlaybackParameters.DEFAULT
         // A BeatMatched DSP27 recipe bakes RECEIVE_MIXER out_gain into the PCM (starting at 0 for
@@ -1955,7 +1955,7 @@ class AutoMixController internal constructor(
             oldActiveMediaId = oldActive.currentMediaItem?.mediaId,
             outgoingMediaId = transition.outgoingMediaId,
         )
-        transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
+        if (transition.outgoingDeck.pauseAtEndOfMediaItems) transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
         if (smartTail) {
             // SmartPcm (KotlinSmartPcm) emits its 5-6 s reverb tail after the outgoing PCM ends.
             // Critical: trim all queue items after the outgoing item AND set repeatMode OFF so
@@ -1969,7 +1969,7 @@ class AutoMixController internal constructor(
                 currentItemMatchesOutgoing = oldActive.currentMediaItem?.mediaId == transition.outgoingMediaId,
             )?.let { (from, to) -> oldActive.removeMediaItems(from, to) }
             oldActive.repeatMode = Player.REPEAT_MODE_OFF
-            oldActive.setPauseAtEndOfMediaItems(false)
+            if (oldActive.pauseAtEndOfMediaItems) oldActive.setPauseAtEndOfMediaItems(false)
             oldActive.playWhenReady = wantsPlayback
             oldActive.volume = 1f
             smartTailDeck = oldActive
@@ -2006,7 +2006,7 @@ class AutoMixController internal constructor(
         oldActive.playWhenReady = false
         oldActive.volume = 0f
         oldActive.playbackParameters = PlaybackParameters.DEFAULT
-        oldActive.setPauseAtEndOfMediaItems(false)
+        if (oldActive.pauseAtEndOfMediaItems) oldActive.setPauseAtEndOfMediaItems(false)
         clearPreparedState(resetRetry = true)
         prepareNext(force = true)
         // A transition completes via promoteStandby, where onMediaItemTransition returns early:
@@ -2031,11 +2031,21 @@ class AutoMixController internal constructor(
             if (tail.playbackParameters != PlaybackParameters.DEFAULT) {
                 tail.playbackParameters = PlaybackParameters.DEFAULT
             }
-            tail.setPauseAtEndOfMediaItems(false)
+            if (tail.pauseAtEndOfMediaItems) tail.setPauseAtEndOfMediaItems(false)
         }
     }
 
-    private fun cancelTransition(prepareAfterCancel: Boolean, smoothRecovery: Boolean = false) {
+    private fun cancelTransition(
+        prepareAfterCancel: Boolean,
+        smoothRecovery: Boolean = false,
+        reason: String = "unspecified",
+    ) {
+        if (activeTransition != null || smartTailDeck != null) {
+            Timber.tag(TAG).i(
+                "transition cancel: reason=" + reason + " smooth=" + smoothRecovery + " prep=" + prepareAfterCancel +
+                    " activePos=" + player.currentPosition + " playing=" + player.isPlaying + " pwr=" + player.playWhenReady,
+            )
+        }
         endPauseRecovery.cancel()
         stopRecovery()
         stopSmartTailDeck()
@@ -2069,7 +2079,7 @@ class AutoMixController internal constructor(
             // Retain the last progress while the indicator fades out.
             _status.value = _status.value.copy(active = false, styleName = null)
             _mixTracks.value = null
-            transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
+            if (transition.outgoingDeck.pauseAtEndOfMediaItems) transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
             transition.incomingDeck.playWhenReady = false
         }
         clearStandby(resetRetry = false)
@@ -2149,7 +2159,7 @@ class AutoMixController internal constructor(
         standby.playWhenReady = false
         standby.volume = 0f
         standby.playbackParameters = PlaybackParameters.DEFAULT
-        standby.setPauseAtEndOfMediaItems(false)
+        if (standby.pauseAtEndOfMediaItems) standby.setPauseAtEndOfMediaItems(false)
         preparedPreRollSongMs = 0L
         preparedPreRollWallMs = 0L
         incomingPreRollStarted = false
@@ -2549,6 +2559,22 @@ internal fun autoMixPreRollShouldReset(
     if (!incomingPreRollStarted) return false
     if (preRollStartedElapsedMs > 0L && nowElapsedMs - preRollStartedElapsedMs > timeoutMs) return true
     return currentPositionMs < outgoingStartMs - 2_500L
+}
+
+/**
+ * Controller-managed overlap boundary: finish before the outgoing asset reaches EOF instead of
+ * arming Media3's setPauseAtEndOfMediaItems (whose cross-thread stream-final/seek/pause side
+ * effects caused probabilistic stalls and pauses at transition start).
+ */
+internal fun autoMixOutgoingReachedBoundary(
+    outgoingPositionMs: Long,
+    observedDurationMs: Long,
+    playbackState: Int,
+): Boolean {
+    if (playbackState == Player.STATE_ENDED) return true
+    return observedDurationMs > 0L &&
+        observedDurationMs != C.TIME_UNSET &&
+        outgoingPositionMs >= observedDurationMs - 150L
 }
 
 internal fun autoMixShouldBeginTransition(
