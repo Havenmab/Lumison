@@ -30,7 +30,7 @@ import org.junit.Test
  * 26B131 target (And-Mix 0.6.0-beta33 / beta34, TahoeDsp27):
  *  - 15/16 AUX_DELAY chain: delay time (dynamic_beat_length / beat_length), feedback, LP, send,
  *    dry/wet, player_gain, target clamp ranges, smoothed fractional read and clamped feedback;
- *  - 17/18/19/20 REMIX_FX: repeater (rate table, capture carry-over, 2 ms loop-wrap splice),
+ *  - 17/18/19/20 REMIX_FX: repeater (rate table, capture carry-over, headIdx loop-wrap splice),
  *    gater/flanger LFO always-advance on REMIX lanes, reverb parameters, incoming inert lanes;
  *  - target BPM clamp 30..260 and truncating rate-index cast.
  *
@@ -216,8 +216,7 @@ class StyleEffectsParityTest {
     @Test
     fun auxDelayDspUsesFractionalSmoothedReadAndTargetClamps() {
         val sampleRate = 48_000
-        val alpha = 1.0 - kotlin.math.exp(-2.0 * kotlin.math.PI * 20_000.0 / sampleRate)
-        // Target readFrac at 480.5 samples half-lands on frames 480 and 481.
+        // Target readFrac at 480.5 samples half-lands on frames 480 and 481 (raw tap wet per G7).
         val fractional = AutoMixEffectDsp()
         fractional.configure(sampleRate, 1)
         fractional.apply(
@@ -233,8 +232,8 @@ class StyleEffectsParityTest {
         )
         val out = FloatArray(700) { index -> fractional.process(if (index == 0) 1f else 0f, 0) }
         assertEquals(0.0, out[0].toDouble(), 1e-6)
-        assertEquals("fractional echo at 480", 0.5 * alpha, out[480].toDouble(), 0.08)
-        assertEquals("fractional echo at 481", 0.5 * alpha + (0.5 - 0.5 * alpha) * alpha, out[481].toDouble(), 0.08)
+        assertEquals("raw-tap fractional echo at 480", 0.5, out[480].toDouble(), 1e-5)
+        assertEquals("raw-tap fractional echo at 481", 0.5, out[481].toDouble(), 1e-5)
 
         // Target per-sample smoothing: auxDelayTimeSmoothed += (target - smoothed) * 0.002, snapped
         // on the first frame; a 480 -> 960 sample step must move the echo earlier than frame 3360.
@@ -287,13 +286,14 @@ class StyleEffectsParityTest {
     }
 
     @Test
-    fun repeaterCarriesLoopStateAndAppliesTwoMillisecondSplice() {
+    fun repeaterCarriesLoopStateAndAppliesHeadIdxSplice() {
         val sampleRate = 48_000
         val base = AutoMixEffectSettings(
             repeaterOn = true, repeaterRate = 3f, repeaterMix = 1f, beatsPerMinute = 120f,
         )
         // Rate 3 -> REPEATER_BEATS[3] = 1 beat = 24 000 frames. Capture an impulse at loop position
-        // 0; the 2 ms raised-cosine splice uses xfade = min(loopLen/4, sr*.002) = 96.
+        // 0 and zeros elsewhere; xfade = min(loopLen/4, sr*.002) = 96. Beta44 G4 mixes toward
+        // buffer[headIdx] (headIdx = 96 - remain), NOT buffer[0]: buffer[48] and buffer[95] are 0.
         val dsp = AutoMixEffectDsp()
         dsp.configure(sampleRate, 1)
         dsp.apply(base)
@@ -302,8 +302,9 @@ class StyleEffectsParityTest {
         }
         assertEquals("captured impulse replays at loop start", 1.0, out[24_000].toDouble(), 1e-3)
         assertEquals("no splice before the last 96 samples", 0.0, out[47_904].toDouble(), 1e-5)
-        assertEquals("remain=48 -> splice weight .5", 0.5, out[47_952].toDouble(), 0.03)
-        assertEquals("remain=1 -> ~1.0 of loop start", 1.0, out[47_999].toDouble(), 0.02)
+        assertEquals("remain=48 blends toward zero buffer[48]", 0.0, out[47_952].toDouble(), 1e-4)
+        assertEquals("remain=1 blends toward zero buffer[95]", 0.0, out[47_999].toDouble(), 1e-4)
+        assertEquals("loop head impulse still replays cleanly on next wrap", 1.0, out[48_000].toDouble(), 1e-3)
 
         // Rate change while active carries capture/loop position: capture an impulse at position
         // 1000 of a 24 000-frame loop, play it once, shrink the loop to rate 4 (12 000 frames) at

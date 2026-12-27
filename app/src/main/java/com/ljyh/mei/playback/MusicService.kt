@@ -443,7 +443,7 @@ class MusicService : MediaLibraryService(),
                     )
                     // Spatial effect (system Spatializer/Dolby) only for actual Atmos formats:
                     // E-AC-3 JOC (or E-AC-3) is spatialized, stereo AAC/lossless gets NEVER.
-                    player.setDeckSpatialized(index, isAtmosSpatialMime(format.sampleMimeType))
+                    player.setDeckSpatialized(index, isAtmosSpatialFormat(format.sampleMimeType, format.codecs, format.channelCount))
                 }
 
                 override fun onAudioTrackInitialized(
@@ -455,6 +455,12 @@ class MusicService : MediaLibraryService(),
                         index, audioTrackConfig.sampleRate, audioTrackConfig.encoding,
                         audioTrackConfig.channelConfig, audioTrackConfig.bufferSize, audioTrackConfig.offload,
                     )
+                    if (::autoMixController.isInitialized) {
+                        val pcmChannels = Integer.bitCount(audioTrackConfig.channelConfig)
+                        autoMixController.onDeckAudioTrackOutput(
+                            index, pcmChannels, audioTrackConfig.sampleRate,
+                        )
+                    }
                 }
             })
         }

@@ -19,8 +19,9 @@ import org.junit.Test
  * - every block clamps minDelay .0001..1 (default .008), maxDelay min+.001..1 (default .05),
  *   randomize = fx_reverb_randomize_reflections >= 0.5 with fixed seed 1 (raw 333 is not a seed),
  *   low/high decay .1..20 (default 1/.5), wet 0..100 (default 0), gain -24..24 dB (default 0);
- * - the signal path is wet-only: AppleReverb2 output (already mixed by wetPercent) -> HP2 10 Hz
- *   -> LP2 22 kHz -> outer wetGain, with NO Smart wet-recovery and NO extra dry add.
+ * - the signal path is wet-only: AppleReverb2 output (already mixed by wetPercent) -> active
+ *   HP2 (bypassed at default 10 Hz per beta44 G8) -> active LP2 22 kHz (< sr*0.4995) -> outer
+ *   wetGain, with NO Smart wet-recovery and NO extra dry add.
  */
 class AuxReverbRoutingTest {
     private val rate = 48_000
@@ -49,8 +50,11 @@ class AuxReverbRoutingTest {
         return lengths
     }
 
-    /** The target HP2 (10 Hz) -> LP2 (22 kHz) wet-branch filter pair, one channel. */
-    private class FilterChain(rate: Double) {
+    /**
+     * Core27 AUX wet-branch filter reference (LP2 22 kHz always active at 48 kHz; HP2 10 Hz
+     * included only when [includeHp2] is true, since beta44 G8 bypasses default 10 Hz HP2).
+     */
+    private class FilterChain(rate: Double, private val includeHp2: Boolean = false) {
         private val hp = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.HIGHPASS, 10f, 0f, rate)
         private val lp = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.LOWPASS, 22000f, 0f, rate)
         private val hpIn = DoubleArray(2)
@@ -61,10 +65,15 @@ class AuxReverbRoutingTest {
         private val output = FloatArray(1)
 
         fun process(value: Float): Float {
-            input[0] = value
-            AutoMixStyle8Filter.process(1, input, 1, output, 1, hp, hpIn, hpOut)
-            AutoMixStyle8Filter.process(1, output, 1, input, 1, lp, lpIn, lpOut)
-            return input[0]
+            var v = value
+            if (includeHp2) {
+                input[0] = v
+                AutoMixStyle8Filter.process(1, input, 1, output, 1, hp, hpIn, hpOut)
+                v = output[0]
+            }
+            input[0] = v
+            AutoMixStyle8Filter.process(1, input, 1, output, 1, lp, lpIn, lpOut)
+            return output[0]
         }
     }
 
@@ -254,7 +263,7 @@ class AuxReverbRoutingTest {
     }
 
     @Test
-    fun auxWetOnlyMatchesAppleReverb2ThenHp2Lp2() {
+    fun auxWetOnlyMatchesAppleReverb2ThenLp2WithDefaultHp2Bypassed() {
         val settings = activeAux()
         val dsp = auxDsp(settings)
         val reverb = AutoMixReverb2(rate.toDouble(), clampRingWrite = true).also {
@@ -267,7 +276,7 @@ class AuxReverbRoutingTest {
             val input = if (index == 0) 1f else 0f
             val actual = dsp.process(input, 0)
             reverb.renderFrame(input, input, out, scratch)
-            // TahoeDsp27 L528-537: reverb output -> HP2 -> LP2 -> outer wetGain (dryGain 0 here).
+            // TahoeDsp27 G8: reverb output -> LP2 (HP2 default 10 Hz bypassed) -> wetGain (dryGain 0).
             val expected = filter.process(out[0]) * settings.wetGain
             assertEquals("wet-only AUX frame " + index, expected, actual, 1e-6f)
         }
@@ -333,8 +342,8 @@ class AuxReverbRoutingTest {
         dsp.apply(changed)
         // The reverb reconfigures on the first frame of the new block (target configureDelayLines
         // is called from the per-block update before rendering).
-        // configureDelayLines resets the reverb rings (tail dropped); the HP2/LP2 wet-branch
-        // filters are separate nodes and keep their state, so the reference keeps its chain too.
+        // configureDelayLines resets the reverb rings (tail dropped); the LP2 wet-branch
+        // filter is a separate node and keeps its state, so the reference keeps its chain too.
         referenceReverb = AutoMixReverb2(rate.toDouble(), clampRingWrite = true).also {
             it.initialize(0.02f, 0.08f, 1, 2f, 1f, 100f, 0f, randomize = true)
         }
@@ -353,7 +362,7 @@ class AuxReverbRoutingTest {
     @Test
     fun wetBranchRunsAtZeroWetGainSoReverbAndFilterHistoryAdvances() {
         // Styles 5/7/14/16/17 ramp fx_mixer_wet from 0. Target hasWetBranch runs the AUX_REVERB,
-        // HP2/LP2 and dry mix from the start; the output is dry-only while wetGain = 0, but the
+        // wet filters and dry mix from the start; output is dry-only while wetGain = 0, but the
         // reverb/filter history built during that time is audible when wetGain opens.
         val base = AutoMixEffectSettings(
             dryGain = 1f,
@@ -385,7 +394,7 @@ class AuxReverbRoutingTest {
             assertEquals("dry-only at wetGain 0 frame $index", input, history.process(input, 0), 1e-6f)
             assertEquals("control dry-only frame $index", input, noHistory.process(input, 0), 1e-6f)
             reverb.renderFrame(input, input, out, scratch)
-            filter.process(out[0]) // keeps the reference HP2/LP2 state in sync
+            filter.process(out[0]) // keeps the reference LP2 state in sync
         }
 
         // Open the wet gain: the history-advanced chain must equal the reference that processed
@@ -483,5 +492,40 @@ class AuxReverbRoutingTest {
         for (index in 3_000 until 5_000) {
             assertEquals("mix update frame $index", step(0f), dsp.process(0f, 0), 1e-6f)
         }
+    }
+
+    @Test
+    fun auxHp2StrictThresholdAndLp2SampleRateGate() {
+        val sample = AutoMixSmartReverbSample(
+            reverb = AutoMixSmartReverbDefaults(wetPercent = 0f, gainDb = 0f, lowDecay = 2f, highDecay = 1f),
+        )
+        // At 48 kHz: default HP2 (10.0 Hz) bypassed, LP2 (22 kHz < 23976) active -> DC passes at 0.5.
+        val stage48 = AutoMixSmartReverbReturn(48_000.0, clampRingWrite = true)
+        val refLp = FilterChain(48_000.0)
+        val out = FloatArray(2)
+        var lastDc = 0f
+        for (i in 0 until 4_800) {
+            stage48.processAuxFrame(sample, 0.5f, 0.5f, out)
+            assertEquals("LP2 reference at 48k frame $i", refLp.process(0.5f), out[0], 1e-5f)
+            lastDc = out[0]
+        }
+        assertEquals("default 10 Hz HP2 bypass preserves DC", 0.5f, lastDc, 1e-3f)
+
+        // At 32 kHz: sr*0.4995 = 15984 < 22000 -> LP2 also bypassed; wet=0 passthrough is bit-exact input.
+        val stage32 = AutoMixSmartReverbReturn(32_000.0, clampRingWrite = true)
+        for (i in 0 until 64) {
+            stage32.processAuxFrame(sample, 0.37f, -0.21f, out)
+            assertEquals(0.37f, out[0], 1e-5f)
+            assertEquals(-0.21f, out[1], 1e-5f)
+        }
+
+        // Strict HP2 rule: hp2Fc == 10.0 bypasses HP2 while hp2Fc = 20.0 enables it.
+        val hpOn = AutoMixSmartReverbReturn(48_000.0, clampRingWrite = true)
+        val hpRef = FilterChain(48_000.0, includeHp2 = true)
+        for (i in 0 until 9_600) {
+            hpOn.processAuxFrame(sample, 0.5f, 0.5f, out, hp2CutoffHz = 20.0)
+            assertEquals("HP2-enabled reference frame $i", hpRef.process(0.5f), out[0], 1e-5f)
+        }
+        assertTrue("HP2 enabled (20 Hz) attenuates 10 Hz-HP steady DC toward 0, got " + out[0], kotlin.math.abs(out[0]) < 0.02f)
     }
 }

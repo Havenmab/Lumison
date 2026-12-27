@@ -171,18 +171,31 @@ class AutoMixSmartReverbReturnTest {
         return out
     }
 
-    private fun referenceFilter(buffer: FloatArray, rate: Double): FloatArray {
+    /** Reference AUX wet filter chain honouring beta44 G8 active gates (HP2 > 10 Hz, LP2 < sr*0.4995). */
+    private fun referenceAuxFilter(
+        buffer: FloatArray,
+        rate: Double,
+        hp2CutoffHz: Double = 10.0,
+        lp2CutoffHz: Double = 22_000.0,
+    ): FloatArray {
         val hp = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.HIGHPASS, 10.0f, 0.0f, rate)
         val lp = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.LOWPASS, 22000.0f, 0.0f, rate)
-        val out = FloatArray(buffer.size)
-        AutoMixStyle8Filter.process(
-            buffer.size, buffer, 1, out, 1, hp, DoubleArray(2), DoubleArray(2),
-        )
-        val lpOut = FloatArray(buffer.size)
-        AutoMixStyle8Filter.process(
-            out.size, out, 1, lpOut, 1, lp, DoubleArray(2), DoubleArray(2),
-        )
-        return lpOut
+        var out = buffer
+        if (hp2CutoffHz > 10.0 && hp2CutoffHz < rate * 0.4995) {
+            val hpOut = FloatArray(buffer.size)
+            AutoMixStyle8Filter.process(
+                buffer.size, out, 1, hpOut, 1, hp, DoubleArray(2), DoubleArray(2),
+            )
+            out = hpOut
+        }
+        if (lp2CutoffHz > 0.0 && lp2CutoffHz < rate * 0.4995) {
+            val lpOut = FloatArray(out.size)
+            AutoMixStyle8Filter.process(
+                out.size, out, 1, lpOut, 1, lp, DoubleArray(2), DoubleArray(2),
+            )
+            out = lpOut
+        }
+        return out
     }
 
     @Test
@@ -307,11 +320,13 @@ class AutoMixSmartReverbReturnTest {
     }
 
     @Test
-    fun auxWetPathIsRawAppleReverb2ThenHp2Lp2WithoutRecoveryOrDryAdd() {
-        val rate = 8000.0
-        val frames = 512
-        val left = FloatArray(frames).also { it[0] = 1f }
-        val right = FloatArray(frames).also { it[0] = -0.5f }
+    fun auxWetPathIsAppleReverb2ThenActiveLp2WithDefaultHp2Bypassed() {
+        val rate = 48_000.0
+        val frames = 9_600
+        val left = FloatArray(frames) { i ->
+            (0.15 + 0.25 * sin(2.0 * Math.PI * 12.0 * i / rate) + 0.2 * sin(2.0 * Math.PI * 3_000.0 * i / rate)).toFloat()
+        }
+        val right = FloatArray(frames) { i -> (-0.1 + 0.2 * sin(2.0 * Math.PI * 17.0 * i / rate)).toFloat() }
         val sample = AutoMixSmartReverbSample(
             reverb = defaults.copy(
                 wetPercent = 50f, gainDb = 0f, lowDecay = 2f, highDecay = 1f,
@@ -332,8 +347,17 @@ class AutoMixSmartReverbReturnTest {
                 sample.reverb.wetPercent, sample.reverb.gainDb,
             )
         )
-        val expectedLeft = referenceFilter(rawLeft, rate)
-        val expectedRight = referenceFilter(rawRight, rate)
+        // Default HP2 = 10 Hz fails strict > 10 gate -> bypassed; LP2 22 kHz active at 48 kHz.
+        val expectedLeft = referenceAuxFilter(rawLeft, rate)
+        val expectedRight = referenceAuxFilter(rawRight, rate)
+        // Legacy HP2(10 Hz)+LP2 reference differs clearly on this DC/sub-20 Hz-containing signal.
+        val legacyHpLpLeft = referenceAuxFilter(rawLeft, rate, hp2CutoffHz = 20.0)
+        var maxVsLegacyDiff = 0.0
+        for (index in 0 until frames) {
+            val d = kotlin.math.abs(expectedLeft[index] - legacyHpLpLeft[index]).toDouble()
+            if (d > maxVsLegacyDiff) maxVsLegacyDiff = d
+        }
+        assertTrue("test signal must distinguish HP2 bypass from legacy 10 Hz HP: $maxVsLegacyDiff", maxVsLegacyDiff > 1e-3)
 
         val auxStage = AutoMixSmartReverbReturn(rate, clampRingWrite = true)
         val actualLeft = FloatArray(frames)
@@ -369,6 +393,47 @@ class AutoMixSmartReverbReturnTest {
     }
 
     @Test
+    fun auxLp2GateBypassesLp2AtLowSampleRatesWhileSmartStillUsesBothFilters() {
+        val rate = 8_000.0 // sr*0.4995 = 3996 < 22000 -> LP2 bypassed; HP2 10 Hz default also bypassed.
+        val frames = 1_024
+        val input = FloatArray(frames) { i -> (0.2 + 0.3 * sin(0.05 * i)).toFloat() }
+        val sample = AutoMixSmartReverbSample(
+            reverb = defaults.copy(wetPercent = 50f, gainDb = 0f),
+            returnGain = 1f,
+        )
+        val raw = AutoMixReverb2(rate, clampRingWrite = true)
+        val rawLeft = FloatArray(frames)
+        val rawRight = FloatArray(frames)
+        assertTrue(
+            raw.processDynamicBlock(
+                input, input, rawLeft, rawRight, frames,
+                sample.reverb.minimumDelay, sample.reverb.maximumDelay,
+                sample.reverb.randomize, sample.reverb.lowDecay, sample.reverb.highDecay,
+                sample.reverb.wetPercent, sample.reverb.gainDb,
+            )
+        )
+        val stage = AutoMixSmartReverbReturn(rate, clampRingWrite = true)
+        val outLeft = FloatArray(frames)
+        val outRight = FloatArray(frames)
+        assertTrue(stage.processAuxBlock(sample, input, input, outLeft, outRight, frames))
+        for (i in 0 until frames) {
+            assertEquals(rawLeft[i].toDouble(), outLeft[i].toDouble(), 1e-5)
+        }
+        // Smart path still applies HP2 10 Hz and LP2 22 kHz unconditionally (unchanged).
+        val smartInCopy = input.copyOf()
+        val (smartDryL, _) = stage.filterInput(smartInCopy, smartInCopy, frames)
+        val hpCoef = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.HIGHPASS, 10.0f, 0.0f, rate)
+        val lpCoef = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.LOWPASS, 22000.0f, 0.0f, rate)
+        val afterHp = FloatArray(frames)
+        AutoMixStyle8Filter.process(frames, input, 1, afterHp, 1, hpCoef, DoubleArray(2), DoubleArray(2))
+        val smartRefHpLp = FloatArray(frames)
+        AutoMixStyle8Filter.process(frames, afterHp, 1, smartRefHpLp, 1, lpCoef, DoubleArray(2), DoubleArray(2))
+        for (i in 0 until frames) {
+            assertEquals(smartRefHpLp[i].toDouble(), smartDryL[i].toDouble(), 1e-5)
+        }
+    }
+
+    @Test
     fun auxWetZeroIsFilteredInputWhileSmartReturnRecoversToZero() {
         val rate = 8000.0
         val wetZero = AutoMixSmartReverbSample(
@@ -381,10 +446,11 @@ class AutoMixSmartReverbReturnTest {
         val aux = AutoMixSmartReverbReturn(rate, clampRingWrite = true)
         val auxOut = FloatArray(2)
         aux.processAuxFrame(wetZero, 1f, 1f, auxOut)
-        // AppleReverb2 at wet 0 outputs its dry input; AUX then HP2/LP2 filters it.
-        // There is no wet recovery, so this is not zero.
-        assertTrue("AUX wet=0 must emit filtered input", abs(auxOut[0]) > 1e-3f)
-        assertTrue("AUX wet=0 right channel", abs(auxOut[1]) > 1e-3f)
+        // AppleReverb2 at wet 0 outputs its dry input; at 8 kHz both default HP2 (10 Hz) and
+        // LP2 (22000 >= 8000*0.4995) are bypassed, so AUX emits the input unchanged. There is no
+        // wet recovery, so unlike Smart below it is 1.0 rather than zero.
+        assertEquals(1.0f, auxOut[0], 1e-5f)
+        assertEquals(1.0f, auxOut[1], 1e-5f)
 
         val smart = AutoMixSmartReverbReturn(rate)
         val smartOut = FloatArray(2)

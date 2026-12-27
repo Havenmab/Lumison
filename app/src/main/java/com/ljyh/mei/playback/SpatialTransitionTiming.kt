@@ -135,31 +135,28 @@ class SpatialTimeMap private constructor(
 }
 
 /**
- * Conservative timeDrift threshold (ms) selected from the field's semantics: observed close
- * matches report ~15 ms drift, so 25 ms admits genuine close matches while rejecting larger
- * clock/alignment drift. Also checks finiteness and magnitude (abs(drift) <= threshold).
+ * High-confidence timeDrift threshold (ms) pinned to Apple's binary constant 0x3fa47ae147ae147b
+ * = 0.04 s (40 ms) at 25G83 0x27ecbf1ec / 26B131 0x2b5e9b3e0. We keep our stricter magnitude
+ * check abs(timeDriftMs) <= threshold (plus finiteness), rather than Apple's signed <= 0.04 s.
  */
-const val HIGH_CONFIDENCE_TIME_DRIFT_MS: Double = 25.0
+const val HIGH_CONFIDENCE_TIME_DRIFT_MS: Double = 40.0
 private const val TAIL_ANCHOR_TOLERANCE_MS: Long = 250L
 
 /**
- * Expected duration of the spatial asset given stereo duration, or null when unknown.
- * With all four leading/trailing silences: stereoDuration + (spatialLeading - stereoLeading) +
- * (spatialTrailing - stereoTrailing). Otherwise stereoDuration + startOffsetMs when present.
+ * Expected duration of the spatial asset given stereo duration, or null when no alignment map
+ * can be built. Matches Apple's SpatialDurationMap (25G83 0x27ecb8e18 / 26B131 0x2b5e94594):
+ * map(stereoDurationMs - stereoTrailingSilenceMs) + spatialTrailingSilenceMs. When either trailing
+ * silence is missing it returns stereoDurationMs (without adding startOffsetMs); leading silences
+ * are already reflected in the map's offsets and are not added again.
  */
 fun expectedSpatialDurationMs(stereoDurationMs: Long, timing: SpatialTimingInput?): Long? {
     if (timing == null) return null
-    val stereoLeading = timing.stereoLeadingSilenceMs
-    val spatialLeading = timing.spatialLeadingSilenceMs
+    val map = SpatialTimeMap.create(timing) ?: return null
     val stereoTrailing = timing.stereoTrailingSilenceMs
     val spatialTrailing = timing.spatialTrailingSilenceMs
-    if (stereoLeading != null && spatialLeading != null &&
-        stereoTrailing != null && spatialTrailing != null
-    ) {
-        return stereoDurationMs + (spatialLeading - stereoLeading) + (spatialTrailing - stereoTrailing)
-    }
-    val startOffset = timing.startOffsetMs
-    return if (startOffset != null) stereoDurationMs + startOffset else null
+    if (stereoTrailing == null || spatialTrailing == null) return stereoDurationMs
+    return (map.stereoToSpatialMs((stereoDurationMs - stereoTrailing).toDouble()) +
+        spatialTrailing.toDouble()).roundToLong()
 }
 
 /** Effective spatial asset duration: actual player duration (>0) wins over expected values. */
@@ -172,6 +169,12 @@ data class SpatialSidePolicy(
     val timeMap: SpatialTimeMap?,
     val expectedSpatialDurationMs: Long?,
     val isSpatialized: Boolean,
+    /**
+     * False when the deck's PCM output exceeds 2 channels and AutoMixTimePitchAudioProcessor runs
+     * in 1.0x passthrough; BeatMatched rate ramps would not be audible, so pair complexity is
+     * capped at FALLBACK_ONLY by the planner helpers.
+     */
+    val pcmRateStretchSupported: Boolean = true,
 )
 
 private fun moreConservativeComplexity(
@@ -189,6 +192,10 @@ private fun moreConservativeComplexity(
  *   or timing version > 4 (server version newer than trusted client model; rejecting trust is
  *   treated as FALLBACK_ONLY, not a hard ban).
  * - isMissingEditList sets forceCrossfadeFallback=true and caps complexity at FALLBACK_ONLY.
+ * - Spatial complexity matrix (Apple 25G83 0x27ecbe844): isCloseMatch == null or non-high drift
+ *   -> FALLBACK_ONLY; isCloseMatch == false with high drift -> BEAT_MATCHED_OR_FALLBACK;
+ *   isCloseMatch == true with high drift -> ALL. Missing map / missingEditList still cap at
+ *   FALLBACK_ONLY and severeTiming still caps at FALLBACK_ONLY.
  * - NO_TRANSITION carries no timeMap and never installs an emergency smart fallback.
  */
 fun spatialSidePolicy(
@@ -232,7 +239,7 @@ fun spatialSidePolicy(
     var complexity = when {
         severeTiming -> SpatialTransitionComplexity.FALLBACK_ONLY
         highConfidenceDrift && timing?.isCloseMatch == true -> SpatialTransitionComplexity.ALL
-        highConfidenceDrift -> SpatialTransitionComplexity.BEAT_MATCHED_OR_FALLBACK
+        highConfidenceDrift && timing?.isCloseMatch == false -> SpatialTransitionComplexity.BEAT_MATCHED_OR_FALLBACK
         else -> SpatialTransitionComplexity.FALLBACK_ONLY
     }
     if (map == null || missingEditList) {
@@ -272,7 +279,12 @@ fun spatialCandidateAllowed(
         return false
     }
     if (policy.forceCrossfadeFallback) return kind == SpatialCandidateKind.FALLBACK_CROSSFADE
-    return when (moreConservativeComplexity(policy.complexity, pairComplexity)) {
+    val effectivePairComplexity = if (!policy.pcmRateStretchSupported) {
+        SpatialTransitionComplexity.FALLBACK_ONLY
+    } else {
+        pairComplexity
+    }
+    return when (moreConservativeComplexity(policy.complexity, effectivePairComplexity)) {
         SpatialTransitionComplexity.ALL -> true
         SpatialTransitionComplexity.BEAT_MATCHED_OR_FALLBACK ->
             kind != SpatialCandidateKind.SMART_STYLE

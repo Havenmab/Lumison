@@ -52,9 +52,11 @@ data class AutoMixSmartReverbSample(
  * randomize changes rebuild and reset the rings; decay changes re-derive the
  * feedback gains while keeping the ring history; wet/gain updates every block.
  * AppleReverb2 is also the target REMIX_FX/AUX_REVERB reverb (not
- * CPlatinumVerb); [processAuxFrame]/[processAuxBlock] cover the AUX wet-only
- * branch (AUReverb2 output at its wetPercent -> HP2 10 Hz -> LP2 22 kHz, with
- * no wet recovery and no extra dry addition).
+ * CPlatinumVerb); [processAuxFrame]/[processAuxBlock] cover the Core27 AUX
+ * wet-only branch (AUReverb2 output at its wetPercent -> optional HP2 -> optional LP2, with
+ * no wet recovery and no extra dry addition). Per TahoeDsp27 beta44 G8 the AUX HP2 is active
+ * only when hp2Fc > 10 Hz (strictly) and < sr*0.4995, so the default 10 Hz HP2 is bypassed;
+ * LP2 (22 kHz) is active when 0 < lp2Fc < sr*0.4995. The Smart 33/44 filters are untouched.
  */
 class AutoMixSmartReverbReturn(
     val sampleRate: Double,
@@ -74,7 +76,7 @@ class AutoMixSmartReverbReturn(
     private val inputOutputHistory = Array(2) { Array(2) { DoubleArray(2) } }
     private val returnHistory = Array(2) { Array(2) { DoubleArray(2) } }
     private val returnOutputHistory = Array(2) { Array(2) { DoubleArray(2) } }
-    // AUX_REVERB wet-only path (TahoeDsp27 L528-537) keeps its own HP2/LP2 memory.
+    // AUX_REVERB wet-only path (TahoeDsp27 L591-620) keeps its own LP2 (and optional HP2) memory.
     private val auxFilterHistory = Array(2) { Array(2) { DoubleArray(2) } }
     private val auxFilterOutputHistory = Array(2) { Array(2) { DoubleArray(2) } }
 
@@ -221,10 +223,15 @@ class AutoMixSmartReverbReturn(
     }
 
     /**
-     * AUX_REVERB wet-only frame (TahoeDsp27 L528-537): AppleReverb2.processSample(input) ->
-     * HP2 10 Hz -> LP2 22 kHz -> out. The target AUX path has NO wet recovery and NO extra dry
-     * addition (the main mixer applies dryGain/wetGain outside); unlike the Smart return stage,
-     * wetPercent 0 emits the HP2/LP2-filtered AUReverb2 dry output rather than zero.
+     * Core27 AUX_REVERB wet-only frame (TahoeDsp27 L591-620, beta44 G8):
+     * AppleReverb2.processSample(input) -> [hp2CutoffHz filter if active] -> [lp2CutoffHz filter
+     * if active] -> out. HP2 is active only for hp2CutoffHz strictly in (10, sr*0.4995), so the
+     * default 10 Hz HP2 is bypassed (coefficients[0] is the 10 Hz section for the enabled case);
+     * LP2 is active for lp2CutoffHz in (0, sr*0.4995) using the 22 kHz section (the catalog never
+     * automates fx_hp/fx_lp_cutoff_frequency). Skipped stages are not processed so their filter
+     * histories do not advance. The target AUX path has NO wet recovery and NO extra dry addition
+     * (the main mixer applies dryGain/wetGain outside); unlike the Smart return stage, wetPercent
+     * 0 emits the AUReverb2 dry output (through active LP2) rather than zero.
      * Ring writes are clamped when this instance was built with clampRingWrite = true.
      */
     fun processAuxFrame(
@@ -232,6 +239,8 @@ class AutoMixSmartReverbReturn(
         inputLeft: Float,
         inputRight: Float,
         out: FloatArray,
+        hp2CutoffHz: Double = 10.0,
+        lp2CutoffHz: Double = 22_000.0,
     ) {
         require(out.size >= 2) { "processAuxFrame needs two output slots" }
         val defaults = sample.reverb
@@ -245,8 +254,10 @@ class AutoMixSmartReverbReturn(
             gainDb = defaults.gainDb,
         )
         reverb.renderFrame(inputLeft, inputRight, frameReverb, frameScratch)
-        out[0] = filterAuxChannel(0, frameReverb[0])
-        out[1] = filterAuxChannel(1, frameReverb[1])
+        val hp2Active = isAuxHp2Active(hp2CutoffHz)
+        val lp2Active = isAuxLp2Active(lp2CutoffHz)
+        out[0] = filterAuxChannel(0, frameReverb[0], hp2Active, lp2Active)
+        out[1] = filterAuxChannel(1, frameReverb[1], hp2Active, lp2Active)
     }
 
     /** Block form of [processAuxFrame] (same state/coefficients, frames = 1 equivalent). */
@@ -257,6 +268,8 @@ class AutoMixSmartReverbReturn(
         outputLeft: FloatArray,
         outputRight: FloatArray,
         frames: Int,
+        hp2CutoffHz: Double = 10.0,
+        lp2CutoffHz: Double = 22_000.0,
     ): Boolean {
         if (frames < 0) return false
         val defaults = sample.reverb
@@ -275,22 +288,56 @@ class AutoMixSmartReverbReturn(
                 gainDb = defaults.gainDb,
             )
         ) return false
-        filterChannel(frames, outputLeft, outputLeft, auxFilterHistory, auxFilterOutputHistory, channel = 0)
-        filterChannel(frames, outputRight, outputRight, auxFilterHistory, auxFilterOutputHistory, channel = 1)
+        val hp2Active = isAuxHp2Active(hp2CutoffHz)
+        val lp2Active = isAuxLp2Active(lp2CutoffHz)
+        for (channel in 0 until 2) {
+            val buffer = if (channel == 0) outputLeft else outputRight
+            if (hp2Active) {
+                AutoMixStyle8Filter.process(
+                    frames, buffer, 1, buffer, 1,
+                    coefficients[0], auxFilterHistory[0][channel], auxFilterOutputHistory[0][channel],
+                )
+            }
+            if (lp2Active) {
+                AutoMixStyle8Filter.process(
+                    frames, buffer, 1, buffer, 1,
+                    coefficients[1], auxFilterHistory[1][channel], auxFilterOutputHistory[1][channel],
+                )
+            }
+        }
         return true
     }
 
-    private fun filterAuxChannel(channel: Int, input: Float): Float {
-        frameInput[0] = input
-        AutoMixStyle8Filter.process(
-            1, frameInput, 1, frameOutput, 1,
-            coefficients[0], auxFilterHistory[0][channel], auxFilterOutputHistory[0][channel],
-        )
-        AutoMixStyle8Filter.process(
-            1, frameOutput, 1, frameInput, 1,
-            coefficients[1], auxFilterHistory[1][channel], auxFilterOutputHistory[1][channel],
-        )
-        return frameInput[0]
+    private fun isAuxHp2Active(hp2CutoffHz: Double): Boolean =
+        hp2CutoffHz.isFinite() && hp2CutoffHz > 10.0 && hp2CutoffHz < sampleRate * 0.4995
+
+    private fun isAuxLp2Active(lp2CutoffHz: Double): Boolean =
+        lp2CutoffHz.isFinite() && lp2CutoffHz > 0.0 && lp2CutoffHz < sampleRate * 0.4995
+
+    private fun filterAuxChannel(
+        channel: Int,
+        input: Float,
+        hp2Active: Boolean,
+        lp2Active: Boolean,
+    ): Float {
+        var value = input
+        if (hp2Active) {
+            frameInput[0] = value
+            AutoMixStyle8Filter.process(
+                1, frameInput, 1, frameOutput, 1,
+                coefficients[0], auxFilterHistory[0][channel], auxFilterOutputHistory[0][channel],
+            )
+            value = frameOutput[0]
+        }
+        if (lp2Active) {
+            frameInput[0] = value
+            AutoMixStyle8Filter.process(
+                1, frameInput, 1, frameOutput, 1,
+                coefficients[1], auxFilterHistory[1][channel], auxFilterOutputHistory[1][channel],
+            )
+            value = frameOutput[0]
+        }
+        return value
     }
 
     /** Clears the Smart and AUX filter histories (the reverb itself is reset by [reset]). */

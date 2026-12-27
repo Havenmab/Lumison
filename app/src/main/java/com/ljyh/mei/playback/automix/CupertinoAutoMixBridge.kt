@@ -9,9 +9,11 @@ import com.ljyh.mei.playback.AutoMixRateStep
 import com.ljyh.mei.playback.AutoMixStyleGains
 import com.ljyh.mei.playback.SmartAutoMixPlan
 import com.ljyh.mei.source.apple.web.AppleAudioAnalysis
+import com.ljyh.mei.source.apple.web.GenreObservation
 import com.ljyh.mei.source.apple.web.bpmFromBeatIntervalsMs
 import dev.amautomix.automix.catalog.StyleCatalog
 import dev.amautomix.automix.catalog.StyleDef
+import dev.amautomix.automix.events.firstTimeSignature
 import dev.amautomix.automix.events.toFlexSequence
 import dev.amautomix.automix.model.Beat
 import dev.amautomix.automix.model.FlexMarker
@@ -43,6 +45,13 @@ import dev.amautomix.automix.planner.Candidate
 import dev.amautomix.automix.planner.RecipeBars
 import dev.amautomix.automix.planner.ScheduleAdmission
 import dev.amautomix.automix.planner.SmartCrossFadePlanner
+import dev.amautomix.automix.planner.GenreHierarchy
+import dev.amautomix.automix.planner.GenreRule
+import dev.amautomix.automix.planner.GenreTree
+import dev.amautomix.automix.planner.PolicyAlgorithm
+import dev.amautomix.automix.planner.PolicyGates
+import dev.amautomix.automix.planner.Selector
+import dev.amautomix.automix.planner.WeightedCandidate
 import dev.amautomix.automix.planner.StrategyFamily
 import timber.log.Timber
 import dev.amautomix.automix.planner.TimeSpan
@@ -56,13 +65,11 @@ import dev.amautomix.automix.render.LaneProgram
 import dev.amautomix.automix.render.PureDataRenderer
 import dev.amautomix.automix.render.RenderRequest
 import dev.amautomix.automix.render.TimeRegion
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
-import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * One side of a planned transition: the Apple server analysis the cupertino decision
@@ -83,7 +90,45 @@ data class CupertinoTrack(
     val observedAssetDurationMs: Long? = null,
     /** On-device 50 fps whole-song loudness curve, used when Apple publishes no curve. */
     val localLoudness: List<LoudnessSample>? = null,
+    /** Resolved genre hierarchy tree when the controller resolved genre observation. */
+    val genreTree: GenreTree? = null,
+    /** True once a complete GenreObservation was obtained (enables upstream policy genre gates). */
+    val genreObservationResolved: Boolean = false,
 )
+
+/** Beat recipe style check for Long ids before narrowing (verify_original_beat_dispatch). */
+internal fun generatesBeatRecipeStyle(styleId: Long): Boolean = styleId == 8L || styleId == 9L || styleId == 12L
+
+internal data class GenreTrackInputs(
+    val ids: Set<Int>,
+    val tree: GenreTree?,
+    val observationResolved: Boolean,
+)
+
+/**
+ * Converts a resolved GenreObservation into Bridge track inputs. Real hierarchy trees are
+ * built with root '34' included in orderedIds and excluded inside significantIds by
+ * GenreHierarchy. Flat fallbacks (name fallback or missing parent edges) use treeFromFlatIds.
+ */
+internal fun genreTrackInputs(obs: GenreObservation?): GenreTrackInputs {
+    if (obs !is GenreObservation.Observed) return GenreTrackInputs(emptySet(), null, false)
+    val tree = when {
+        obs.ids.isEmpty() -> null
+        !obs.fromNameFallback && obs.parentById.isNotEmpty() -> {
+            val built = GenreHierarchy.build(obs.orderedIds, obs.parentById)
+            if (built.reason == "resolved" && built.tree != null) built.tree
+            else GenreRule.treeFromFlatIds(obs.ids)
+        }
+        else -> GenreRule.treeFromFlatIds(obs.ids)
+    }
+    return GenreTrackInputs(obs.ids, tree, obs.complete)
+}
+
+private class PoolCandidate(
+    val decision: CupertinoAutoMixDecision,
+    override val score: Double,
+    override val tieStyleId: Int,
+) : WeightedCandidate
 
 /** Which pass of the A1 chain produced a [CupertinoAutoMixDecision]. */
 enum class CupertinoAutoMixSource {
@@ -190,6 +235,7 @@ object CupertinoAutoMixBridge {
     // (TahoeLowerPolicyScore 5-14; TransitionDiagnostics 479-481 and 5442-5445).
     private const val FALLBACK_POLICY_SCORE = 1.0
     private const val DEAD_AIR_POLICY_SCORE = 2.0
+    private const val CORE27_DEAD_AIR_POLICY_SCORE = 1.0
     private const val LOWER_POLICY_ENDPOINT_WEIGHT = 0.001
 
     // Dead-air selection mirrors the target policy: any positive-length regions returned by
@@ -230,6 +276,12 @@ object CupertinoAutoMixBridge {
             )
             return null
         }
+        if (outgoing.genreObservationResolved &&
+            !genrePolicyAllows(PolicyAlgorithm.BEAT_MATCHED, outgoing, incoming, core)
+        ) {
+            Timber.tag(TAG).d("cupertino decline: policy beat genre gate")
+            return null
+        }
         val outgoingInfo = transitionInfo(outgoing)
         val incomingInfo = transitionInfo(incoming)
         if (outgoingInfo.downbeatList.size < 2 || incomingInfo.downbeatList.size < 2) {
@@ -242,6 +294,13 @@ object CupertinoAutoMixBridge {
             return null
         }
 
+        if (outgoing.apple != null && incoming.apple != null) {
+            val beatSpecific = beatSpecificGate(outgoingInfo, incomingInfo, outgoing.apple, incoming.apple)
+            if (beatSpecific == false) {
+                Timber.tag(TAG).d("cupertino decline: beatSpecific (preference/tempoPreGate/timeSignature)")
+                return null
+            }
+        }
         val planner = AutoMixPlanner(
             catalog = catalog,
             loudness = loudnessProvider(outgoing, incoming),
@@ -252,15 +311,18 @@ object CupertinoAutoMixBridge {
             incoming = incomingInfo,
             outgoingGenres = outgoing.genreIds,
             incomingGenres = incoming.genreIds,
-            tonalityTag = tonalityTag(outgoing.apple, incoming.apple),
+            tonalityTag = if (core == PlannerCore.CORE27) {
+                tonalityTag27(outgoing.apple, incoming.apple)
+            } else {
+                tonalityTag(outgoing.apple, incoming.apple)
+            },
             leadMelodicness = outgoing.apple?.melodicness,
             followMelodicness = incoming.apple?.melodicness,
             leadMusicKnown = outgoing.apple != null,
             followMusicKnown = incoming.apple != null,
-            // Apple audio-analysis is the only vocal map source: a song without it has no
-            // resolved vocal map (target vocalCount == 0).
-            leadVocalMapKnown = outgoing.apple != null,
-            followVocalMapKnown = incoming.apple != null,
+            // A vocal map is resolved only when its full vocalActivity array decoded completely.
+            leadVocalMapKnown = outgoing.apple?.vocalMapResolved == true,
+            followVocalMapKnown = incoming.apple?.vocalMapResolved == true,
             leadVocals = vocalRegions(outgoing),
             followVocals = vocalRegions(incoming),
             // 26B131 TahoePlanner27 passes max(0, current) + 10.5 s as its minimum outgoing
@@ -269,6 +331,8 @@ object CupertinoAutoMixBridge {
                 val now = it.coerceAtLeast(0L) / 1_000.0
                 now + if (core == PlannerCore.CORE27) 10.5 else 0.0
             } ?: 0.0,
+            outgoingGenreTree = outgoing.genreTree,
+            incomingGenreTree = incoming.genreTree,
         )
         val diagnostics = ArrayList<String>()
         var decision = planner.plan(input, diagnostics)
@@ -346,10 +410,64 @@ object CupertinoAutoMixBridge {
         catalog: StyleCatalog,
         core: PlannerCore = PlannerCore.CORE27,
         currentOutgoingPositionMs: Long? = null,
-    ): CupertinoAutoMixDecision? =
-        plan(outgoing, incoming, catalog, core, currentOutgoingPositionMs)
-            ?: smartDecision(outgoing, incoming, catalog, currentOutgoingPositionMs)
-            ?: fallbackDecision(outgoing, incoming, catalog, currentOutgoingPositionMs)
+        safetyMarginSeconds: Double = 10.5,
+    ): CupertinoAutoMixDecision? {
+        plan(outgoing, incoming, catalog, core, currentOutgoingPositionMs)?.let { return it }
+        fun genreAllows(alg: PolicyAlgorithm): Boolean =
+            !outgoing.genreObservationResolved || genrePolicyAllows(alg, outgoing, incoming, core)
+
+        val smart = if (genreAllows(PolicyAlgorithm.SMART)) {
+            smartDecision(
+                outgoing, incoming, catalog, currentOutgoingPositionMs,
+                core = core, safetyMarginSeconds = safetyMarginSeconds,
+            )
+        } else {
+            null
+        }
+        if (core == PlannerCore.CORE26) {
+            return smart ?: if (genreAllows(PolicyAlgorithm.FALLBACK)) {
+                fallbackDecision(
+                    outgoing, incoming, catalog, currentOutgoingPositionMs,
+                    core = core, safetyMarginSeconds = safetyMarginSeconds,
+                )
+            } else {
+                null
+            }
+        }
+        // 26B131 TahoePolicySelector.selectCore27: Tier 1 BEAT above; Tier 2 pools SMART +
+        // DEAD_AIR valid (finite score > 0) candidates into one DJB2 millipoint weighted draw;
+        // Tier 3 FALLBACK only runs when Tier 2 draws nothing.
+        val lower = lowerPolicyDecisions(
+            outgoing = outgoing,
+            incoming = incoming,
+            catalog = catalog,
+            currentOutgoingPositionMs = currentOutgoingPositionMs,
+            allowDeadAir = genreAllows(PolicyAlgorithm.DEAD_AIR),
+            core = core,
+            safetyMarginSeconds = safetyMarginSeconds,
+        )
+        val deadAir = lower.firstOrNull { it.source == CupertinoAutoMixSource.FallbackDeadAir }
+        val fallbackCrossfade = lower.firstOrNull { it.source == CupertinoAutoMixSource.FallbackCrossfade }
+        val tier2 = listOfNotNull(
+            smart?.let { PoolCandidate(it, it.score, it.styleId) },
+            deadAir?.takeIf { it.score.isFinite() && it.score > 0.0 }
+                ?.let { PoolCandidate(it, it.score, it.styleId) },
+        )
+        val seed = Selector.pairSelectorSeed(
+            seedDurationSeconds(outgoing),
+            seedDurationSeconds(incoming),
+        )
+        val drawn = if (tier2.isNotEmpty()) Selector.select(seed, tier2)?.decision else null
+        if (drawn != null) return drawn
+        return if (genreAllows(PolicyAlgorithm.FALLBACK)) fallbackCrossfade else null
+    }
+
+    private fun seedDurationSeconds(track: CupertinoTrack): Double {
+        val catalogSec = track.durationMs / 1_000.0
+        if (catalogSec.isFinite() && catalogSec > 0.0) return catalogSec
+        val assetSec = (track.observedAssetDurationMs ?: 0L) / 1_000.0
+        return if (assetSec.isFinite() && assetSec > 0.0) assetSec else 0.0
+    }
 
     /**
      * The A1 fallback tier alone (DeadAir/Gapless when both loudness maps show dead air, else the
@@ -372,6 +490,7 @@ object CupertinoAutoMixBridge {
         allowUnknownIncoming: Boolean = false,
         allowLateStart: Boolean = false,
         allowDeadAir: Boolean = true,
+        core: PlannerCore = PlannerCore.CORE27,
     ): CupertinoAutoMixDecision? =
         fallbackDecision(
             outgoing = outgoing,
@@ -381,6 +500,8 @@ object CupertinoAutoMixBridge {
             allowUnknownIncoming = allowUnknownIncoming,
             allowLateStart = allowLateStart,
             allowDeadAir = allowDeadAir,
+            core = core,
+            safetyMarginSeconds = 0.0,
         )
 
     /**
@@ -416,6 +537,8 @@ object CupertinoAutoMixBridge {
         incoming: CupertinoTrack,
         catalog: StyleCatalog,
         currentOutgoingPositionMs: Long?,
+        core: PlannerCore = PlannerCore.CORE27,
+        safetyMarginSeconds: Double = 0.0,
     ): CupertinoAutoMixDecision? {
         if (outgoing.durationMs <= 1_000L || incoming.durationMs <= 1_000L) return null
         // Tahoe Smart uses the intervals between consecutive section markers (the last marker
@@ -445,6 +568,8 @@ object CupertinoAutoMixBridge {
             lateToEarly = true,
             observedOutgoingDurationSeconds = outgoing.observedAssetDurationMs?.let { it / 1_000.0 },
             observedIncomingDurationSeconds = incoming.observedAssetDurationMs?.let { it / 1_000.0 },
+            core = core,
+            safetyMarginSeconds = safetyMarginSeconds,
         )
         if (smart == null) {
             Timber.tag(TAG).d("cupertino smart decline: " + inputSummary(outgoing, incoming))
@@ -532,11 +657,9 @@ object CupertinoAutoMixBridge {
 
     private fun smartIncomingGain(styleId: Int, elapsedSeconds: Double): Double {
         if (styleId != 4 && styleId != 44) return 1.0
-        // Target TahoeNativeWindowBridge.gain (SMART, lane 1) interpolates the out_gain
-        // SmartAutomation linearly over its 2 s incoming window:
-        // clamp(first + (last - first) * x). The catalog curve tag 64 is not applied by the
-        // bridge; the ring-in is a linear 0 -> 1 ramp over 2 s.
-        return (elapsedSeconds / 2.0).coerceIn(0.0, 1.0)
+        // TahoeNativeWindowBridge.gain (SMART, lane 1): applies curveTag 64 (ease-out-0.5 =
+        // sqrt(x)) on the 2 s incoming out_gain ramp (0 -> 1).
+        return sqrt((elapsedSeconds / 2.0).coerceIn(0.0, 1.0))
     }
 
     /**
@@ -578,7 +701,31 @@ object CupertinoAutoMixBridge {
         allowUnknownIncoming: Boolean = false,
         allowLateStart: Boolean = false,
         allowDeadAir: Boolean = true,
-    ): CupertinoAutoMixDecision? {
+        core: PlannerCore = PlannerCore.CORE27,
+        safetyMarginSeconds: Double = 0.0,
+    ): CupertinoAutoMixDecision? = lowerPolicyDecisions(
+        outgoing = outgoing,
+        incoming = incoming,
+        catalog = catalog,
+        currentOutgoingPositionMs = currentOutgoingPositionMs,
+        allowUnknownIncoming = allowUnknownIncoming,
+        allowLateStart = allowLateStart,
+        allowDeadAir = allowDeadAir,
+        core = core,
+        safetyMarginSeconds = safetyMarginSeconds,
+    ).firstOrNull()
+
+    private fun lowerPolicyDecisions(
+        outgoing: CupertinoTrack,
+        incoming: CupertinoTrack,
+        catalog: StyleCatalog,
+        currentOutgoingPositionMs: Long? = null,
+        allowUnknownIncoming: Boolean = false,
+        allowLateStart: Boolean = false,
+        allowDeadAir: Boolean = true,
+        core: PlannerCore = PlannerCore.CORE27,
+        safetyMarginSeconds: Double = 0.0,
+    ): List<CupertinoAutoMixDecision> {
         val catalogOutgoingSeconds = outgoing.durationMs / 1000.0
         val catalogIncomingSeconds = incoming.durationMs / 1000.0
         val observedOutgoingSeconds = outgoing.observedAssetDurationMs
@@ -590,7 +737,7 @@ object CupertinoAutoMixBridge {
         // first 2 s, so a nominal 2 s is enough; DeadAir still requires the real duration below.
         val incomingKnown = catalogIncomingSeconds.isFinite() && catalogIncomingSeconds > 0.0
         val incomingUnknown = !incomingKnown && observedIncomingSeconds == null
-        if (incomingUnknown && !allowUnknownIncoming) return null
+        if (incomingUnknown && !allowUnknownIncoming) return emptyList()
         // Target fallbackCandidateDurations -> am_apple_fallback_duration: observed asset when
         // known and positive, else catalog. DeadAir keeps the catalog durations separately.
         val outgoingSeconds = FallbackStyle.fallbackDuration(
@@ -605,18 +752,18 @@ object CupertinoAutoMixBridge {
         }
         val outgoingLoudness = songLoudnessSamples(outgoing)
         val incomingLoudness = songLoudnessSamples(incoming)
-        // Dead air is a pair property: both target loudness maps must be present. Target
-        // probeLoudnessRegions calls deadAirRegions(leadMap, leadMs, followMap, followMs) with the
-        // catalog milliseconds (not the observed asset durations), and DeadAir/Fallback are
-        // independent providers.
-        val pairLoudness = !outgoingLoudness.isNullOrEmpty() && !incomingLoudness.isNullOrEmpty()
+        // Native analysisPrerequisites(DEAD_AIR) = leadLoudness (TahoePolicyQualification) and
+        // am_apple_dead_air_regions accepts a null/empty incoming map (incomingStart = 0.0).
+        // Only the OUTGOING loudness map is required to build DeadAir. The <2 s curve-to-EOF
+        // check in deadAirRegions plus local curve-truncation rejection guard mid-song safety.
+        val leadLoudnessPresent = !outgoingLoudness.isNullOrEmpty()
         // Bridge DeadAir looks back up to 30 s of quiet tail (native 10 s leaves the first ~10 s
         // of a 20 s silent ending playing alone); native -30/-50 dB thresholds, positive-length
         // rule and the <2 s curve-to-EOF alignment check are all preserved so a truncated curve
         // can never trigger a mid-song transition.
         val outSamples = outgoingLoudness.orEmpty()
         val inSamples = incomingLoudness.orEmpty()
-        val deadAir = if (pairLoudness &&
+        val deadAir = if (leadLoudnessPresent &&
             catalogOutgoingSeconds.isFinite() && catalogOutgoingSeconds > 0.0 &&
             catalogIncomingSeconds.isFinite() && catalogIncomingSeconds > 0.0
         ) {
@@ -669,8 +816,8 @@ object CupertinoAutoMixBridge {
                 styleId = DEAD_AIR_STYLE_ID,
                 styleName = catalog.byId(DEAD_AIR_STYLE_ID)?.name ?: DEAD_AIR_STYLE_NAME,
                 source = CupertinoAutoMixSource.FallbackDeadAir,
-                score = DEAD_AIR_POLICY_SCORE + LOWER_POLICY_ENDPOINT_WEIGHT *
-                    (regions.outgoing.end - regions.incoming.end),
+                score = (if (core == PlannerCore.CORE27) CORE27_DEAD_AIR_POLICY_SCORE else DEAD_AIR_POLICY_SCORE) +
+                    LOWER_POLICY_ENDPOINT_WEIGHT * (regions.outgoing.end - regions.incoming.end),
             )
         } else {
             null
@@ -689,7 +836,9 @@ object CupertinoAutoMixBridge {
         } else {
             null
         }
+        val effectiveMargin = if (allowLateStart) 0.0 else safetyMarginSeconds
         fun eligible(candidate: LowerPolicyCandidate): Boolean =
+            candidate.score.isFinite() && candidate.score > 0.0 &&
             candidate.ramps.size == 2 &&
                 candidate.outgoingRegion.end > candidate.outgoingRegion.start &&
                 candidate.incomingRegion.end > candidate.incomingRegion.start &&
@@ -700,73 +849,74 @@ object CupertinoAutoMixBridge {
                     catalogOutgoingSeconds = catalogOutgoingSeconds,
                     observedOutgoingSeconds = observedOutgoingSeconds,
                     observedIncomingSeconds = observedIncomingSeconds,
+                    safetyMarginSeconds = effectiveMargin,
                 )
         val candidates = listOfNotNull(deadAirCandidate, fallbackCandidate)
-        var chosen = candidates.firstOrNull(::eligible)
-        if (chosen == null && allowLateStart && currentOutgoingPositionMs != null &&
-            currentOutgoingPositionMs >= 0L
-        ) {
-            // The playhead has already entered (or passed the start of) the lower-policy region:
-            // clamp the outgoing start to the current position and shorten both lanes to the
-            // remaining window instead of leaving the song with no transition at all.
-            val currentSeconds = currentOutgoingPositionMs / 1_000.0
-            chosen = candidates
-                .mapNotNull { candidate ->
-                    truncateLowerPolicyCandidate(candidate, currentSeconds, observedIncomingSeconds)
-                }
-                .firstOrNull(::eligible)
+        val normalEligible = candidates.filter(::eligible)
+        val chosenList = when {
+            normalEligible.isNotEmpty() -> normalEligible
+            allowLateStart && currentOutgoingPositionMs != null && currentOutgoingPositionMs >= 0L -> {
+                val currentSeconds = currentOutgoingPositionMs / 1_000.0
+                candidates
+                    .mapNotNull { candidate ->
+                        truncateLowerPolicyCandidate(
+                            candidate, currentSeconds, observedIncomingSeconds,
+                            if (core == PlannerCore.CORE27) CORE27_DEAD_AIR_POLICY_SCORE else DEAD_AIR_POLICY_SCORE,
+                        )
+                    }
+                    .filter(::eligible)
+            }
+            else -> emptyList()
         }
-        if (chosen == null) return null
-        val outgoingRegion = chosen.outgoingRegion
-        val incomingRegion = chosen.incomingRegion
-        val ramps = chosen.ramps
-        val styleId = chosen.styleId
-        val styleName = chosen.styleName
-        val source = chosen.source
-        val score = chosen.score
         Timber.tag(TAG).d(
-            "lower policy candidates: pairLoudness=" + pairLoudness +
+            "lower policy candidates: leadLoudness=" + leadLoudnessPresent +
+                " pairLoudness=" + (!outgoingLoudness.isNullOrEmpty() && !incomingLoudness.isNullOrEmpty()) +
                 " outLoudSamples=" + outSamples.size + " inLoudSamples=" + inSamples.size +
                 " deadAirEligible=" + (deadAirChoice != null) +
                 " deadAirSpanMs=" + (deadAir?.let { ((it.outgoing.end - it.outgoing.start) * 1_000).roundToLong() } ?: 0L) +
                 " deadAirOutStartMs=" + (deadAir?.let { (it.outgoing.start * 1_000).roundToLong() } ?: -1L) +
                 " fadeOutStartMs=" + outgoing.apple?.fadeOutStartMs,
         )
-        val outgoingSpan = outgoingRegion.end - outgoingRegion.start
-        val incomingSpan = incomingRegion.end - incomingRegion.start
-        return CupertinoAutoMixDecision(
-            plan = SmartAutoMixPlan(
-                // Round rather than truncate: the 50 fps song grid (0.02 s steps) is not exact
-                // in binary floating point, and 4.02 * 1000 truncates to 4019 ms.
-                outgoingStartMs = (outgoingRegion.start * 1_000).roundToLong(),
-                incomingStartMs = (incomingRegion.start * 1_000).roundToLong(),
-                durationMs = (outgoingSpan * 1_000).roundToLong(),
-                // The fallback gain ramps are authored on the transition clock (elapsed within
-                // each region), so they keep progress-based sampling: incomingSpanMs stays 0.
-                outgoingEndRate = 1f,
-                incomingStartRate = 1f,
-                confidence = score,
+        val summary = inputSummary(outgoing, incoming)
+        return chosenList.map { chosen ->
+            val outgoingRegion = chosen.outgoingRegion
+            val incomingRegion = chosen.incomingRegion
+            val ramps = chosen.ramps
+            val styleId = chosen.styleId
+            val styleName = chosen.styleName
+            val source = chosen.source
+            val score = chosen.score
+            val outgoingSpan = outgoingRegion.end - outgoingRegion.start
+            CupertinoAutoMixDecision(
+                plan = SmartAutoMixPlan(
+                    outgoingStartMs = (outgoingRegion.start * 1_000).roundToLong(),
+                    incomingStartMs = (incomingRegion.start * 1_000).roundToLong(),
+                    durationMs = (outgoingSpan * 1_000).roundToLong(),
+                    outgoingEndRate = 1f,
+                    incomingStartRate = 1f,
+                    confidence = score,
+                    styleId = styleId,
+                    styleName = styleName,
+                    styleGains = lowerPolicyGains(styleId, outgoingRegion, incomingRegion, ramps),
+                    styleFilters = null,
+                    rateRampStart = 0f,
+                    rateRampEnd = 1f,
+                    styleEffects = null,
+                    outgoingRateLane = null,
+                    incomingRateLane = null,
+                ),
                 styleId = styleId,
                 styleName = styleName,
-                styleGains = lowerPolicyGains(styleId, outgoingRegion, incomingRegion, ramps),
-                styleFilters = null,
-                rateRampStart = 0f,
-                rateRampEnd = 1f,
-                styleEffects = null,
-                outgoingRateLane = null,
-                incomingRateLane = null,
-            ),
-            styleId = styleId,
-            styleName = styleName,
-            family = null,
-            relationship = 1.0,
-            matchedBars = 0,
-            score = score,
-            source = source,
-            inputSummary = inputSummary(outgoing, incoming),
-            outgoingEndMs = (outgoingRegion.end * 1_000).roundToLong(),
-            incomingEndMs = (incomingRegion.end * 1_000).roundToLong(),
-        )
+                family = null,
+                relationship = 1.0,
+                matchedBars = 0,
+                score = score,
+                source = source,
+                inputSummary = summary,
+                outgoingEndMs = (outgoingRegion.end * 1_000).roundToLong(),
+                incomingEndMs = (incomingRegion.end * 1_000).roundToLong(),
+            )
+        }
     }
 
     /** One lower-policy candidate (DeadAir or Fallback) with its own regions, gains and score. */
@@ -791,6 +941,7 @@ object CupertinoAutoMixBridge {
         candidate: LowerPolicyCandidate,
         currentSeconds: Double,
         observedIncomingSeconds: Double?,
+        deadAirBase: Double = DEAD_AIR_POLICY_SCORE,
     ): LowerPolicyCandidate? {
         val start = max(candidate.outgoingRegion.start, currentSeconds)
         if (!(start < candidate.outgoingRegion.end)) return null
@@ -806,7 +957,7 @@ object CupertinoAutoMixBridge {
         } else {
             candidate.ramps
         }
-        val base = if (candidate.styleId == DEAD_AIR_STYLE_ID) DEAD_AIR_POLICY_SCORE else FALLBACK_POLICY_SCORE
+        val base = if (candidate.styleId == DEAD_AIR_STYLE_ID) deadAirBase else FALLBACK_POLICY_SCORE
         return candidate.copy(
             outgoingRegion = outgoing,
             incomingRegion = incoming,
@@ -832,13 +983,16 @@ object CupertinoAutoMixBridge {
         catalogOutgoingSeconds: Double,
         observedOutgoingSeconds: Double?,
         observedIncomingSeconds: Double?,
+        safetyMarginSeconds: Double = 0.0,
     ): Boolean {
         val placementDuration = observedOutgoingSeconds ?: catalogOutgoingSeconds
         if (currentOutgoingPositionMs != null || observedOutgoingSeconds != null) {
             if (currentOutgoingPositionMs == null) return false
+            if (!safetyMarginSeconds.isFinite() || safetyMarginSeconds < 0.0) return false
             val current = currentOutgoingPositionMs / 1_000.0
-            if (!(current >= 0.0 && current <= placementDuration)) return false
-            if (!(outgoingRegion.start >= current && outgoingRegion.end >= current)) return false
+            val effectiveAfter = current + safetyMarginSeconds
+            if (!(current >= 0.0 && effectiveAfter <= placementDuration)) return false
+            if (!(outgoingRegion.start >= effectiveAfter && outgoingRegion.end >= effectiveAfter)) return false
         }
         if (observedIncomingSeconds != null &&
             !(incomingRegion.end <= observedIncomingSeconds)
@@ -849,39 +1003,27 @@ object CupertinoAutoMixBridge {
     }
 
     /**
-     * The lower-policy gain envelope as transition-relative [AutoMixStyleGains], following the
-     * target playback gain provider (TahoeNativeWindowBridge.gain, stage2 L97-115) rather than
-     * only the raw gapless/fallback ramp values:
-     *  - FallbackCrossfade (style 1): target returns raw equal-power cos/sin over the outgoing
-     *    region window (angle = x * pi/2, lane 0 cos, lane 1 sin), not the sqrt tags of
-     *    am_apple_fallback_gain_ramps (those remain the FallbackStyle model, used by the native
-     *    fallbackGain helper).
-     *  - FallbackDeadAir (style 0): target TahoeTransitionPlans.deadAir converts the gapless
-     *    outgoing ramp (tag 0) and the constant incoming ramp into the shared linear GainRamp
-     *    (TahoeTransitionPlans.java:29-36), so the outgoing fade is linear 1 -> 0 over the gapless
-     *    window (last 0.3 s of the region, clamped by the placement) and the incoming holds 1.
-     * Sampling at the native 0.02 s render period keeps the curves without a two-point shortcut;
-     * the final point always lands on the transition end.
+     * Lower-policy gain envelope sampled at the native 0.02 s render period
+     * (TahoeNativeWindowBridge.gain / TahoeTransitionPlans.gain):
+     *  - Style 1: outgoing sqrt(1-x), incoming sqrt(x) over the window.
+     *  - DeadAir (style 0): original gapless ramps evaluated at song time, preserving curve tags.
      */
-    private fun lowerPolicyGains(
+    internal fun lowerPolicyGains(
         styleId: Int,
         outgoingRegion: TimeSpan,
         incomingRegion: TimeSpan,
         ramps: List<FallbackGainRamp>,
     ): AutoMixStyleGains {
         val durationSeconds = outgoingRegion.end - outgoingRegion.start
-        val linearOutgoing = linearGainRamp(ramps[0])
-        val linearIncoming = linearGainRamp(ramps[1])
         fun point(elapsed: Double): DualLaneMixPoint {
             if (styleId == FALLBACK_STYLE_ID) {
                 val x = if (durationSeconds > 0.0) (elapsed / durationSeconds).coerceIn(0.0, 1.0) else 1.0
-                val angle = x * (PI / 2.0)
-                return DualLaneMixPoint(elapsed, cos(angle), sin(angle))
+                return DualLaneMixPoint(elapsed, sqrt(1.0 - x), sqrt(x))
             }
             return DualLaneMixPoint(
                 timeSec = elapsed,
-                outgoingGain = linearOutgoing.value(outgoingRegion.start + elapsed).coerceIn(0.0, 1.0),
-                incomingGain = linearIncoming.value(incomingRegion.start + elapsed).coerceIn(0.0, 1.0),
+                outgoingGain = ramps[0].value(outgoingRegion.start + elapsed).coerceIn(0.0, 1.0),
+                incomingGain = ramps[1].value(incomingRegion.start + elapsed).coerceIn(0.0, 1.0),
             )
         }
         val points = ArrayList<DualLaneMixPoint>()
@@ -893,11 +1035,6 @@ object CupertinoAutoMixBridge {
         points.add(point(durationSeconds))
         return AutoMixStyleGains(points = points, usesOutgoing = true, usesIncoming = true)
     }
-
-    /** Tag 128 is Apple's linear automation curve (the tag-0/64 curves are dropped by target
-     *  TahoeTransitionPlans.gain, which models the shared plan GainRamp as linear). */
-    private fun linearGainRamp(ramp: FallbackGainRamp): FallbackGainRamp =
-        FallbackGainRamp(ramp.startValue, ramp.endValue, ramp.startTime, ramp.endTime, 128)
 
     /**
      * Tempo-ride rates, ported from am_apple_beat_matched_rates (tempo_relationship.c:309 and
@@ -1094,6 +1231,78 @@ object CupertinoAutoMixBridge {
      * (relationship = incompatible) rather than an unresolved input. An unknown key string is
      * an unreadable `TahoeMusicalInput` and yields 0.
      */
+    /** Upstream PolicySession genre gate for one algorithm when genre observation is resolved. */
+    internal fun genrePolicyAllows(
+        algorithm: PolicyAlgorithm,
+        outgoing: CupertinoTrack,
+        incoming: CupertinoTrack,
+        core: PlannerCore,
+    ): Boolean {
+        val core27 = core == PlannerCore.CORE27
+        val treeOut = outgoing.genreTree ?: GenreRule.treeFromFlatIds(outgoing.genreIds)
+        val treeIn = incoming.genreTree ?: GenreRule.treeFromFlatIds(incoming.genreIds)
+        if (treeOut == null || treeIn == null) {
+            return GenreRule.allowsAbsent(algorithm, core27)
+        }
+        return GenreRule.allows(algorithm, treeOut, treeIn)
+    }
+
+    /** Outer Beat analysisPrerequisites beatSpecific: preference + tempoPreGate + first time signature. */
+    internal fun beatSpecificGate(
+        outgoingInfo: TransitionInfo,
+        incomingInfo: TransitionInfo,
+        outgoingApple: AppleAudioAnalysis?,
+        incomingApple: AppleAudioAnalysis?,
+    ): Boolean? {
+        val preference = PolicyGates.beatPreference(
+            outgoingApple != null, outgoingApple?.acousticness, outgoingApple?.danceability,
+            incomingApple != null, incomingApple?.acousticness, incomingApple?.danceability,
+        )
+        val leadSegs = outgoingInfo.tempoSegments
+        val followSegs = incomingInfo.tempoSegments
+        val leadObserved = leadSegs.isNotEmpty() || outgoingApple?.beatsMs?.isNotEmpty() == true
+        val followObserved = followSegs.isNotEmpty() || incomingApple?.beatsMs?.isNotEmpty() == true
+        val tempoGate = PolicyGates.tempoPreGate(
+            leadObserved = leadObserved,
+            followObserved = followObserved,
+            leadSegmentCount = leadSegs.size,
+            leadFirstBpm = leadSegs.firstOrNull()?.bpm?.takeIf { it.isFinite() && it > 0.0 },
+            followFirstBpm = followSegs.firstOrNull()?.bpm?.takeIf { it.isFinite() && it > 0.0 },
+        )
+        val leadTs = outgoingApple?.flexEvents
+            ?.map { it.time to it.scale }
+            ?.let { firstTimeSignature(it) }
+        val followTs = incomingApple?.flexEvents
+            ?.map { it.time to it.scale }
+            ?.let { firstTimeSignature(it) }
+        val tsGate = PolicyGates.timeSignatureCompatible(leadTs, followTs)
+        return PolicyGates.conjunction(preference, tempoGate, tsGate)
+    }
+
+    /** CORE27 tonality bitmask (bit0=1 Style 9 compatible, bit1=2 Style 17 identical). */
+    internal fun tonalityTag27(outgoing: AppleAudioAnalysis?, incoming: AppleAudioAnalysis?): Int {
+        if (outgoing == null || incoming == null) return 0
+        val leadKey = outgoing.key
+        val followKey = incoming.key
+        val lead = tonalityOf(leadKey)
+        val follow = tonalityOf(followKey)
+        if ((leadKey != null && lead == null) || (followKey != null && follow == null)) return 0
+        val leadAbsent = lead == null
+        val followAbsent = follow == null
+        val relationship: Int? = if (lead != null && follow != null) {
+            TonalityRules.relationship(lead, follow).level
+        } else {
+            3
+        }
+        return PolicyGates.tonalityTag27(
+            relationship = relationship,
+            melL = outgoing.melodicness,
+            melF = incoming.melodicness,
+            leadAbsent = leadAbsent,
+            followAbsent = followAbsent,
+        )
+    }
+
     internal fun tonalityTag(outgoing: AppleAudioAnalysis?, incoming: AppleAudioAnalysis?): Int {
         if (outgoing == null || incoming == null) return 0
         val leadKey = outgoing.key
@@ -1134,13 +1343,13 @@ object CupertinoAutoMixBridge {
     private fun tonicOf(name: String): TonalityTonic? = when (name.trim().lowercase()) {
         "a" -> TonalityTonic.A
         "a#", "bb" -> TonalityTonic.B_FLAT
-        "b" -> TonalityTonic.B
-        "c" -> TonalityTonic.C
+        "b", "cb" -> TonalityTonic.B
+        "b#", "c" -> TonalityTonic.C
         "c#", "db" -> TonalityTonic.D_FLAT
         "d" -> TonalityTonic.D
         "d#", "eb" -> TonalityTonic.E_FLAT
-        "e" -> TonalityTonic.E
-        "f" -> TonalityTonic.F
+        "e", "fb" -> TonalityTonic.E
+        "e#", "f" -> TonalityTonic.F
         "f#", "gb" -> TonalityTonic.G_FLAT
         "g" -> TonalityTonic.G
         "g#", "ab" -> TonalityTonic.A_FLAT
@@ -1258,6 +1467,18 @@ object CupertinoAutoMixBridge {
                 // candidate region fails (it is not a missing map).
                 return LoudnessModel.outgoingLoudnessGate(samples, startSec, endSec)
             }
+
+            override fun hasOutgoingLoudness(info: TransitionInfo): Boolean =
+                !outgoingSamples.isNullOrEmpty()
+
+            override fun outgoingRegionMeanLoudness(
+                info: TransitionInfo,
+                startSec: Double,
+                endSec: Double,
+            ): Double? {
+                val samples = outgoingSamples ?: return null
+                return LoudnessModel.meanLoudnessClosed(samples, startSec, endSec)
+            }
         }
     }
 
@@ -1320,6 +1541,11 @@ object CupertinoAutoMixBridge {
             incomingRamps = inRamps,
             outgoingDownbeats = outDownbeats,
             incomingDownbeats = inDownbeats,
+            relationshipIndex = when {
+                decision.relationship < 1.0 -> 0
+                decision.relationship > 1.0 -> 2
+                else -> 1
+            },
         ) ?: return null
         return ScheduleAdmission.Result(
             outcome = ScheduleAdmission.Outcome.ADMITTED,
@@ -1359,6 +1585,8 @@ object CupertinoAutoMixBridge {
         // (tempoRideRates / RateSchedule.beatMatchedRates) and their 0.5 s grid rateLane -- never
         // to the raw catalog 2.0 endpoint.
         val scheduledLanes = rateLanesFromAdmission(decision.scheduleAdmission)
+        val mappedIncomingStartSec = scheduledLanes?.second?.steps?.firstOrNull()?.songStartSec
+            ?: decision.incoming.startSec
         val outExitRate = (
             scheduledLanes?.first?.steps?.lastOrNull()?.rate?.toDouble()
                 ?: rates.first
@@ -1367,6 +1595,7 @@ object CupertinoAutoMixBridge {
             scheduledLanes?.second?.steps?.firstOrNull()?.rate?.toDouble()
                 ?: rates.second
             ).coerceIn(MIN_RATE, MAX_RATE)
+        val admission = decision.scheduleAdmission
         val styleRender = style?.let { def ->
             styleRender(
                 def,
@@ -1377,6 +1606,11 @@ object CupertinoAutoMixBridge {
                 outgoingSpan,
                 outgoingStyleBpm,
                 incomingStyleBpm,
+                sharedRamps = if (admission != null && decision.family != null) {
+                    admission.outgoingRamps to admission.incomingRamps
+                } else {
+                    null
+                },
             )
         }
         val ramp = style?.let { tsRampWindow(it, decision.outgoing.startSec, decision.outgoing.endSec, outExitRate) } ?: (0f to 1f)
@@ -1400,9 +1634,10 @@ object CupertinoAutoMixBridge {
         return CupertinoAutoMixDecision(
             plan = SmartAutoMixPlan(
                 outgoingStartMs = outgoingStartMs,
-                incomingStartMs = incomingStartMs,
+                incomingStartMs = (mappedIncomingStartSec * 1_000.0).roundToLong(),
                 // Wall-clock transition duration (target aligned schedule when available).
                 durationMs = scheduledDurationMs ?: (outgoingSpan * 1_000.0).roundToLong(),
+                incomingAutomationStartMs = (decision.incoming.startSec * 1_000.0).roundToLong(),
                 // Song-time spans for style gain/filter/DSP progress, independent of the wall clock.
                 outgoingSpanMs = (outgoingSpan * 1_000.0).roundToLong(),
                 incomingSpanMs = (incomingSpan * 1_000.0).roundToLong(),
@@ -1457,6 +1692,7 @@ object CupertinoAutoMixBridge {
         transitionSeconds: Double,
         outgoingBpm: Double,
         incomingBpm: Double,
+        sharedRamps: Pair<List<ResolvedRamp>, List<ResolvedRamp>>? = null,
     ): StyleRender? {
         if (transitionSeconds <= 0.0) return null
         val program = PureDataRenderer().render(
@@ -1485,10 +1721,10 @@ object CupertinoAutoMixBridge {
         // Exact absolute song-time ramps for the audio thread's 64-frame filter evaluation
         // (TahoeDsp27 evaluates the target ramps at the sub-block's song time). The sampled
         // LaneTracks above remain the 20 ms controller/legacy fallback.
-        val outgoingRamps = LaneExpander.resolveRamps(
+        val outgoingRamps = sharedRamps?.first ?: LaneExpander.resolveRamps(
             style, true, outgoingStartSec, outgoingEndSec, outgoingBpm, outgoingDynamic,
         )
-        val incomingRamps = LaneExpander.resolveRamps(
+        val incomingRamps = sharedRamps?.second ?: LaneExpander.resolveRamps(
             style, false, incomingStartSec, incomingEndSec, incomingBpm, incomingDynamic,
         )
         val filters = AutoMixStyleFilters(
@@ -1671,8 +1907,37 @@ object CupertinoAutoMixBridge {
         val schedule = admission?.schedule ?: return null
         val outgoing = scheduleLane(schedule.outgoing, LaneExpander.timeStretchRamp(admission.outgoingRamps))
             ?: return null
-        val incoming = scheduleLane(schedule.incoming, LaneExpander.timeStretchRamp(admission.incomingRamps))
+        val rawIncoming = scheduleLane(schedule.incoming, LaneExpander.timeStretchRamp(admission.incomingRamps))
             ?: return null
+        // Dual-deck adapter for upstream right-aligned incoming lane (inTransitionStart > 0):
+        // prepend one exact constant-rate segment over [0, inTransitionStart] from songFrom to
+        // in.start so incoming song position is continuous on shared transition time, reaches
+        // in.start at t=inTransitionStart and in.end at t=outDuration.
+        val inTransitionStart = rawIncoming.steps.first().transitionStartSec
+        val incoming = if (inTransitionStart > 1e-9) {
+            val inStartSong = rawIncoming.steps.first().songStartSec
+            val tsRateStart = LaneExpander.timeStretchRamp(admission.incomingRamps)?.startValue ?: 1.0
+            val rPre = if (tsRateStart.isFinite() && tsRateStart > 0.0) tsRateStart else 1.0
+            val preSongFrom = (inStartSong - inTransitionStart * rPre).coerceAtLeast(0.0)
+            val preSteps = ArrayList<AutoMixRateStep>()
+            if (inStartSong > preSongFrom + 1e-9) {
+                val preRate = ((inStartSong - preSongFrom) / inTransitionStart).toFloat()
+                preSteps.add(
+                    AutoMixRateStep(
+                        preSongFrom, inStartSong, preRate,
+                        transitionStartSec = 0.0,
+                        transitionEndSec = inTransitionStart,
+                    )
+                )
+            }
+            preSteps.addAll(rawIncoming.steps)
+            AutoMixRateLane(
+                preSteps.first().songStartSec, rawIncoming.songEndSec,
+                preSteps.first().rate.toDouble(), rawIncoming.endRate, preSteps,
+            )
+        } else {
+            rawIncoming
+        }
         return outgoing to incoming
     }
 
@@ -1680,7 +1945,7 @@ object CupertinoAutoMixBridge {
         steps: List<ScheduleAdmission.Step>,
         ramp: ResolvedRamp?,
     ): AutoMixRateLane? {
-        if (ramp == null || steps.isEmpty()) return null
+        if (steps.isEmpty()) return null
         val mapped = ArrayList<AutoMixRateStep>(steps.size)
         for (step in steps) {
             val rate = step.rate
@@ -1693,10 +1958,9 @@ object CupertinoAutoMixBridge {
                 )
             )
         }
-        // Actual schedule endpoints: for equal spans alignedBeatSchedule27 runs both lanes at 1x
-        // even though the catalog ts_rate endpoints (validated during admission) are 1->2/2->1.
         return AutoMixRateLane(
-            ramp.startSec, ramp.endSec,
+            ramp?.startSec ?: mapped.first().songStartSec,
+            ramp?.endSec ?: mapped.last().songEndSec,
             mapped.first().rate.toDouble(), mapped.last().rate.toDouble(), mapped,
         )
     }

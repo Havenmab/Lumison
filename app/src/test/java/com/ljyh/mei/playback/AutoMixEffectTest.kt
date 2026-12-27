@@ -13,6 +13,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import org.junit.Assert.assertEquals
@@ -452,7 +453,7 @@ class AutoMixEffectTest {
             )
         )
         // rate 4 -> 0.5 beats = 12 000 samples; the dry/wet pair is equal-power:
-        // dry = cos(mix*pi/2), wet = sin(mix*pi/2), smoothed over 2 ms (TahoeDsp27)
+        // dry = cos(mix*pi/2), wet = sin(mix*pi/2), smoothed with 8.7 ms time constant (TahoeDsp27 beta44)
         val output = FloatArray(13_500) { index ->
             val input = if (index == 0) 1f else 0.4f
             dsp.process(input, 0)
@@ -561,9 +562,9 @@ class AutoMixEffectTest {
         )
         val output = FloatArray(20_000) { index -> dsp.process(if (index == 0) 1f else 0f, 0) }
 
-        // TahoeDsp27 L528-537 wet-only AUX branch: AUReverb2 output (wetPercent 100 -> wet only,
-        // which is 0 on the first frame) -> HP2 10Hz/LP2 22kHz -> wetGain; the main dry path is
-        // not added here. The tail arrives after the shortest ring (389 frames at 48 kHz).
+        // TahoeDsp27 beta44 wet-only AUX branch: AUReverb2 output (wetPercent 100 -> wet only,
+        // which is 0 on the first frame) -> LP2 22 kHz (HP2 10 Hz default bypassed per G8) ->
+        // wetGain; the main dry path is not added here. Tail after shortest ring (389 at 48 kHz).
         assertEquals(0f, output[0], 1e-4f)
         var energy = 0.0
         for (index in 1_200 until 6_000) energy += output[index] * output[index].toDouble()
@@ -571,10 +572,11 @@ class AutoMixEffectTest {
     }
 
     @Test
-    fun auxReverbDryWetZeroStillAppliesTheWetBranchHp2Lp2() {
-        // TahoeDsp27 L334/L528-537: the wet branch always runs HP2 10 Hz -> LP2 22 kHz before
-        // fx_mixer_wet. At fx_reverb_dry_wet = 0 AUReverb2 is a passthrough (out = send), so the
-        // output is exactly the HP2/LP2-filtered send/delay signal, with no reverb tail added.
+    fun auxReverbDryWetZeroBypassesDefaultHp2AndAppliesLp2WetBranch() {
+        // TahoeDsp27 beta44 G8 (L613-620): default fx_hp_cutoff_frequency = 10 Hz fails the strict
+        // hp2Fc > 10 rule so HP2 is bypassed; LP2 22 kHz runs because 22000 < sr*0.4995. At
+        // fx_reverb_dry_wet = 0 AUReverb2 is a passthrough (out = send), so the wet output is
+        // exactly the LP2-filtered send/delay signal and DC is preserved (not HP2-attenuated).
         val dsp = AutoMixEffectDsp()
         dsp.configure(sampleRate, 1)
         dsp.apply(
@@ -590,11 +592,6 @@ class AutoMixEffectTest {
         )
         val output = FloatArray(20_000) { index -> dsp.process(if (index == 0) 1f else 0f, 0) }
 
-        val hp = AutoMixStyle8Filter.Section(
-            AutoMixStyle8Filter.coefficients(
-                AutoMixFilterKind.HIGHPASS, 10f, 0f, sampleRate.toDouble(),
-            ),
-        )
         val lp = AutoMixStyle8Filter.Section(
             AutoMixStyle8Filter.coefficients(
                 AutoMixFilterKind.LOWPASS, 22000f, 0f, sampleRate.toDouble(),
@@ -603,10 +600,15 @@ class AutoMixEffectTest {
         val frame = FloatArray(1)
         for (index in output.indices) {
             frame[0] = if (index == 0) 1f else 0f
-            hp.processInPlace(frame, 1)
             lp.processInPlace(frame, 1)
-            assertEquals("HP2/LP2 wet branch frame " + index, frame[0], output[index], 1e-6f)
+            assertEquals("LP2-only wet branch frame " + index, frame[0], output[index], 1e-6f)
         }
+        // DC passes without 10 Hz HP2 attenuation: after 100 ms of constant 1.0 it stays ~1.0.
+        var dcOut = 0f
+        repeat(4_800) {
+            dcOut = dsp.process(1f, 0)
+        }
+        assertEquals("AUX default wet branch preserves DC (HP2 bypassed)", 1.0f, dcOut, 1e-3f)
     }
 
     @Test
@@ -762,29 +764,57 @@ class AutoMixEffectTest {
 
     @Test
     fun remixFiltersRunAfterTheRepeater() {
-        // TahoeDsp27.processSubBlock L395-435: the repeater captures/plays back ahead of FilterA/B
-        // (pre-FX). An impulse looped one beat later must come back with the same first filtered
-        // sample as the direct path; with the old pre-repeater filter it was filtered twice and
-        // came back as b0*b0.
+        // TahoeDsp27.processSubBlock L395-435: repeater captures/plays back ahead of Filter A/B.
+        // With G2's 10 ms crossfade, the direct path applies (repeater -> crossfaded Filter A).
+        // Pre-repeater filtering instead bakes the filter into the captured loop so the loop
+        // start replays ~1.0 of looped dry-ish sample rather than the freshly filtered b0.
+        val effectSettings = AutoMixEffectSettings(
+            repeaterOn = true,
+            repeaterRate = 4f, // REPEATER_BEATS[4] = 0.5 beat = 12 000 frames at 120 bpm
+            repeaterMix = 1f,
+            beatsPerMinute = 120f,
+        )
+        val filterSettings = AutoMixFilterSettings(remixFilterAHz = 1_000f, remixFilterAType = 0)
         val dsp = AutoMixEffectDsp()
         dsp.configure(sampleRate, 1)
-        dsp.apply(
-            AutoMixEffectSettings(
-                repeaterOn = true,
-                repeaterRate = 4f, // REPEATER_BEATS[4] = 0.5 beat = 12 000 frames at 120 bpm
-                repeaterMix = 1f,
-                beatsPerMinute = 120f,
-            )
-        )
-        dsp.applyFilters(AutoMixFilterSettings(remixFilterAHz = 1_000f, remixFilterAType = 0))
+        dsp.apply(effectSettings)
+        dsp.applyFilters(filterSettings)
+
+        val repeaterOnly = AutoMixEffectDsp()
+        repeaterOnly.configure(sampleRate, 1)
+        repeaterOnly.apply(effectSettings)
+        val postFilterRef = AutoMixFilterDsp()
+        postFilterRef.configure(sampleRate, 1)
+        postFilterRef.apply(filterSettings)
+
+        val preFilterRef = AutoMixFilterDsp()
+        preFilterRef.configure(sampleRate, 1)
+        preFilterRef.apply(filterSettings)
+        val wrongOrderRepeater = AutoMixEffectDsp()
+        wrongOrderRepeater.configure(sampleRate, 1)
+        wrongOrderRepeater.apply(effectSettings)
+
         val loopFrames = 12_000
-        val output = FloatArray(loopFrames + 200) { index -> dsp.process(if (index == 0) 1f else 0f, 0) }
-        val b0 = AutoMixBiquadCoefficients.remix(false, 1_000.0, 0.0, sampleRate).b0
-        assertEquals("first filtered impulse", b0, output[0], 1e-6f)
-        assertEquals("loop replay filtered once", b0, output[loopFrames], 1e-5f)
+        var loopActual = 0f
+        var loopWrongOrder = 0f
+        for (index in 0 until loopFrames + 200) {
+            val input = if (index == 0) 1f else 0f
+            val expected = postFilterRef.processRemix(repeaterOnly.process(input, 0), 0)
+            val actual = dsp.process(input, 0)
+            assertEquals("repeater -> crossfaded Filter A frame $index", expected, actual, 1e-5f)
+            val wrongOrder = wrongOrderRepeater.process(preFilterRef.processRemix(input, 0), 0)
+            if (index == 0) {
+                // First sample is still ~dry because the 10 ms mix starts at fxFadeAlpha.
+                assertTrue("first sample crossfades rather than instant full LP: $actual", actual > 0.99f)
+            }
+            if (index == loopFrames) {
+                loopActual = actual
+                loopWrongOrder = wrongOrder
+            }
+        }
         assertTrue(
-            "pre-repeater filtering would replay b0*b0, got " + output[loopFrames],
-            kotlin.math.abs(output[loopFrames] - b0 * b0) > 1e-3f,
+            "post-repeater filter gives filtered b0-scale replay ($loopActual) unlike pre-repeater ($loopWrongOrder)",
+            kotlin.math.abs(loopActual - loopWrongOrder) > 0.5f,
         )
     }
 
@@ -807,11 +837,12 @@ class AutoMixEffectTest {
         val gaterOnly = AutoMixEffectDsp()
         gaterOnly.configure(sampleRate, 1)
         gaterOnly.apply(gaterSettings)
-        val coefficients = AutoMixBiquadCoefficients.remix(false, 1_000.0, 0.0, sampleRate)
-        val filter = AutoMixBiquadState()
+        val filterRef = AutoMixFilterDsp()
+        filterRef.configure(sampleRate, 1)
+        filterRef.apply(AutoMixFilterSettings(remixFilterAHz = 1_000f, remixFilterAType = 0))
         for (index in 0 until 2_000) {
             val input = if (index == 0) 1f else 0f
-            val filtered = filter.process(input, coefficients)
+            val filtered = filterRef.processRemix(input, 0)
             assertEquals("frame $index", gaterOnly.process(filtered, 0), combined.process(input, 0), 1e-5f)
         }
     }
@@ -869,14 +900,24 @@ class AutoMixEffectTest {
         input.flip()
         processor.queueInput(input)
         val output = processor.getOutput().order(ByteOrder.nativeOrder())
-        val b0 = AutoMixBiquadCoefficients.remix(false, 1_000.0, 0.0, sampleRate).b0
-        assertEquals("direct filtered sample", b0, output.float, 1e-6f)
-        var loopSample = Float.NaN
-        for (index in 1 until frames) {
-            val value = output.float
-            if (index == 12_000) loopSample = value
+        val actual = FloatArray(frames) { output.float }
+        val repeaterOnly = AutoMixEffectDsp()
+        repeaterOnly.configure(sampleRate, 1)
+        repeaterOnly.apply(
+            AutoMixEffectSettings(
+                repeaterOn = true,
+                repeaterRate = 4f,
+                repeaterMix = 1f,
+                beatsPerMinute = 120f,
+            ),
+        )
+        val filterRef = AutoMixFilterDsp()
+        filterRef.configure(sampleRate, 1)
+        filterRef.apply(AutoMixFilterSettings(remixFilterAHz = 1_000f, remixFilterAType = 0))
+        for (index in 0 until frames) {
+            val expected = filterRef.processRemix(repeaterOnly.process(if (index == 0) 1f else 0f, 0), 0)
+            assertEquals("effect chain node sample $index", expected, actual[index], 1e-5f)
         }
-        assertEquals("loop replay filtered once", b0, loopSample, 1e-5f)
         processor.reset()
     }
 
@@ -1346,5 +1387,307 @@ class AutoMixEffectTest {
 
         val tail = feed(4_800) // recovery completes at 200 ms
         assertEquals("unity after recovery", 0.5f, tail[tail.size - 2], 1e-3f)
+    }
+
+    @Test
+    fun auxDelayTapPositionIsEightTenthsSecondsAtEightKilohertz() {
+        // P0-4(a) / Core27Check.verifyDynamicDelay geometry: 0.8 s * 8000 Hz = 6400 samples.
+        val sr = 8_000
+        val dsp = AutoMixEffectDsp()
+        dsp.configure(sr, 2)
+        dsp.apply(
+            AutoMixEffectSettings(
+                dryGain = 0f,
+                wetGain = 1f,
+                sendGain = 1f,
+                delayDryWet = 1f,
+                delaySeconds = 0.8f,
+                delayFeedback = 0f,
+                delayLowPassHz = 2_500f,
+            )
+        )
+        val left = FloatArray(6_401)
+        val right = FloatArray(6_401)
+        val inFrame = FloatArray(2)
+        val outFrame = FloatArray(2)
+        for (index in 0 until 6_401) {
+            inFrame[0] = if (index == 0) 1f else 0f
+            inFrame[1] = inFrame[0]
+            dsp.processFrame(inFrame, outFrame)
+            left[index] = outFrame[0]
+            right[index] = outFrame[1]
+        }
+        assertEquals("nothing at 6399 left", 0.0, left[6_399].toDouble(), 1e-6)
+        assertEquals("nothing at 6399 right", 0.0, right[6_399].toDouble(), 1e-6)
+        assertTrue("tap at 6400 left > 0: " + left[6_400], left[6_400] > 0f)
+        assertEquals("raw tap amplitude at 6400", 1.0, left[6_400].toDouble(), 1e-4)
+        assertEquals("raw tap amplitude right at 6400", 1.0, right[6_400].toDouble(), 1e-4)
+    }
+
+    @Test
+    fun auxDelayWetMixUsesRawTapWhileFeedbackStaysLowPassDamped() {
+        // P0-4(b) / D7-06 discriminator: LP cutoff 200 Hz would give only ~0.0258 on the first
+        // sample of a one-pole LP impulse response, whereas the raw delay tap is 1.0.
+        val base = AutoMixEffectSettings(
+            dryGain = 0f,
+            wetGain = 1f,
+            sendGain = 1f,
+            delayDryWet = 1f,
+            delaySeconds = 0.1f, // 4800 frames at 48 kHz
+            delayFeedback = 0f,
+            delayLowPassHz = 200f,
+        )
+        val rawDsp = AutoMixEffectDsp()
+        rawDsp.configure(sampleRate, 2)
+        rawDsp.apply(base)
+        val inFrame = FloatArray(2)
+        val outFrame = FloatArray(2)
+        val firstEcho = FloatArray(2)
+        var sample4799 = 0f
+        for (frame in 0..4_800) {
+            inFrame[0] = if (frame == 0) 1f else 0f
+            inFrame[1] = inFrame[0]
+            rawDsp.processFrame(inFrame, outFrame)
+            if (frame == 4_799) sample4799 = outFrame[0]
+            if (frame == 4_800) {
+                firstEcho[0] = outFrame[0]
+                firstEcho[1] = outFrame[1]
+            }
+        }
+        assertEquals(0f, sample4799, 1e-6f)
+        assertEquals("wet mix reads un-LP'd raw delay tap L", 1.0f, firstEcho[0], 1e-4f)
+        assertEquals("wet mix reads un-LP'd raw delay tap R", 1.0f, firstEcho[1], 1e-4f)
+
+        // Feedback 0.5 with 200 Hz LP: second echo is damped by the feedback LP (first echo raw).
+        val fbDsp = AutoMixEffectDsp()
+        fbDsp.configure(sampleRate, 2)
+        fbDsp.apply(base.copy(delayFeedback = 0.5f))
+        var echo1 = 0f
+        var echo2 = 0f
+        for (frame in 0..9_600) {
+            inFrame[0] = if (frame == 0) 1f else 0f
+            inFrame[1] = inFrame[0]
+            fbDsp.processFrame(inFrame, outFrame)
+            if (frame == 4_800) echo1 = outFrame[0]
+            if (frame == 9_600) echo2 = outFrame[0]
+        }
+        val lpAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 200.0 / sampleRate)).toFloat()
+        assertEquals(1.0f, echo1, 1e-4f)
+        assertTrue("second echo present but feedback-LP damped: $echo2", echo2 > 1e-3f && echo2 < 0.05f)
+        // Ring value written at frame 4800 was LP output * 0.5 = lpAlpha * 0.5.
+        assertEquals(lpAlpha * 0.5f, echo2, 1e-4f)
+    }
+
+    @Test
+    fun gaterNoiseGainDependsOnNoiseLevelNotCutoff() {
+        val gater = AutoMixGaterDsp()
+        val sr = 48_000
+        val noiseLevel = 0.5f
+        val noiseCutoff = 0.5f
+        val depth = 0.5f
+        gater.apply(
+            rateIndex = 7f,
+            depth = depth,
+            pulseWidth = 0.5f,
+            noiseLevel = noiseLevel,
+            noiseCutoff = noiseCutoff,
+            beatsPerMinute = 120f,
+            sampleRate = sr,
+            on = true,
+        )
+        val expectedNoiseGain = 10.0.pow(3.0 * (noiseLevel - 1.0)).toFloat()
+        val oldProductGain = 10.0.pow(3.0 * (noiseLevel * noiseCutoff - 1.0)).toFloat()
+        val beatFrames = 60.0 * sr / 120.0
+        val inc = 2.0 * PI / (REMIX_LFO_BEATS[7] * beatFrames)
+        var phase = 0.0
+        var seed = 0x13579BDF.toInt()
+        var noiseLp = 0f
+        for (frame in 0 until 64) {
+            var x = seed
+            x = x xor (x shl 13)
+            x = x xor (x ushr 17)
+            x = x xor (x shl 5)
+            seed = x
+            val noise = (x shr 8) * (1.0f / 8_388_608.0f)
+            noiseLp += (noise - noiseLp) * noiseCutoff
+            val open = ((sin(phase) - (-0.1)) / 0.2).coerceIn(0.0, 1.0)
+            val gain = (1.0 - depth * (1.0 - open)).toFloat()
+            val expected = noiseLp * expectedNoiseGain * gain
+            val actual = gater.process(0f, 0)
+            assertEquals("gater noise sample $frame", expected, actual, 1e-6f)
+            phase += inc
+            if (phase >= 2.0 * PI) phase -= 2.0 * PI
+            gater.advance()
+        }
+        assertTrue(kotlin.math.abs(expectedNoiseGain - oldProductGain) > 0.01f)
+
+        // Gate active follows rxGateOn (on): off produces exact dry even with depth/noise set.
+        gater.apply(7f, 1f, 0.5f, 1f, 1f, 120f, sr, on = false)
+        assertEquals(0.73f, gater.process(0.73f, 0), 0f)
+    }
+
+    @Test
+    fun repeaterDryWetSmoothingUsesEightPointSevenMillisecondConstant() {
+        val rep = AutoMixRepeaterDsp()
+        rep.configure(sampleRate, 1)
+        rep.apply(bpm = 120f, rate = 3f, mix = 1f, on = true)
+        val alpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.0087))).toFloat()
+        val alpha2ms = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.002))).toFloat()
+        var refDry = 1f
+        var refWet = 0f
+        for (frame in 0 until 1_000) {
+            refDry += alpha * (0f - refDry + 1e-10f)
+            refWet += alpha * (1f - refWet + 1e-10f)
+            if (kotlin.math.abs(0f - refDry) < 1e-5f) refDry = 0f
+            if (kotlin.math.abs(1f - refWet) < 1e-5f) refWet = 1f
+            rep.process(0f, 0)
+            val (dry, wet) = rep.smoothedGains()
+            assertEquals("dry smoother frame $frame", refDry, dry, 1e-6f)
+            assertEquals("wet smoother frame $frame", refWet, wet, 1e-6f)
+            if (frame == 0) {
+                assertTrue("8.7 ms alpha ($wet) is much slower than old 2 ms ($alpha2ms)", wet < alpha2ms * 0.4f)
+            }
+        }
+    }
+
+    @Test
+    fun repeaterWrapSpliceBlendsTowardHeadIdxNotFixedBufferZero() {
+        // P1-7: loop head samples are non-uniform so buffer[headIdx] != buffer[0].
+        val rep = AutoMixRepeaterDsp()
+        rep.configure(sampleRate, 1)
+        val bpm = 120f
+        val rate = 3f // 1 beat = 24 000 frames
+        val loopFrames = 24_000
+        rep.apply(bpm, rate, 1f, true)
+
+        fun captured(i: Int): Float = if (i < 120) 0.1f + i * 0.003f else 0.8f
+        for (i in 0 until loopFrames) {
+            assertEquals("capture passes live through $i", captured(i), rep.process(captured(i), 0), 1e-6f)
+        }
+
+        val xfade = minOf(loopFrames / 4, (sampleRate * 0.002).toInt())
+        val remainList = listOf(48, 24, 1).sortedDescending() // positions ascending
+        val outputs = HashMap<Int, Float>()
+        val lastTarget = loopFrames - remainList.last()
+        for (pos in 0..lastTarget) {
+            val out = rep.process(0.123f, 0)
+            for (remain in remainList) {
+                if (pos == loopFrames - remain) outputs[remain] = out
+            }
+        }
+        for (remain in remainList) {
+            val headIdx = minOf(loopFrames - 1, xfade - remain)
+            val w = (0.5 - 0.5 * kotlin.math.cos(PI * remain / xfade)).toFloat()
+            val tailSample = captured(loopFrames - remain)
+            val expected = tailSample * w + captured(headIdx) * (1f - w)
+            val oldExpected = tailSample * w + captured(0) * (1f - w)
+            val actual = outputs[remain]!!
+            assertEquals("splice remain=$remain headIdx=$headIdx", expected, actual, 1e-4f)
+            assertTrue(
+                "test must discriminate headIdx from buffer[0] at remain=$remain: expected=$expected old=$oldExpected",
+                kotlin.math.abs(expected - oldExpected) > 1e-2f,
+            )
+        }
+    }
+
+    @Test
+    fun repeaterDynamicCapacityDoesNotTruncateFortyFiveBpmTwoBeatLoop() {
+        // Core27Check 45 BPM 2-beat capacity vector: 8000 Hz, rate index 2 (2 beats) -> 21 333 frames.
+        val sr = 8_000
+        val rep = AutoMixRepeaterDsp()
+        rep.configure(sr, 1)
+        val bpm = 45f
+        val rate = 2f
+        val loopFrames = kotlin.math.round(2.0 * 60.0 * sr / bpm).toInt()
+        assertEquals(21_333, loopFrames)
+        rep.apply(bpm, rate, 1f, true)
+        val total = loopFrames + 500
+        var atTarget = 0f
+        for (frame in 0 until total) {
+            val input = if (frame in 100..119) 0.8f else 0f
+            val out = rep.process(input, 0)
+            if (frame == loopFrames + 110) atTarget = out
+        }
+        assertTrue("45 BPM 2-beat loop must replay without truncation, got $atTarget", atTarget >= 0.4f)
+    }
+
+    @Test
+    fun core26GainScheduleSeedsGainImmediatelyWhenArmedAtNonZeroPosition() {
+        // C26-15 / D7 gainSeeded: arming a new gain timeline after 128 processed frames starts
+        // from the timeline gain at that position (0), not residual currentOutGain (1).
+        val filterState = AutoMixFilterState()
+        val processor = AutoMixEffectProcessor(AutoMixEffectState(), filterState)
+        processor.configure(AudioProcessor.AudioFormat(sampleRate, 1, C.ENCODING_PCM_FLOAT))
+        processor.flush(AudioProcessor.StreamMetadata.Builder().setPositionOffsetUs(0L).build())
+
+        fun feed(frames: Int): FloatArray {
+            val buffer = ByteBuffer.allocateDirect(frames * Float.SIZE_BYTES).order(ByteOrder.nativeOrder())
+            repeat(frames) { buffer.putFloat(1.0f) }
+            buffer.flip()
+            processor.queueInput(buffer)
+            val output = processor.getOutput().order(ByteOrder.nativeOrder())
+            return FloatArray(frames) { output.float }
+        }
+        feed(128)
+        val startSec = 128.0 / sampleRate
+        val ramps = listOf(
+            ResolvedRamp("RECEIVE_MIXER", "out_gain", startSec, 1.0, 0.0, 1.0, Curve.LINEAR),
+        )
+        val emptyFilters = AutoMixStyleFilters(10.0, AutoMixLaneFilter(), AutoMixLaneFilter())
+        filterState.armSchedule(
+            filters = emptyFilters,
+            lane = AutoMixLaneFilter(),
+            ramps = ramps,
+            startMs = 0L,
+            endMs = 10_000L,
+            outGainInDsp = true,
+            gainRampPerFrame = true,
+        )
+        val out = feed(128)
+        assertTrue("first sample must seed gain=0 at position 128, got " + out[0], kotlin.math.abs(out[0]) <= 1e-3f)
+        processor.reset()
+    }
+
+    @Test
+    fun core27DspWindowUsesStrictBlockOverlapWithoutLegacyMargins() {
+        // F3.4 / P2-1: Core27 applies schedule settings only when [blockStart, blockEnd] overlaps
+        // [10 s, 20 s]; a block ending at 9.901 s or starting at 21 s is outside even though it
+        // lies inside the old [9.85 s, 25 s] window.
+        val ramps = listOf(
+            ResolvedRamp("RECEIVE_MIXER", "out_gain", 0.0, 30.0, 0.5, 0.5, Curve.LINEAR),
+        )
+        val filters = AutoMixStyleFilters(30.0, AutoMixLaneFilter(), AutoMixLaneFilter())
+        val filterState = AutoMixFilterState()
+        filterState.armSchedule(
+            filters = filters,
+            lane = filters.outgoing,
+            ramps = ramps,
+            startMs = 10_000L,
+            endMs = 20_000L,
+            outGainInDsp = true,
+            gainRampPerFrame = false,
+        )
+        val processor = AutoMixEffectProcessor(AutoMixEffectState(), filterState)
+        processor.configure(AudioProcessor.AudioFormat(sampleRate, 1, C.ENCODING_PCM_FLOAT))
+
+        fun firstSampleAt(offsetUs: Long): Float {
+            processor.flush(AudioProcessor.StreamMetadata.Builder().setPositionOffsetUs(offsetUs).build())
+            val buffer = ByteBuffer.allocateDirect(64 * Float.SIZE_BYTES).order(ByteOrder.nativeOrder())
+            repeat(64) { buffer.putFloat(1.0f) }
+            buffer.flip()
+            processor.queueInput(buffer)
+            val output = processor.getOutput().order(ByteOrder.nativeOrder())
+            val first = output.float
+            output.clear()
+            return first
+        }
+
+        assertEquals(0.5f, firstSampleAt(15_000_000L), 1e-5f) // inside [10, 20]
+        assertEquals(0.5f, firstSampleAt(9_999_000L), 1e-5f) // [9999, 10000.333] overlaps 10 s
+        assertEquals(0.5f, firstSampleAt(19_999_000L), 1e-5f) // [19999, 20000.333] overlaps 20 s
+        assertEquals(1.0f, firstSampleAt(9_900_000L), 1e-5f) // old preroll [9.85, 10): NOT overlapping
+        assertEquals(1.0f, firstSampleAt(21_000_000L), 1e-5f) // old tail (20, 25]: NOT overlapping
+        assertEquals(1.0f, firstSampleAt(9_000_000L), 1e-5f) // far before window
+        processor.reset()
     }
 }

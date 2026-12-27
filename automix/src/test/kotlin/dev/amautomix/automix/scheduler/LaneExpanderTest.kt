@@ -6,10 +6,13 @@ import dev.amautomix.automix.catalog.Instruction
 import dev.amautomix.automix.catalog.Placement
 import dev.amautomix.automix.catalog.RelativeTime
 import dev.amautomix.automix.catalog.ScalarSpec
+import dev.amautomix.automix.catalog.StyleCatalog
 import dev.amautomix.automix.catalog.StyleDef
+import java.io.File
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 
 class LaneExpanderTest {
@@ -104,5 +107,89 @@ class LaneExpanderTest {
         )
         val ramps = LaneExpander.resolveRamps(style, true, 0.0, 10.0, 120.0, 0.5)
         assertNotNull(LaneExpander.timeStretchRamp(ramps))
+    }
+
+    @Test
+    fun shippedStylesResolveWithinRegionBoundsC2717() {
+        val file = generateSequence(File("").absoluteFile) { it.parentFile }
+            .map { File(it, "app/src/main/assets/automix/TransitionStyles.json") }
+            .firstOrNull { it.isFile }
+        assumeTrue(file != null, "app/src/main/assets/automix/TransitionStyles.json not found")
+        val catalog = file!!.inputStream().use(StyleCatalog::load)
+        for (styleId in listOf(8, 9, 12, 15, 16, 17, 18, 19, 20)) {
+            val style = catalog.byId(styleId)!!
+            for (outgoing in listOf(true, false)) {
+                val ramps = LaneExpander.resolveRamps(style, outgoing, 100.0, 108.0, 120.0, 0.5)
+                for (r in ramps) {
+                    assertTrue(r.startSec >= 100.0 - 1e-9, "style $styleId start: $r")
+                    assertTrue(r.endSec <= 108.0 + 1e-9, "style $styleId end: $r")
+                    assertTrue(r.endSec >= r.startSec - 1e-9, "style $styleId order: $r")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun clampsPlacementAndAutomationAndCollapsesReversedWindows() {
+        val style = StyleDef(
+            id = 99,
+            name = "clamp-test",
+            durationBars = 4,
+            outgoing = listOf(
+                Instruction(
+                    name = "MIXER",
+                    placement = Placement(RelativeTime(0.0, -50.0), RelativeTime(1.0, 50.0)),
+                    automations = listOf(
+                        Automation(
+                            parameterId = "full",
+                            startTime = RelativeTime(0.0, -10.0),
+                            endTime = RelativeTime(1.0, 10.0),
+                            startValue = ScalarSpec(0.0, null),
+                            endValue = ScalarSpec(1.0, null)
+                        ),
+                        Automation(
+                            parameterId = "reversed",
+                            startTime = RelativeTime(0.8, 0.0),
+                            endTime = RelativeTime(0.2, 0.0),
+                            startValue = ScalarSpec(0.0, null),
+                            endValue = ScalarSpec(1.0, null)
+                        ),
+                        Automation(
+                            parameterId = "nonFiniteValue",
+                            startTime = RelativeTime(0.0, 0.0),
+                            endTime = RelativeTime(0.5, 0.0),
+                            startValue = ScalarSpec(Double.NaN, null),
+                            endValue = ScalarSpec(1.0, null)
+                        )
+                    )
+                ),
+                Instruction(
+                    name = "MIXER",
+                    placement = Placement(RelativeTime(0.5, Double.NaN), RelativeTime(0.5, 0.0)),
+                    automations = listOf(
+                        Automation(
+                            parameterId = "nanPlacement",
+                            startTime = RelativeTime(0.0, Double.NEGATIVE_INFINITY),
+                            endTime = RelativeTime(1.0, 0.0)
+                        )
+                    )
+                )
+            )
+        )
+        val ramps = LaneExpander.resolveRamps(style, true, 100.0, 108.0, 120.0, 0.5)
+        assertEquals(3, ramps.size)
+        val full = ramps.single { it.parameterId == "full" }
+        assertEquals(100.0, full.startSec, tolerance)
+        assertEquals(108.0, full.endSec, tolerance)
+
+        val reversed = ramps.single { it.parameterId == "reversed" }
+        // aStart = 106.4, aEnd = 101.6 -> collapsed to their midpoint 104.0
+        assertEquals(104.0, reversed.startSec, tolerance)
+        assertEquals(104.0, reversed.endSec, tolerance)
+
+        val nanPlacement = ramps.single { it.parameterId == "nanPlacement" }
+        // Non-finite placement start falls back to lower bound 100.0; pEnd resolves to 104.0.
+        assertEquals(100.0, nanPlacement.startSec, tolerance)
+        assertEquals(104.0, nanPlacement.endSec, tolerance)
     }
 }

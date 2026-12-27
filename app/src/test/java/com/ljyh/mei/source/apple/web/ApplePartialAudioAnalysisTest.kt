@@ -46,4 +46,70 @@ class ApplePartialAudioAnalysisTest {
         assertNull(parseAudioAnalysisAttributes(JsonParser.parseString("{}").asJsonObject))
         assertEquals(120.0, bpmFromBeatIntervalsMs(listOf(0, 500, 1000, 1500, 2000)), 1e-6)
     }
+
+    @Test
+    fun camelCaseVocalStrengthsDecodeCompleteMap() {
+        val json = """
+            {"loudness":{"main":{"value":-8.0}},
+             "vocalActivity":[
+               {"startInMilliseconds":0,"endInMilliseconds":1000,"strength":"veryLow"},
+               {"startInMilliseconds":1000,"endInMilliseconds":2000,"strength":"veryHigh"},
+               {"startInMilliseconds":2000,"endInMilliseconds":3000,"strength":"very-low"},
+               {"startInMilliseconds":3000,"endInMilliseconds":4000,"strength":"very_high"}
+             ]}
+        """.trimIndent()
+        val parsed = parseAudioAnalysisAttributes(JsonParser.parseString(json).asJsonObject)!!
+        assertTrue(parsed.vocalMapResolved)
+        assertEquals(listOf(0, 4, 0, 4), parsed.vocalActivity.map { it.strengthRank })
+    }
+
+    @Test
+    fun partialInvalidVocalArrayIsDiscardedAsUnresolved() {
+        val badStrength = """
+            {"loudness":{"main":{"value":-8.0}},
+             "vocalActivity":[
+               {"startInMilliseconds":0,"endInMilliseconds":1000,"strength":"high"},
+               {"startInMilliseconds":1000,"endInMilliseconds":2000,"strength":"loud"}
+             ]}
+        """.trimIndent()
+        val badStrengthParsed = parseAudioAnalysisAttributes(JsonParser.parseString(badStrength).asJsonObject)!!
+        assertEquals(false, badStrengthParsed.vocalMapResolved)
+        assertTrue(badStrengthParsed.vocalActivity.isEmpty())
+
+        val badTimes = """
+            {"loudness":{"main":{"value":-8.0}},
+             "vocalActivity":[
+               {"startInMilliseconds":0,"endInMilliseconds":1000,"strength":"low"},
+               {"startInMilliseconds":2000,"endInMilliseconds":2000,"strength":"low"}
+             ]}
+        """.trimIndent()
+        val badTimesParsed = parseAudioAnalysisAttributes(JsonParser.parseString(badTimes).asJsonObject)!!
+        assertEquals(false, badTimesParsed.vocalMapResolved)
+        assertTrue(badTimesParsed.vocalActivity.isEmpty())
+    }
+
+    @Test
+    fun absentVocalFieldIsUnresolvedNotEmptyMap() {
+        val parsed = parseAudioAnalysisAttributes(
+            JsonParser.parseString("""{"loudness":{"main":{"value":-8.0}}}""").asJsonObject,
+        )!!
+        assertEquals(false, parsed.vocalMapResolved)
+        assertTrue(parsed.vocalActivity.isEmpty())
+    }
+
+    @Test
+    fun vocalActivitiesFallbackDoesNotConcatenateWithVocalActivity() {
+        val json = """
+            {"loudness":{"main":{"value":-8.0}},
+             "vocalActivity":[{"startInMilliseconds":0,"endInMilliseconds":1000,"strength":"medium"}],
+             "vocalActivities":[
+               {"startInMilliseconds":1000,"endInMilliseconds":2000,"strength":"high"},
+               {"startInMilliseconds":2000,"endInMilliseconds":3000,"strength":"invalid"}
+             ]}
+        """.trimIndent()
+        val parsed = parseAudioAnalysisAttributes(JsonParser.parseString(json).asJsonObject)!!
+        assertTrue(parsed.vocalMapResolved)
+        assertEquals(1, parsed.vocalActivity.size)
+        assertEquals(2, parsed.vocalActivity[0].strengthRank)
+    }
 }

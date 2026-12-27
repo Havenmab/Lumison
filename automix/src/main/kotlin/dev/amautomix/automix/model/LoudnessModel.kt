@@ -130,15 +130,37 @@ object LoudnessModel {
     val WINDOW_LEAD_50: DoubleArray = doubleArrayOf(-0.5, 1.0, 1.0)
 
     /**
-     * sampling frequency = sampleCount / durationSeconds; native forces 2.0 when
-     * rint(value) == 2.0. Returns null when count < 1 or duration <= 0.
-     * (LoudnessCurve carries samplingFrequency in the payload; there is no
-     * hard-coded interval in the binary.)
+     * sampling frequency = sampleCount / durationSeconds; native ARM64 frinta rounds
+     * ties away from zero and forces 2.0 when that rounded value == 2.0, i.e. exactly
+     * when value is in [1.5, 2.5) (2.5 itself returns raw 2.5). Returns null when
+     * count < 1 or duration <= 0 (or NaN).
      */
     fun samplingFrequency(sampleCount: Int, durationSeconds: Double): Double? {
         if (sampleCount < 1 || !(durationSeconds > 0.0)) return null
         val value = sampleCount.toDouble() / durationSeconds
-        return if (Math.rint(value) == 2.0) 2.0 else value
+        return if (value >= 1.5 && value < 2.5) 2.0 else value
+    }
+
+    /**
+     * Closed-interval arithmetic mean over samples with songTime in [startSec, endSec].
+     * Returns null when no sample lies in the window or the resulting mean is non-finite.
+     */
+    fun meanLoudnessClosed(
+        samples: List<LoudnessSample>,
+        startSec: Double,
+        endSec: Double
+    ): Double? {
+        var sum = 0.0
+        var count = 0
+        for (sample in samples) {
+            if (sample.songTime >= startSec && sample.songTime <= endSec) {
+                sum += sample.value
+                count++
+            }
+        }
+        if (count == 0) return null
+        val mean = sum / count.toDouble()
+        return if (mean.isFinite()) mean else null
     }
 
     /**
@@ -172,10 +194,12 @@ object LoudnessModel {
      */
 
     /**
-     * 0x2c0b71200 (TahoeClassificationOverlap.sequence): per-beat vocal strengths over a candidate
-     * window. [times] are the candidate's downbeat times; with [everyOther] set only every second
-     * downbeat is retained (lead under a double relationship, follow under a half one). For each
-     * adjacent retained pair the strongest intersecting vocal region is emitted (5 = none).
+     * 0x2c0b71200 (TahoeClassificationOverlap.sequence): per-event vocal strengths over a candidate
+     * window. Callers pass the FULL flex-event window times [firstBeat..lastBeat] (including scale-0
+     * beats, not just downbeats). [everyOther] is computed from the integer relationship tag
+     * (mult >= 2 on lead, mult == 0 on follow); index increments for every event before filtering,
+     * so kept positions are 0, 2, 4... of the window. Each adjacent kept pair emits the strongest
+     * intersecting vocal region's strength (sentinel 5 when none).
      */
     fun vocalActivitySequence(
         times: List<Double>,

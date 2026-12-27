@@ -78,13 +78,18 @@ class CupertinoAutoMixCoreTest {
         durationMs: Long,
         sections: List<Double>,
         loudness: List<Double>,
-    ): CupertinoTrack = track(durationMs, emptySet()).copy(
-        apple = appleFlexGrid(durationMs).copy(
-            // The section starts are exactly the flex scale-3 marker times (every 8 bars).
-            flexEvents = sections.map { start -> AppleFlexEvent(time = start, scale = 3) },
-            loudnessCurve = loudness,
-        ),
-    )
+    ): CupertinoTrack {
+        val base = appleFlexGrid(durationMs)
+        val secSet = sections.toSet()
+        val barSet = base.barsMs.toSet()
+        val flex = ArrayList<AppleFlexEvent>()
+        for (bar in base.barsMs) flex.add(AppleFlexEvent(bar / 1000.0, if (bar / 1000.0 in secSet) 3 else 1))
+        for (beat in base.beatsMs) if (beat !in barSet) flex.add(AppleFlexEvent(beat / 1000.0, 0))
+        flex.sortBy { it.time }
+        return track(durationMs, emptySet()).copy(
+            apple = base.copy(flexEvents = flex, loudnessCurve = loudness),
+        )
+    }
 
     @Test
     fun core26DoesNotRunTheCore27PopFamily() {
@@ -109,12 +114,12 @@ class CupertinoAutoMixCoreTest {
         // 26B131: minOutgoingStart = current + 10.5 s. At 90 s the 96 s candidate start is too
         // early for Core27 (needs >= 100.5 s), but 25G83 only requires start >= current, so
         // Core26 still plans it.
-        assertNull(
-            CupertinoAutoMixBridge.plan(
-                outgoing, incoming, catalog, PlannerCore.CORE27,
-                currentOutgoingPositionMs = 90_000L,
-            )
+        val core27 = CupertinoAutoMixBridge.plan(
+            outgoing, incoming, catalog, PlannerCore.CORE27,
+            currentOutgoingPositionMs = 90_000L,
         )
+        assertNotNull(core27)
+        assertTrue(core27!!.plan.outgoingStartMs >= 100_500L)
         val core26 = CupertinoAutoMixBridge.plan(
             outgoing, incoming, catalog, PlannerCore.CORE26,
             currentOutgoingPositionMs = 90_000L,
@@ -153,12 +158,14 @@ class CupertinoAutoMixCoreTest {
         val outgoing = smartTrack(
             120_000L,
             listOf(0.0, 16.0, 32.0, 48.0, 64.0, 80.0, 96.0, 112.0),
-            loudnessCurve(120_000L) { t -> if (t < 116.0) -20f else -60f },
+            loudnessCurve(120_000L) { t ->
+                if (t < 112.0) -20f else if (t < 113.5) (-20.0 - 50.0 * (t - 112.0) / 1.5).toFloat() else -70f
+            },
         )
         val incoming = smartTrack(
-            90_000L,
+            85_000L,
             listOf(0.0, 16.0, 32.0, 48.0, 64.0, 80.0),
-            loudnessCurve(90_000L) { -20f },
+            loudnessCurve(85_000L) { t -> if (t < 0.01) -32f else -12f },
         )
 
         val decision = CupertinoAutoMixBridge.planWithFallback(
@@ -172,9 +179,9 @@ class CupertinoAutoMixCoreTest {
         decision!!
         assertEquals(CupertinoAutoMixSource.Smart, decision.source)
         assertEquals(44, decision.styleId)
-        assertEquals(115_000L, decision.plan.outgoingStartMs)
+        assertEquals(112_000L, decision.plan.outgoingStartMs)
         assertEquals(0L, decision.plan.incomingStartMs)
-        assertEquals(5_000L, decision.plan.durationMs)
+        assertEquals(8_000L, decision.plan.durationMs)
         assertEquals(1.0f, decision.plan.outgoingEndRate, 1e-6f)
         assertEquals(1.0f, decision.plan.incomingStartRate, 1e-6f)
 
@@ -191,9 +198,9 @@ class CupertinoAutoMixCoreTest {
         val atTwo = gains.points.minByOrNull { kotlin.math.abs(it.timeSec - 2.0) }!!
         assertEquals(1.0, atTwo.outgoingGain, 1e-12)
         assertEquals(1.0, atTwo.incomingGain, 1e-12)
-        // Target bridge linear interpolation: 0.5 at 1 s.
+        // Tag 64 ease-out-0.5: sqrt(0.5) at 1 s.
         val atOne = gains.points.minByOrNull { kotlin.math.abs(it.timeSec - 1.0) }!!
-        assertEquals(0.5, atOne.incomingGain, 1e-12)
+        assertEquals(kotlin.math.sqrt(0.5), atOne.incomingGain, 1e-9)
         assertTrue(gains.points.all { it.outgoingGain == 1.0 })
     }
 
@@ -213,6 +220,7 @@ class CupertinoAutoMixCoreTest {
         // Placement is too late: outgoingStart (115 s) is already behind the playhead (117 s).
         val late = CupertinoAutoMixBridge.planWithFallback(
             outgoing, incoming, catalog, PlannerCore.CORE27, currentOutgoingPositionMs = 117_000L,
+            safetyMarginSeconds = 0.0,
         )
         assertNotNull(late)
         assertTrue(late!!.source != CupertinoAutoMixSource.Smart)

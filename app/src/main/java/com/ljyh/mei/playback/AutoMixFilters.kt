@@ -10,6 +10,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -387,11 +388,10 @@ internal class AutoMixFilterDsp {
     private var channelCount = 0
     private var applied: AutoMixFilterSettings? = null
     private var appliedSampleRate = 0
-    private var bypassed = true
     private var lowPassActive = false
     private var highPassActive = false
-    private var remixFilterAActive = false
-    private var remixFilterBActive = false
+    private var remixFilterAOn = false
+    private var remixFilterBOn = false
     private var lowPass = AutoMixBiquadCoefficients.PASSTHROUGH
     private var highPass = AutoMixBiquadCoefficients.PASSTHROUGH
     private var remixFilterA = AutoMixBiquadCoefficients.PASSTHROUGH
@@ -401,8 +401,27 @@ internal class AutoMixFilterDsp {
     private var remixFilterAState = arrayOf<AutoMixBiquadState>()
     private var remixFilterBState = arrayOf<AutoMixBiquadState>()
 
-    /** True while all four filters are bypassed (the default settings). */
-    val isBypassed: Boolean get() = bypassed
+    /** G2 per-sample 10 ms activation mix and G1 50 ms cutoff smoothing state (TahoeDsp27 beta44). */
+    internal var faMixSmoothed: Float = 0f
+        private set
+    internal var fbMixSmoothed: Float = 0f
+        private set
+    internal var smoothedCutoffA: Double = -1.0
+        private set
+    internal var smoothedCutoffB: Double = -1.0
+        private set
+    internal var fxFadeAlpha: Float = 0f
+        private set
+    private var frameFaMix = 0f
+    private var frameFbMix = 0f
+
+    /**
+     * True while main filters and remix Filter A/B are bypassed (including any active remix
+     * crossfade tail). Once the remix mix decays to <= 1e-5f the output is bit-exact dry again.
+     */
+    val isBypassed: Boolean
+        get() = !lowPassActive && !highPassActive && !remixFilterAOn && !remixFilterBOn &&
+            faMixSmoothed <= 1e-5f && fbMixSmoothed <= 1e-5f
 
     fun configure(sampleRate: Int, channelCount: Int) {
         this.sampleRate = sampleRate
@@ -413,80 +432,115 @@ internal class AutoMixFilterDsp {
         remixFilterBState = Array(channelCount) { AutoMixBiquadState() }
         appliedSampleRate = 0
         applied = null
-        bypassed = true
         lowPassActive = false
         highPassActive = false
-        remixFilterAActive = false
-        remixFilterBActive = false
+        remixFilterAOn = false
+        remixFilterBOn = false
         lowPass = AutoMixBiquadCoefficients.PASSTHROUGH
         highPass = AutoMixBiquadCoefficients.PASSTHROUGH
         remixFilterA = AutoMixBiquadCoefficients.PASSTHROUGH
         remixFilterB = AutoMixBiquadCoefficients.PASSTHROUGH
+        resetFilterSmoothers()
+        fxFadeAlpha = (1.0 - exp(-1.0 / maxOf(1.0, sampleRate * 0.010))).toFloat()
     }
 
     /**
-     * Updates the coefficients when [settings] or the sample rate changed. The transition envelope
-     * moves cutoffs every 20 ms; the biquad delay memory must carry over, resetting it on every
-     * tick would restart the filter from zero 50 times a second. Only a filter switching back on
-     * starts from clean memory.
+     * Convenience entry for non-subblock callers: advances the cutoff smoothing by one nominal
+     * 64-frame sub-block. [AutoMixEffectDsp] / [AutoMixEffectProcessor] call
+     * [configureForSubBlock] on EVERY 64-frame sub-block (even when settings did not change) so
+     * the 50 ms cutoff smoother never stalls.
      */
     fun apply(settings: AutoMixFilterSettings) {
-        if (sampleRate <= 0 || channelCount <= 0) return
-        if (settings == applied && sampleRate == appliedSampleRate) return
-        applied = settings
-        appliedSampleRate = sampleRate
-
-        val wasLowPassActive = lowPassActive
-        val wasHighPassActive = highPassActive
-        val wasRemixFilterAActive = remixFilterAActive
-        val wasRemixFilterBActive = remixFilterBActive
-        // Target TahoeDsp27 L248-265: with a HI_PASS/LOW_PASS instruction the main filter is
-        // active whenever the cutoff is inside (10 Hz, sr*0.4995) / (0, sr*0.4995). Direct
-        // settings without the instruction flags keep the legacy bypass-threshold heuristic so
-        // the DSPGraph defaults (22 kHz / 10 Hz) stay bypassed.
-        val targetMaxCutoff = sampleRate * 0.4995f
-        lowPassActive = when (settings.lowPassEnabled) {
-            true -> settings.lowPassHz > 0f && settings.lowPassHz < targetMaxCutoff
-            false -> false
-            else -> settings.lowPassHz < min(AutoMixFilterState.LOW_PASS_BYPASS_HZ, sampleRate * 0.45f)
-        }
-        highPassActive = when (settings.highPassEnabled) {
-            true -> settings.highPassHz > 10f && settings.highPassHz < targetMaxCutoff
-            false -> false
-            else -> settings.highPassHz > AutoMixFilterState.HIGH_PASS_BYPASS_HZ &&
-                settings.highPassHz < sampleRate * 0.45f
-        }
-        // TahoeDsp27.configureRemixFilter: a low-pass is active below 19.5 kHz, a high-pass above
-        // 22 Hz (the thresholds the native effect reports as enabled).
-        val shapeA = remixFilterShapeOf(settings.remixFilterAType, settings.remixFilterAHz)
-        val shapeB = remixFilterShapeOf(settings.remixFilterBType, settings.remixFilterBHz)
-        remixFilterAActive = shapeA != null
-        remixFilterBActive = shapeB != null
-        bypassed = !lowPassActive && !highPassActive && !remixFilterAActive && !remixFilterBActive
-
-        lowPass = if (lowPassActive) {
-            AutoMixBiquadCoefficients.lowPass(settings.lowPassHz.toDouble(), settings.lowPassResonance.toDouble(), sampleRate)
-        } else {
-            AutoMixBiquadCoefficients.PASSTHROUGH
-        }
-        highPass = if (highPassActive) {
-            AutoMixBiquadCoefficients.highPass(settings.highPassHz.toDouble(), settings.highPassResonance.toDouble(), sampleRate)
-        } else {
-            AutoMixBiquadCoefficients.PASSTHROUGH
-        }
-        remixFilterA = shapeA?.let {
-            AutoMixBiquadCoefficients.remix(it.first, it.second, settings.remixFilterAResonance.toDouble(), sampleRate)
-        } ?: AutoMixBiquadCoefficients.PASSTHROUGH
-        remixFilterB = shapeB?.let {
-            AutoMixBiquadCoefficients.remix(it.first, it.second, settings.remixFilterBResonance.toDouble(), sampleRate)
-        } ?: AutoMixBiquadCoefficients.PASSTHROUGH
-        if (lowPassActive && !wasLowPassActive) lowPassState.forEach { it.reset() }
-        if (highPassActive && !wasHighPassActive) highPassState.forEach { it.reset() }
-        if (remixFilterAActive && !wasRemixFilterAActive) remixFilterAState.forEach { it.reset() }
-        if (remixFilterBActive && !wasRemixFilterBActive) remixFilterBState.forEach { it.reset() }
+        configureForSubBlock(settings, DEFAULT_SUBBLOCK_FRAMES)
     }
 
-    /** Main lane filters in the native order: AUHP1 then AULP1 (TahoeDsp27.processSubBlock L499-505). */
+    /**
+     * Per-subblock filter configuration (TahoeDsp27.processSubBlock L317-346):
+     * - Main AUHP1/AULP1 update their active flags and coefficients when settings change.
+     * - Filter A/B advance their 50 ms cutoff smoother by chunkFrames/sampleRate on EVERY call.
+     *   When the filter target is on, an unseeded smoother (< 0) snaps to the target cutoff on
+     *   the first sub-block; off (or a smoothed shape outside the LP < 19.5 kHz / HP > 22 Hz
+     *   active window, where configureRemixFilter returns false) resets the smoother to -1 so
+     *   the next activation snaps again. Coefficients are computed from the smoothed cutoff and
+     *   the last valid filter coefficients are retained for the G2 fade-out tail.
+     * - Biquad x/y delay memories are NEVER reset here (only on global configure/reset/flush).
+     */
+    fun configureForSubBlock(settings: AutoMixFilterSettings, chunkFrames: Int = DEFAULT_SUBBLOCK_FRAMES) {
+        if (sampleRate <= 0 || channelCount <= 0) return
+        if (settings != applied || sampleRate != appliedSampleRate) {
+            applied = settings
+            appliedSampleRate = sampleRate
+            // Target TahoeDsp27 L248-265: with a HI_PASS/LOW_PASS instruction the main filter is
+            // active whenever the cutoff is inside (10 Hz, sr*0.4995) / (0, sr*0.4995). Direct
+            // settings without the instruction flags keep the legacy bypass-threshold heuristic so
+            // the DSPGraph defaults (22 kHz / 10 Hz) stay bypassed.
+            val targetMaxCutoff = sampleRate * 0.4995f
+            lowPassActive = when (settings.lowPassEnabled) {
+                true -> settings.lowPassHz > 0f && settings.lowPassHz < targetMaxCutoff
+                false -> false
+                else -> settings.lowPassHz < min(AutoMixFilterState.LOW_PASS_BYPASS_HZ, sampleRate * 0.45f)
+            }
+            highPassActive = when (settings.highPassEnabled) {
+                true -> settings.highPassHz > 10f && settings.highPassHz < targetMaxCutoff
+                false -> false
+                else -> settings.highPassHz > AutoMixFilterState.HIGH_PASS_BYPASS_HZ &&
+                    settings.highPassHz < sampleRate * 0.45f
+            }
+            lowPass = if (lowPassActive) {
+                AutoMixBiquadCoefficients.lowPass(settings.lowPassHz.toDouble(), settings.lowPassResonance.toDouble(), sampleRate)
+            } else {
+                AutoMixBiquadCoefficients.PASSTHROUGH
+            }
+            highPass = if (highPassActive) {
+                AutoMixBiquadCoefficients.highPass(settings.highPassHz.toDouble(), settings.highPassResonance.toDouble(), sampleRate)
+            } else {
+                AutoMixBiquadCoefficients.PASSTHROUGH
+            }
+        }
+
+        val subSec = chunkFrames.coerceAtLeast(1).toDouble() / sampleRate.toDouble()
+        val cutoffAlpha = 1.0 - exp(-subSec / 0.050)
+        if (settings.remixFilterAHz > 0f && settings.remixFilterAHz.isFinite()) {
+            val targetFcA = settings.remixFilterAHz.toDouble()
+            smoothedCutoffA = if (smoothedCutoffA < 0.0) targetFcA
+                else smoothedCutoffA + (targetFcA - smoothedCutoffA) * cutoffAlpha
+            val shapeA = remixFilterShapeOf(settings.remixFilterAType, smoothedCutoffA.toFloat())
+            if (shapeA != null) {
+                remixFilterA = AutoMixBiquadCoefficients.remix(
+                    shapeA.first, shapeA.second, settings.remixFilterAResonance.toDouble(), sampleRate,
+                )
+                remixFilterAOn = true
+            } else {
+                // Smoothed cutoff crossed into the inactive LP/HP region: fade out via G2.
+                remixFilterAOn = false
+                smoothedCutoffA = -1.0
+            }
+        } else {
+            remixFilterAOn = false
+            smoothedCutoffA = -1.0
+        }
+
+        if (settings.remixFilterBHz > 0f && settings.remixFilterBHz.isFinite()) {
+            val targetFcB = settings.remixFilterBHz.toDouble()
+            smoothedCutoffB = if (smoothedCutoffB < 0.0) targetFcB
+                else smoothedCutoffB + (targetFcB - smoothedCutoffB) * cutoffAlpha
+            val shapeB = remixFilterShapeOf(settings.remixFilterBType, smoothedCutoffB.toFloat())
+            if (shapeB != null) {
+                remixFilterB = AutoMixBiquadCoefficients.remix(
+                    shapeB.first, shapeB.second, settings.remixFilterBResonance.toDouble(), sampleRate,
+                )
+                remixFilterBOn = true
+            } else {
+                remixFilterBOn = false
+                smoothedCutoffB = -1.0
+            }
+        } else {
+            remixFilterBOn = false
+            smoothedCutoffB = -1.0
+        }
+    }
+
+    /** Main lane filters in the native order: AUHP1 then AULP1 (TahoeDsp27.processSubBlock L577-584). */
     fun processMain(input: Float, channel: Int): Float {
         var value = input
         if (highPassActive) value = highPassState[channel].process(value, highPass)
@@ -494,18 +548,36 @@ internal class AutoMixFilterDsp {
         return value
     }
 
-    /** AURemixFX Filter A then Filter B (TahoeDsp27.processSubBlock L428-435). */
+    /**
+     * AURemixFX Filter A then Filter B with the G2 10 ms activation crossfade. Channel 0 advances
+     * the smoothers once per frame and publishes the frame's mix values; channel 1+ reuse them
+     * (matching TahoeDsp27's single stereo advance per sample when called in 0, 1 order).
+     */
     fun processRemix(input: Float, channel: Int): Float {
+        if (channel == 0) {
+            faMixSmoothed += ((if (remixFilterAOn) 1f else 0f) - faMixSmoothed) * fxFadeAlpha
+            if (faMixSmoothed <= 1e-5f) faMixSmoothed = 0f
+            fbMixSmoothed += ((if (remixFilterBOn) 1f else 0f) - fbMixSmoothed) * fxFadeAlpha
+            if (fbMixSmoothed <= 1e-5f) fbMixSmoothed = 0f
+            frameFaMix = faMixSmoothed
+            frameFbMix = fbMixSmoothed
+        }
         var value = input
-        if (remixFilterAActive) value = remixFilterAState[channel].process(value, remixFilterA)
-        if (remixFilterBActive) value = remixFilterBState[channel].process(value, remixFilterB)
+        if (frameFaMix > 1e-5f) {
+            val filtered = remixFilterAState[channel].process(value, remixFilterA)
+            value = value + (filtered - value) * frameFaMix
+        }
+        if (frameFbMix > 1e-5f) {
+            val filtered = remixFilterBState[channel].process(value, remixFilterB)
+            value = value + (filtered - value) * frameFbMix
+        }
         return value
     }
 
     /** Legacy single-processor order: main filters, then the remix pair. */
     fun process(input: Float, channel: Int): Float = processRemix(processMain(input, channel), channel)
 
-    /** Resets the biquad delay memories without changing the active flags/coefficients. */
+    /** Resets the biquad delay memories without changing active flags, coefficients or mix smoothers. */
     fun resetStates() {
         lowPassState.forEach { it.reset() }
         highPassState.forEach { it.reset() }
@@ -513,26 +585,44 @@ internal class AutoMixFilterDsp {
         remixFilterBState.forEach { it.reset() }
     }
 
-    fun flush() = resetStates()
+    /** Global DSP flush: clears biquad memories and resets the activation/cutoff smoothers. */
+    fun flush() {
+        resetStates()
+        resetFilterSmoothers()
+    }
+
+    private fun resetFilterSmoothers() {
+        faMixSmoothed = 0f
+        fbMixSmoothed = 0f
+        frameFaMix = 0f
+        frameFbMix = 0f
+        smoothedCutoffA = -1.0
+        smoothedCutoffB = -1.0
+        remixFilterAOn = false
+        remixFilterBOn = false
+    }
 
     fun reset() {
         sampleRate = 0
         channelCount = 0
         applied = null
         appliedSampleRate = 0
-        bypassed = true
         lowPassActive = false
         highPassActive = false
-        remixFilterAActive = false
-        remixFilterBActive = false
         lowPass = AutoMixBiquadCoefficients.PASSTHROUGH
         highPass = AutoMixBiquadCoefficients.PASSTHROUGH
         remixFilterA = AutoMixBiquadCoefficients.PASSTHROUGH
         remixFilterB = AutoMixBiquadCoefficients.PASSTHROUGH
+        resetFilterSmoothers()
+        fxFadeAlpha = 0f
         lowPassState = arrayOf()
         highPassState = arrayOf()
         remixFilterAState = arrayOf()
         remixFilterBState = arrayOf()
+    }
+
+    companion object {
+        const val DEFAULT_SUBBLOCK_FRAMES: Int = 64
     }
 }
 

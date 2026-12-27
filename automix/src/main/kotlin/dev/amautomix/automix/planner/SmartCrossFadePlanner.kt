@@ -3,6 +3,7 @@ package dev.amautomix.automix.planner
 import dev.amautomix.automix.model.LoudnessSample
 import dev.amautomix.automix.model.Section
 import dev.amautomix.automix.model.TransitionInfo
+import dev.amautomix.automix.model.snappedFlexDownbeats
 import kotlin.math.abs
 
 /**
@@ -21,11 +22,13 @@ data class SmartCrossFadeRegions(
  *
  * [styleId] is one of the target Smart styles 3 / 33 / 4 / 44: 3/33 keep the incoming lane at
  * unity over the overlap while 4/44 ring it in over its first 2 s; the 3-vs-4 split is the
- * incoming section trend tag (`incomingTag == 0` selects 3/33, every other code selects 4/44),
- * and the 33-vs-3 / 44-vs-4 split is `outgoingNonSilentSeconds >= 5 s` (short tail -> 33/44).
+ * incoming section trend tag (accepted tags are 0x00..0x3F; tag 0 selects 3/33 and non-zero accepted
+ * tags select 4/44), and the 33-vs-3 / 44-vs-4 split is `outgoingNonSilentSeconds >= 5 s`
+ * (short tail -> 33/44).
  *
  * [regions] are the final, truncated styling regions; [score] is the positive candidate score
- * (`3.0 + 0.001 * (outgoingEnd - incomingEnd)` for the late-to-early placement);
+ * (`base + 0.001 * (outgoingEnd - incomingEnd)` for the late-to-early placement, where base is
+ * 10.0 on CORE27 and 3.0 on CORE26);
  * [incomingTag] is the first incoming section's trend code and [outgoingNonSilentSeconds] is the
  * contiguous non-silent run at the last outgoing section's end.
  */
@@ -42,8 +45,8 @@ data class SmartCrossFadeDecision(
  * `TransitionDiagnostics.probeLoudnessRegions` (25G83, reference lines 5253-5395).
  *
  * The module decision is:
- *   1. outgoing: last outgoing song section + stable tail; the section must show a falling loudness
- *      trend (outgoing tag >= 0);
+ *   1. outgoing: last outgoing song section + stable tail; the tail must show a consistent falling
+ *      slope (outgoing tag 0x41);
  *   2. incoming: first incoming song section, its non-silent/rhythmic start and its trend tag;
  *   3. regions from [stylingRegionsFromSections], truncated to the outgoing track;
  *   4. placement check when a live outgoing position is supplied;
@@ -56,29 +59,31 @@ data class SmartCrossFadeDecision(
  * [dev.amautomix.automix.model.LoudnessModel.outgoingLoudnessGate]).
  *
  * Input-model and policy notes:
- *  - The 0.5/0.5 tail smoothing and the direction-change consistency test are marked in the
- *    reference as unverified local heuristics; they are kept exactly as written there.
- *  - `incomingRhythmicStart` uses the real flexml scale-2/3 event stream when
- *    [TransitionInfo.flexEvents] is present; only tracks without flexml data fall back to the
- *    tempo-segment/bar reconstruction (see [incomingRhythmicStart]).
+ *  - The 0.5/0.5 tail smoothing (25G83 0x27ecaf48c) and the direction-change consistency test
+ *    (25G83 0x27ecaf190) match the traced reference helpers.
+ *  - Smart sections and the `incomingRhythmicStart` section anchor come from the phrase-grid-snapped
+ *    `sectionBoundary` downbeats of `TahoeFlexEvent.songStructure` when
+ *    [TransitionInfo.flexEvents] is present; tracks without flexml data fall back to
+ *    [TransitionInfo.sections] and the reconstructed event stream (see [incomingRhythmicStart]).
  *  - Regions and side durations use the catalog/planning durations (target leadMs/followMs).
  *    Placement uses the observed outgoing asset duration when known and falls back to the catalog
  *    duration otherwise, matching target `assetProjection = assetDurationUs == null ?
  *    catalogProjection : outgoingAfterPlacement(..., assetDurationUs)` (TransitionDiagnostics
  *    5345-5349). When an observed incoming asset duration is supplied, `incomingEnd` must also fit
  *    inside it (target `TahoePolicyRequest.incomingInSong`).
- *  - `incomingStart` is `max(nonSilentStart, rhythmicStart)` when both are finite, matching the
- *    policy path in `TransitionDiagnostics.probeLoudnessRegions` (stage2 lines 5285-5305; beta34
- *    JADX fallback confirms the same max). `TahoeSmartCrossFade.stylingRegionsAt` is the
- *    timeline/diagnostic fallback that only reads rhythmic when nonSilent is NaN; it is not the
- *    policy input (F10 resolved, see agent-notes/style-planner.md).
+ *  - `incomingStart` is `max(nonSilentStart, rhythmicStart)` when both are finite, matching both
+ *    the policy path in `TransitionDiagnostics.probeLoudnessRegions` and the updated
+ *    `TahoeSmartCrossFade.stylingRegionsAt` (which now also combines the two via max).
  */
 object SmartCrossFadePlanner {
     /** Slope window used by [stableDurationBeforeFadeOut] (TahoeSmartCrossFade.WINDOW_SECONDS). */
     const val WINDOW_SECONDS: Double = 1.0
 
-    /** Outgoing non-silent / incoming non-silent threshold (TahoeSmartCrossFade.MIN_AVG_LOUDNESS). */
+    /** Beat outgoing candidate average loudness gate threshold (TahoeSmartCrossFade.MIN_AVG_LOUDNESS). */
     const val MIN_AVG_LOUDNESS: Double = -30.0
+
+    /** Smart non-silent prefix threshold in dB (TahoeSmartCrossFade.NON_SILENT_THRESHOLD_DB). */
+    const val NON_SILENT_THRESHOLD_DB: Double = -60.0
 
     /** Fade-rate threshold in dB/s (TahoeSmartCrossFade.MAX_FADE_RATE). */
     const val MAX_FADE_RATE: Double = 1.0
@@ -107,14 +112,17 @@ object SmartCrossFadePlanner {
     /** Minimum Smart region duration (TahoeSmartCrossFade.MIN_TRUNCATED_SECONDS). */
     const val MIN_TRUNCATED_SECONDS: Double = 2.0
 
-    /** Base Smart candidate score (TahoeSmartCrossFade.BASE_STYLE_SCORE). */
+    /** Core 26 (25G83) base Smart candidate score (TahoeSmartCrossFade.BASE_STYLE_SCORE). */
     const val BASE_STYLE_SCORE: Double = 3.0
+
+    /** Core 27 (26B131) base Smart candidate score (TahoeSmartCrossFade.BASE_STYLE_SCORE_27). */
+    const val BASE_STYLE_SCORE_27: Double = 10.0
 
     /** Endpoint weight on `outgoingEnd - incomingEnd` (TahoeSmartCrossFade.END_TIME_SCORE_WEIGHT). */
     const val END_TIME_SCORE_WEIGHT: Double = 0.001
 
-    /** Slack on the non-silent run fade-rate check (TahoeSmartCrossFade.outgoingNonSilentDuration). */
-    private const val NON_SILENT_FADE_RATE_EPSILON: Double = 1e-4
+    /** Default Smart placement safety margin in seconds (TahoePolicyRequest.DEFAULT_SAFETY_MARGIN_SECONDS). */
+    const val DEFAULT_SAFETY_MARGIN_SECONDS: Double = 10.5
 
     private const val BEAT_SCALE: Int = 0
     private const val BAR_SCALE: Int = 1
@@ -145,7 +153,9 @@ object SmartCrossFadePlanner {
      * (stage2 5367, 5412), so it rejects the candidate even when no observed asset duration is
      * known. [observedIncomingDurationSeconds], when supplied, also requires
      * `incomingEnd <= observed incoming duration` (target `TahoePolicyRequest.incomingInSong`).
-     * [lateToEarly] is forwarded to [scoreCandidates].
+     * [lateToEarly] and [core] are forwarded to [scoreCandidates]. [safetyMarginSeconds] defaults
+     * to 0.0 for fixture compatibility; live placement should pass
+     * [DEFAULT_SAFETY_MARGIN_SECONDS] (upstream TransitionDiagnostics passes 10.5 s).
      */
     fun plan(
         outgoing: TransitionInfo,
@@ -157,7 +167,9 @@ object SmartCrossFadePlanner {
         currentOutgoingPositionSeconds: Double? = null,
         lateToEarly: Boolean = true,
         observedOutgoingDurationSeconds: Double? = null,
-        observedIncomingDurationSeconds: Double? = null
+        observedIncomingDurationSeconds: Double? = null,
+        core: PlannerCore = PlannerCore.CORE27,
+        safetyMarginSeconds: Double = 0.0
     ): SmartCrossFadeDecision? {
         // probeLoudnessRegions rejects a pair without catalog durations before reading any map.
         if (!outgoingDurationSeconds.isFinite() || !(outgoingDurationSeconds > 0.0)) return null
@@ -167,11 +179,11 @@ object SmartCrossFadePlanner {
         // no lead/follow map and cannot publish Smart.
         if (hasNonFiniteSample(outgoingLoudness) || hasNonFiniteSample(incomingLoudness)) return null
 
-        // TransitionInfo.sections are expected to be the target's consecutive scale-3 marker
-        // intervals (the bridge rebuilds them this way); the module reads the last outgoing and
-        // the first incoming section. Sort defensively.
-        val outgoingSections = outgoing.sections.sortedBy { it.startTime }
-        val incomingSections = incoming.sections.sortedBy { it.startTime }
+        // Target TahoeFlexEvent.songStructure.sections are intervals between consecutive
+        // phrase-grid-snapped sectionBoundary downbeats (not raw scale-3 markers). Use that
+        // snapped view whenever flexEvents are supplied; otherwise fall back to TransitionInfo.sections.
+        val outgoingSections = smartSections(outgoing)
+        val incomingSections = smartSections(incoming)
         if (outgoingSections.isEmpty() || incomingSections.isEmpty()) return null
         val lastSection = outgoingSections.last()
         val firstSection = incomingSections.first()
@@ -234,10 +246,10 @@ object SmartCrossFadePlanner {
             firstSection.endTime,
             outgoing = false
         )
-        // Target 5307: incomingTrend = incomingTag >= 0. TREND_UNAVAILABLE (0xFE) is nonnegative
-        // and therefore counts as a trend tag (it feeds the 4/44 branch); only a negative outgoing
-        // tag blocks Smart. Keep the target check rather than treating 0xFE as "missing".
-        val incomingTrend = incomingTag >= 0
+        // Target: incomingTrend = isIncomingTrendAccepted(incomingTag), which accepts only
+        // 0x00..0x3F (rejects neutral 0x80, falling 0x40/0x41 and unavailable 0xFE). Outgoing
+        // sectionTrendTag returns 0x41 only for an accepted fading tail, else -1.
+        val incomingTrend = isIncomingTrendAccepted(incomingTag)
 
         // ---- Styling regions, truncation, placement and score (5313-5384). ----
         if (sectionMissing || !outgoingTrend || !incomingTrend) return null
@@ -266,7 +278,7 @@ object SmartCrossFadePlanner {
         if (currentOutgoingPositionSeconds == null) return null
         val placementDuration = observedOutgoingDurationSeconds ?: outgoingDurationSeconds
         if (outgoingAfterPlacement(
-                truncated, currentOutgoingPositionSeconds, placementDuration
+                truncated, currentOutgoingPositionSeconds, placementDuration, safetyMarginSeconds
             ) != AfterPlacement.ALLOWED
         ) {
             return null
@@ -284,7 +296,8 @@ object SmartCrossFadePlanner {
             truncated,
             incomingTag,
             outgoingNonSilentSeconds,
-            lateToEarly
+            lateToEarly,
+            core = core
         )
         var bestStyle = -1
         var bestScore = 0.0
@@ -306,22 +319,17 @@ object SmartCrossFadePlanner {
     }
 
     /**
-     * Section loudness trend tag (TahoeSmartCrossFade.sectionTrendTag, 25G83 0x27ecaed14 and
-     * 0x27ecd7418-0x27ecd742c). [samples] are sorted by song time here.
+     * Section loudness trend tag (TahoeSmartCrossFade.sectionTrendTag, 25G83 0x27ecaed14 /
+     * 0x27ecd6f20 and 26B131 0x2b5e83c18 / 0x2b5ebef80). [samples] are sorted by song time here.
      *
-     * Outgoing: compares the mean of the section [start, end] with the mean of the tail at/after
-     * the section end (samples exactly at `end` belong to the tail). Only a strong fall is
-     * accepted; the returned tag is `0x40 | consistencyBit`, or -1 when no fall/fade is present.
+     * Outgoing: compares the mean of the section [start, end] with the mean of the tail
+     * (samples exactly at `end` belong to the tail). Delegates to [computeTrendTag] with
+     * (section, tail) windows and returns only a fading tag (0x41); everything else returns -1.
      *
-     * Incoming: compares the section mean with the mean of all samples from the start of the map
-     * through the samples at `start` (the head); a strong rise returns the consistency bit
-     * (0/1/2), a delta inside +/-6 dB returns [TREND_NEUTRAL], a strong fall returns
-     * `0x40 | consistencyBit`, and missing section/head samples return [TREND_UNAVAILABLE].
-     *
-     * Reference nuance: the comment at TahoeSmartCrossFade.java:61-64 says rising is
-     * `0x80|bit`, but the implementation returns `consistencyBit(delta, consistent)` for a rise.
-     * A strong consistent rise therefore yields tag 0 and selects styles 3/33. This port follows
-     * the implementation, not the comment.
+     * Incoming: compares the section mean with the mean of the head [0, headEnd) (samples from
+     * the map start through samples exactly at `start`) via [computeTrendTag] with
+     * (head, section) windows. Possible codes are 0x00, 0x01, 0x40, 0x41, 0x80 or [TREND_UNAVAILABLE];
+     * only 0x00/0x01 (0x00..0x3F) pass [isIncomingTrendAccepted].
      */
     fun sectionTrendTag(
         samples: List<LoudnessSample>,
@@ -334,17 +342,28 @@ object SmartCrossFadePlanner {
         outgoing
     )
 
-    /** TahoeSmartCrossFade.acceptsSectionTrend: the tag exists (outgoing: a falling trend). */
+    /**
+     * TahoeSmartCrossFade.acceptsSectionTrend: outgoing accepts tag >= 0 (the fading 0x41 tag);
+     * incoming accepts only [isIncomingTrendAccepted] (0x00..0x3F).
+     */
     fun acceptsSectionTrend(
         samples: List<LoudnessSample>,
         section: Section,
         outgoing: Boolean
-    ): Boolean = sectionTrendTag(samples, section, outgoing) >= 0
+    ): Boolean {
+        val tag = sectionTrendTag(samples, section, outgoing)
+        return if (outgoing) tag >= 0 else isIncomingTrendAccepted(tag)
+    }
 
     /**
-     * 25G83 0x27ecaf460: the region's continuity bit. A delta inside the 1 dB deadband, or a
-     * region whose level changes direction at least twice, reports 1; otherwise a fall reports 2
-     * and a rise reports 0.
+     * 25G83 0x27ecd6f20:324-326 / 26B131 0x2b5ebef80:583-585: incoming trend accepts only
+     * 0x00..0x3F (neutral 0x80, falling 0x40/0x41 and unavailable 0xFE are rejected).
+     */
+    fun isIncomingTrendAccepted(tag: Int): Boolean = tag >= 0 && tag <= 0x3F
+
+    /**
+     * Legacy delta/consistency bit retained for existing external callers. New trend tags use
+     * OLS slope + consistency via [computeTrendTag] / classifySlope instead of this delta bit.
      */
     fun consistencyBit(delta: Double, consistent: Boolean): Int {
         if (abs(delta) < TREND_DEADBAND_DB) return 1
@@ -353,31 +372,98 @@ object SmartCrossFadePlanner {
     }
 
     /**
-     * 25G83 0x27ecd9860: only incoming tag 0 selects 3/33; every other code (0x80 neutral,
-     * 0xFE unavailable, 0x40|bit fall and the 1/2 rise codes) selects 4/44. A non-silent
-     * outgoing run of at least 5 s selects 3/4, a shorter run selects 33/44.
+     * 25G83 0x27ecaed14 / 0x27ecaee08 / 0x27ecaee80; 26B131 0x2b5e83c18 / 0x2b5e83d14 / 0x2b5e83d8c
+     * (TahoeSmartCrossFade.computeTrendTag) over index ranges [firstStart, firstEnd) and
+     * [secondStart, secondEnd) in [samples] (sorted by song time).
+     *
+     * delta = mean(second) - mean(first); non-finite delta or empty ranges return
+     * [TREND_UNAVAILABLE]. For delta >= +6 dB, slope and consistency come from the FIRST window
+     * (0x00 when consistently rising, else 0x01). For delta in (-6, +6), returns [TREND_NEUTRAL].
+     * For delta <= -6 dB (inclusive -6), slope and consistency come from the SECOND window
+     * (0x41 when consistently falling, else 0x40).
+     */
+    fun computeTrendTag(
+        samples: List<LoudnessSample>,
+        firstStart: Int,
+        firstEnd: Int,
+        secondStart: Int,
+        secondEnd: Int
+    ): Int {
+        if (firstStart < 0 || secondStart < 0 ||
+            firstStart >= firstEnd || secondStart >= secondEnd ||
+            firstEnd > samples.size || secondEnd > samples.size
+        ) {
+            return TREND_UNAVAILABLE
+        }
+        val delta = meanLevel(samples, secondStart, secondEnd) - meanLevel(samples, firstStart, firstEnd)
+        if (!delta.isFinite()) return TREND_UNAVAILABLE
+        return computeTrendTag(
+            delta = delta,
+            firstSlope = loudnessSlope(samples, firstStart, firstEnd, Double.POSITIVE_INFINITY),
+            firstConsistent = hasConsistentTrend(samples, firstStart, firstEnd),
+            secondSlope = loudnessSlope(samples, secondStart, secondEnd, Double.POSITIVE_INFINITY),
+            secondConsistent = hasConsistentTrend(samples, secondStart, secondEnd)
+        )
+    }
+
+    /**
+     * Pure formula overload of [computeTrendTag] taking explicit delta and per-window OLS slope /
+     * consistency inputs (slope of the first window for delta >= +6, slope of the second window
+     * for delta <= -6). Kept separate from sample indexing for direct unit tests.
+     */
+    fun computeTrendTag(
+        delta: Double,
+        firstSlope: Double,
+        firstConsistent: Boolean,
+        secondSlope: Double,
+        secondConsistent: Boolean
+    ): Int {
+        if (!delta.isFinite()) return TREND_UNAVAILABLE
+        if (delta >= TREND_DELTA_DB) {
+            return if (classifySlope(firstSlope, firstConsistent) == 0) 0x00 else 0x01
+        }
+        if (delta > -TREND_DELTA_DB) return TREND_NEUTRAL
+        return 0x40 or (if (classifySlope(secondSlope, secondConsistent) == 2) 1 else 0)
+    }
+
+    /** 25G83 0x27ecaf460 / 26B131 0x2b5e84430: 0 = consistent rising slope (slope >= 1.0), 2 = consistent falling slope (slope <= -1.0), 1 = flat/inconsistent/NaN. */
+    private fun classifySlope(slope: Double, consistent: Boolean): Int {
+        if (!slope.isFinite() || abs(slope) < TREND_DEADBAND_DB || !consistent) return 1
+        return if (slope < 0.0) 2 else 0
+    }
+
+    /**
+     * 25G83 0x27ecd9860 / 26B131 0x2b5ec1b34: only accepted incoming tags (0x00..0x3F) select a
+     * style; all rejected codes (0x40, 0x41, 0x80 neutral, 0xFE unavailable, negative) return -1.
+     * Among accepted tags, tag 0 selects 3/33 and non-zero tags (0x01..0x3F) select 4/44; a
+     * non-silent outgoing run of at least 5 s selects 3/4, a shorter run selects 33/44.
      */
     fun preferredStyleFromTrend(incomingTag: Int, outgoingNonSilentSeconds: Double): Int {
+        if (!isIncomingTrendAccepted(incomingTag)) return -1
         val longTail = outgoingNonSilentSeconds >= LONG_TAIL_SECONDS
         if ((incomingTag and 0xFF) == 0) return if (longTail) 3 else 33
         return if (longTail) 4 else 44
     }
 
     /**
-     * TahoeSmartCrossFade.scoreCandidates: one positive candidate score for the preferred style
-     * and 0.0 for the other three. With [lateToEarly] the score carries the placement endpoint
-     * term `0.001 * (outgoingEnd - incomingEnd)`; the target module always passes true.
+     * TahoeSmartCrossFade.scoreCandidates: returns an empty list when [regions] is null or
+     * [incomingTag] fails [isIncomingTrendAccepted]. Otherwise returns one positive candidate
+     * score for the preferred style and 0.0 for the other three. With [lateToEarly] the score
+     * carries the placement endpoint term `0.001 * (outgoingEnd - incomingEnd)`. Base score is
+     * 10.0 for [PlannerCore.CORE27] (26B131) and 3.0 for [PlannerCore.CORE26] (25G83).
      */
     fun scoreCandidates(
         regions: SmartCrossFadeRegions?,
         incomingTag: Int,
         outgoingNonSilentSeconds: Double,
-        lateToEarly: Boolean
+        lateToEarly: Boolean,
+        core: PlannerCore = PlannerCore.CORE27
     ): List<CandidateScore> {
-        if (regions == null || incomingTag < 0) return emptyList()
+        if (regions == null || !isIncomingTrendAccepted(incomingTag)) return emptyList()
         val preferredStyle = preferredStyleFromTrend(incomingTag, outgoingNonSilentSeconds)
         val endTimeTerm = if (lateToEarly) regions.outgoingEnd - regions.incomingEnd else 0.0
-        val score = BASE_STYLE_SCORE + END_TIME_SCORE_WEIGHT * endTimeTerm
+        val base = if (core == PlannerCore.CORE27) BASE_STYLE_SCORE_27 else BASE_STYLE_SCORE
+        val score = base + END_TIME_SCORE_WEIGHT * endTimeTerm
         return listOf(
             CandidateScore(3, if (preferredStyle == 3) score else 0.0),
             CandidateScore(33, if (preferredStyle == 33) score else 0.0),
@@ -438,25 +524,30 @@ object SmartCrossFadePlanner {
     }
 
     /**
-     * TahoeSmartCrossFade.outgoingAfterPlacement (0x2721dd674). A missing position is UNKNOWN; a
-     * position outside [0, outgoingDurationSeconds] is INVALID_REQUEST and is validated before the
-     * region check. Smart is ALLOWED only while the current song position has not passed the
-     * outgoing region start (`outgoingStart >= current && outgoingEnd >= current`), hence TOO_EARLY
-     * for a position already inside or after the region.
+     * TahoeSmartCrossFade.outgoingAfterPlacement (25G83 0x27ec5754c / 0x2721dd674). A missing
+     * position is UNKNOWN (checked first). A negative or non-finite [safetyMarginSeconds], or a
+     * position outside [0, outgoingDurationSeconds] after adding the margin, is INVALID_REQUEST
+     * and is validated before the region check. Smart is ALLOWED only while
+     * `outgoingStart >= current + safetyMarginSeconds && outgoingEnd >= current + safetyMarginSeconds`,
+     * hence TOO_EARLY for a position too close to or past the region start.
      */
     fun outgoingAfterPlacement(
         regions: SmartCrossFadeRegions?,
         currentOutgoingPositionSeconds: Double?,
-        outgoingDurationSeconds: Double
+        outgoingDurationSeconds: Double,
+        safetyMarginSeconds: Double = 0.0
     ): AfterPlacement {
         if (currentOutgoingPositionSeconds == null) return AfterPlacement.UNKNOWN
+        if (!safetyMarginSeconds.isFinite() || safetyMarginSeconds < 0.0) {
+            return AfterPlacement.INVALID_REQUEST
+        }
         val currentSeconds = currentOutgoingPositionSeconds
-        // Tahoe 0x2721dd674 validates the request before checking the region.
-        if (!(currentSeconds >= 0.0 && currentSeconds <= outgoingDurationSeconds)) {
+        val effectiveAfter = currentSeconds + safetyMarginSeconds
+        if (!(currentSeconds >= 0.0 && effectiveAfter <= outgoingDurationSeconds)) {
             return AfterPlacement.INVALID_REQUEST
         }
         if (regions == null) return AfterPlacement.NO_REGIONS
-        return if (regions.outgoingStart >= currentSeconds && regions.outgoingEnd >= currentSeconds) {
+        return if (regions.outgoingStart >= effectiveAfter && regions.outgoingEnd >= effectiveAfter) {
             AfterPlacement.ALLOWED
         } else {
             AfterPlacement.TOO_EARLY
@@ -469,9 +560,7 @@ object SmartCrossFadePlanner {
      * recursive average (the first smoothed value equals the first raw sample); the scan returns
      * the first time whose 1 s least-squares slope is <= -1 dB/s over a consistent trend.
      *
-     * UNVERIFIED LOCAL HEURISTIC (TahoeSmartCrossFade.java:342-344): the 0.5/0.5 smoothing and the
-     * direction-change consistency test are not traced to the 25G83 provider; they are what the
-     * reference collects and are kept here.
+     * The 0.5/0.5 exponential tail smoothing is traced to 25G83 0x27ecaf48c / 26B131 0x2b5e8445c.
      *
      * Returns NaN when there is no tail sample, no sample inside [section.startTime,
      * section.endTime], or the first sample at/after the section start is already past the
@@ -485,11 +574,13 @@ object SmartCrossFadePlanner {
         )
 
     /**
-     * TahoeSmartCrossFade.outgoingNonSilentDuration: duration of the contiguous run of samples
-     * louder than -30 dB starting at the first sample at/after [lastSectionEnd]. The run yields
-     * 0.0 when its fade rate exceeds 1 dB/s in magnitude (1e-4 slack, as in the reference) or its
-     * average is not above -30 dB; a single-sample run has an undefined slope and also yields 0.0.
-     * Empty samples / a non-finite end map to the reference's null-map NaN.
+     * TahoeSmartCrossFade.outgoingNonSilentDuration (25G83 0x27ecd9694 / 0x27ecaf5e8, 26B131
+     * 0x2b5ec1938 / 0x2b5e845a0): duration of the raw contiguous run of samples with level
+     * > -60 dB ([NON_SILENT_THRESHOLD_DB]) starting at the first sample at/after [lastSectionEnd].
+     * There is NO -30 dB mean or fade-rate gate on this Smart prefix (that gate belongs only to
+     * Beat's LoudnessModel.outgoingLoudnessGate). A run with no qualifying sample (or a single
+     * sample, whose end time equals its start time) yields 0.0. Empty samples / a non-finite end
+     * map to the reference's null-map NaN.
      */
     fun outgoingNonSilentDuration(
         samples: List<LoudnessSample>,
@@ -500,10 +591,11 @@ object SmartCrossFadePlanner {
     )
 
     /**
-     * TahoeSmartCrossFade.incomingNonSilentStart: earliest time of the contiguous > -30 dB run
-     * ending at the last sample before/at the first section's start. A sample exactly at the
-     * section start replaces that anchor; a silent anchor returns NaN. The scan only requires the
-     * first sample at/after the section start to be no later than the section end.
+     * TahoeSmartCrossFade.incomingNonSilentStart: earliest time of the contiguous >
+     * [NON_SILENT_THRESHOLD_DB] (-60 dB) run ending at the last sample before/at the first
+     * section's start. A sample exactly at the section start replaces that anchor; an anchor at
+     * or below -60 dB returns NaN. The scan only requires the first sample at/after the section
+     * start to be no later than the section end.
      */
     fun incomingNonSilentStart(samples: List<LoudnessSample>, firstSection: Section): Double =
         incomingNonSilentStartOrdered(
@@ -515,25 +607,31 @@ object SmartCrossFadePlanner {
     /**
      * TahoeSmartCrossFade.incomingRhythmicStart(events, outgoingDuration): the rhythmic anchor
      * for the incoming start section. The reference searches the last two non-beat events before
-     * the first scale-3 section boundary, in their original order: the earlier one is returned if
-     * it is within [outgoingDurationSeconds] of the boundary, otherwise the later one, otherwise
-     * NaN. Beats (scale 0) are skipped; a missing section boundary returns NaN.
+     * the first phrase-grid-snapped `sectionBoundary` downbeat (from `TahoeFlexEvent.downbeats`),
+     * in their original order: the earlier one is returned if it is within
+     * [outgoingDurationSeconds] of the boundary, otherwise the later one, otherwise NaN. Beats
+     * (scale 0) are skipped; a missing section boundary returns NaN.
      *
-     * TransitionInfo mapping: the reference's FlexTempo stream carries scale 3 = section marker,
-     * 2 = segment marker, 1 = bar and 0 = beat. This port builds event lists from sections,
-     * downbeats, beats and the tempo-segment boundaries (`tempoSegments` internal starts -> scale
-     * 2); section markers win over segment/bar markers at the same time, and a segment marker wins
-     * over a bar marker. The segment times themselves are the bridge's tempo-segment boundaries,
-     * not Apple's private videoEvents, so this remains an input-model approximation for F11.
+     * TransitionInfo mapping: when [TransitionInfo.flexEvents] is present, sectionStart is the
+     * first snapped sectionBoundary downbeat time (via snappedFlexDownbeats) and preceding
+     * non-beat events come from the real flexml stream. Without flexEvents, sectionStart falls
+     * back to the first reconstructed scale-3 section boundary and non-beat events to the
+     * section/downbeat/tempo-segment reconstruction (scale 2 segment markers are an approximation).
      */
     fun incomingRhythmicStart(incoming: TransitionInfo, outgoingDurationSeconds: Double): Double {
         val events = structureEvents(incoming)
-        var sectionStart = Double.NaN
-        for (event in events) {
-            if (event.scale == SECTION_SCALE) {
-                sectionStart = event.time
-                break
+        val sectionStart: Double = if (incoming.flexEvents.isNotEmpty()) {
+            snappedFlexDownbeats(incoming.flexEvents).firstOrNull { it.sectionBoundary }?.time
+                ?: return Double.NaN
+        } else {
+            var rawStart = Double.NaN
+            for (event in events) {
+                if (event.scale == SECTION_SCALE) {
+                    rawStart = event.time
+                    break
+                }
             }
+            rawStart
         }
         if (sectionStart.isNaN()) return Double.NaN
 
@@ -552,6 +650,22 @@ object SmartCrossFadePlanner {
     }
 
     // ---- internals ----
+
+    /**
+     * Target TahoeFlexEvent.songStructure.sections: intervals between consecutive
+     * phrase-grid-snapped sectionBoundary downbeats when [TransitionInfo.flexEvents] is present
+     * (note: needs >= 2 snapped section boundaries, so fewer yields an empty list). Falls back to
+     * [TransitionInfo.sections] only for callers without flexEvents.
+     */
+    private fun smartSections(info: TransitionInfo): List<Section> {
+        if (info.flexEvents.isNotEmpty()) {
+            val boundaries = snappedFlexDownbeats(info.flexEvents).filter { it.sectionBoundary }
+            return boundaries.zipWithNext().mapIndexed { index, (start, end) ->
+                Section(start.time, end.time, index)
+            }
+        }
+        return info.sections.sortedBy { it.startTime }
+    }
 
     private data class StructureEvent(val time: Double, val scale: Int)
 
@@ -618,21 +732,10 @@ object SmartCrossFadePlanner {
             var tailStart = sectionEnd
             while (tailStart > sectionStart && samples[tailStart - 1].songTime == end) tailStart--
             if (tailStart == count) return -1
-            val sectionMean = meanLevel(samples, sectionStart, sectionEnd)
-            val tailMean = meanLevel(samples, tailStart, count)
-            val delta = tailMean - sectionMean
-            val consistent = hasConsistentTrend(samples, tailStart, count)
-            val consistency = consistencyBit(delta, consistent)
-            val tag = when {
-                delta <= -TREND_DELTA_DB -> 0x40 or consistency
-                delta >= TREND_DELTA_DB -> consistency
-                else -> TREND_NEUTRAL
-            }
-            // 25G83 0x27ecd7418-0x27ecd742c:
-            // tag <= 0xFD && (tag & 0xC0) == 0x40 && (tag & 0x3F) != 0.
-            val fading = delta <= -TREND_DELTA_DB &&
-                (tag and 0xC0) == 0x40 &&
-                (tag and 0x3F) != 0
+            val tag = computeTrendTag(samples, sectionStart, sectionEnd, tailStart, count)
+            // 25G83 0x27ecd6f20:309-311 / 26B131 0x2b5ebef80:564-566:
+            // tag <= 0xFD && (tag & 0xC0) == 0x40 && (tag & 0x3F) != 0 (accepts only 0x41).
+            val fading = tag <= 0xFD && (tag and 0xC0) == 0x40 && (tag and 0x3F) != 0
             return if (fading) tag else -1
         }
 
@@ -640,15 +743,7 @@ object SmartCrossFadePlanner {
         var headEnd = sectionStart
         while (headEnd < sectionEnd && samples[headEnd].songTime == start) headEnd++
         if (headEnd == 0) return TREND_UNAVAILABLE
-        val headMean = meanLevel(samples, 0, headEnd)
-        val sectionMean = meanLevel(samples, sectionStart, sectionEnd)
-        val delta = sectionMean - headMean
-        val consistent = hasConsistentTrend(samples, 0, headEnd)
-        return when {
-            delta >= TREND_DELTA_DB -> consistencyBit(delta, consistent)
-            delta > -TREND_DELTA_DB -> TREND_NEUTRAL
-            else -> 0x40 or consistencyBit(delta, consistent)
-        }
+        return computeTrendTag(samples, 0, headEnd, sectionStart, sectionEnd)
     }
 
     private fun outgoingStableDurationOrdered(
@@ -713,15 +808,8 @@ object SmartCrossFadePlanner {
         var first = 0
         while (first < count && samples[first].songTime < lastSectionEnd) first++
         var end = first
-        while (end < count && samples[end].value > MIN_AVG_LOUDNESS) end++
+        while (end < count && samples[end].value > NON_SILENT_THRESHOLD_DB) end++
         if (end == first) return 0.0
-        val average = meanLevel(samples, first, end)
-        val fadeRate = loudnessSlope(samples, first, end, Double.POSITIVE_INFINITY)
-        if (!(average > MIN_AVG_LOUDNESS) ||
-            !(abs(fadeRate) <= MAX_FADE_RATE + NON_SILENT_FADE_RATE_EPSILON)
-        ) {
-            return 0.0
-        }
         return samples[end - 1].songTime - samples[first].songTime
     }
 
@@ -745,7 +833,7 @@ object SmartCrossFadePlanner {
         var start = Double.NaN
         var sample = lastBeforeOrAtStart
         while (sample >= 0) {
-            if (samples[sample].value <= MIN_AVG_LOUDNESS) break
+            if (samples[sample].value <= NON_SILENT_THRESHOLD_DB) break
             start = samples[sample].songTime
             sample--
         }
@@ -792,9 +880,9 @@ object SmartCrossFadePlanner {
     }
 
     /**
-     * UNVERIFIED LOCAL HEURISTIC (TahoeSmartCrossFade.java:392-394): direction-change counting
-     * over [start, end). Fewer than four samples are consistent by definition; from four up, two
-     * changes of direction are inconsistent.
+     * 25G83 0x27ecaf190 / 26B131 0x2b5e84170: direction-change counting over [start, end).
+     * Fewer than four samples are consistent by definition; zero differences are skipped and
+     * the second change of direction makes the span inconsistent.
      */
     private fun hasConsistentTrend(samples: List<LoudnessSample>, start: Int, end: Int): Boolean {
         if (end - start < 4) return true

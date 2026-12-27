@@ -15,7 +15,9 @@ import dev.amautomix.automix.model.Section
 import dev.amautomix.automix.model.StableRange
 import dev.amautomix.automix.model.TempoSegment
 import dev.amautomix.automix.model.TransitionInfo
+import dev.amautomix.automix.scheduler.PlaybackEndState
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.ln
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -141,11 +143,80 @@ class ScheduleAdmissionTest {
         assertFalse(ScheduleAdmission.numericAdmits(filtered, 0, 8, 1))
         assertFalse(ScheduleAdmission.numericAdmits(filtered, 8, 8, 3)) // invalid relationship
 
-        // HipHop/Pop: scaledInBars <= outBars and ratio >= 1e-4 are enough.
-        assertTrue(ScheduleAdmission.numericAdmits(hipHop, 8, 4, 1))
-        assertTrue(ScheduleAdmission.numericAdmits(hipHop, 8, 4, 0)) // half: 2 <= 8
+        // HipHop/Pop bar ratio gate (scoreStyle27): scaledInBars / outBars >= 0.75 and scaleRatio <= 1.
+        assertFalse(ScheduleAdmission.numericAdmits(hipHop, 8, 4, 1)) // 4/8 = 0.5 < 0.75
+        assertFalse(ScheduleAdmission.numericAdmits(hipHop, 8, 4, 0)) // half: 2/8 = 0.25
+        assertTrue(ScheduleAdmission.numericAdmits(hipHop, 4, 3, 1)) // 3/4 = 0.75 boundary
+        assertFalse(ScheduleAdmission.numericAdmits(hipHop, 4, 2, 1)) // 2/4 = 0.5 rejected
         assertFalse(ScheduleAdmission.numericAdmits(hipHop, 4, 8, 1))
-        assertFalse(ScheduleAdmission.numericAdmits(hipHop, 4, 8, 2)) // double: 16 > 4
+        assertFalse(ScheduleAdmission.numericAdmits(hipHop, 4, 8, 2)) // double: scaleRatio 4 > 1
+
+        // Style 8 is exempt from the non-HipHop/Pop equality rule in numericAdmits.
+        assertTrue(ScheduleAdmission.numericAdmits(filtered, 4, 3, 1, styleId = 8))
+        assertFalse(ScheduleAdmission.numericAdmits(filtered, 4, 3, 1, styleId = 12))
+
+        // Pop recipeBars equality only applies when recipeBars > 0.
+        val pop = StrategyFamily.BEAT_MATCHED_POP
+        assertTrue(ScheduleAdmission.numericAdmits(pop, 4, 3, 1, styleId = 16, recipeBars = 4))
+        assertFalse(ScheduleAdmission.numericAdmits(pop, 8, 6, 1, styleId = 16, recipeBars = 4))
+        assertTrue(ScheduleAdmission.numericAdmits(pop, 8, 6, 1, styleId = 16, recipeBars = 0))
+    }
+
+    @Test
+    fun beatSpanUsesFullFlexOrdinalsThenLegacyEventOrdinalsFallback() {
+        val view = songView(4) // eventOrdinals = [0, 4, 8, 12, 16]
+        // Exact full flex-event ordinals win even when shifted off a downbeat index.
+        val exact = Candidate(
+            firstIndex = 1, lastIndex = 3, startSec = 2.5, endSec = 10.5,
+            firstBeat = 5, lastBeat = 21
+        )
+        assertEquals(16L, view.beatSpan(exact))
+        // 4-arg legacy Candidate falls back to downbeat-indexed eventOrdinals.
+        assertEquals(8L, view.beatSpan(Candidate(1, 3, 2.0, 6.0)))
+        // Out-of-range legacy indices return null instead of throwing.
+        assertEquals(null, view.beatSpan(Candidate(10, 12, 0.0, 4.0)))
+    }
+
+    @Test
+    fun numericGatesScaleRatioAndStyleEightExemptionInScheduleRecipe() {
+        val filtered = StrategyFamily.BEAT_MATCHED_FILTERED_CROSSFADE
+        val styleEight = linearRampStyle(id = 8)
+        val fourOut = Candidate(0, 4, 0.0, 8.0, firstBeat = 0, lastBeat = 16, firstNonShort = 0, lastNonShort = 4)
+        val fourSong = ScheduleAdmission.SongView(
+            (0..4).map { it * 2.0 }, (0..4).map { (it * 4).toLong() }
+        )
+        // 4:5 (rel = 1) has beat scaleRatio 20/16 = 1.25 > 1 + 1e-9 -> rejected even for style 8.
+        val fiveIn = Candidate(0, 5, 0.0, 10.0, firstBeat = 0, lastBeat = 20, firstNonShort = 0, lastNonShort = 5)
+        val fiveSong = ScheduleAdmission.SongView(
+            (0..5).map { it * 2.0 }, (0..5).map { (it * 4).toLong() }
+        )
+        val fourFive = ScheduleAdmission.scheduleRecipe(
+            filtered, styleEight, fourOut, fiveIn, 1, fourSong, fiveSong
+        )
+        assertEquals(ScheduleAdmission.Outcome.REJECTED, fourFive.outcome)
+        assertEquals(ScheduleAdmission.Failure.NUMERIC_BARS, fourFive.failure)
+        assertNull(fourFive.schedule)
+
+        // Style 8 with scaleRatio 0.75 is NOT rejected by the non-HH/Pop equality rule.
+        val threeIn = Candidate(0, 3, 0.0, 6.0, firstBeat = 0, lastBeat = 12, firstNonShort = 0, lastNonShort = 3)
+        val threeSong = ScheduleAdmission.SongView(
+            (0..3).map { it * 2.0 }, (0..3).map { (it * 4).toLong() }
+        )
+        val styleEightThree = ScheduleAdmission.scheduleRecipe(
+            filtered, styleEight, fourOut, threeIn, 1, fourSong, threeSong, recipeBars = 4
+        )
+        assertEquals(ScheduleAdmission.Outcome.ADMITTED, styleEightThree.outcome,
+            "style 8 4:3 must admit: " + styleEightThree.failure)
+        assertNotNull(styleEightThree.schedule)
+        // Right-aligned shorter incoming region: inDuration = 6 s, outDuration = 8 s -> starts at 2 s.
+        assertEquals(2.0, styleEightThree.schedule!!.incoming.first().transitionStart, 1e-8)
+
+        // A non-8, non-HH/Pop style (e.g. 12) IS rejected by equality for the same 4:3 ratio.
+        val styleTwelveThree = ScheduleAdmission.scheduleRecipe(
+            filtered, linearRampStyle(id = 12), fourOut, threeIn, 1, fourSong, threeSong
+        )
+        assertEquals(ScheduleAdmission.Outcome.REJECTED, styleTwelveThree.outcome)
+        assertEquals(ScheduleAdmission.Failure.NUMERIC_BARS, styleTwelveThree.failure)
     }
 
     @Test
@@ -354,10 +425,11 @@ class ScheduleAdmissionTest {
         val withRamps = withRampsWinners.map { it.styleId }.toSet()
         val numericOnly = AutoMixPlanner(StyleCatalog.EMPTY).evaluate(input)
             .map { it.styleId }.toSet()
-        // The shipped 8/9/12/17/19 ramps all schedule for this fixture, so ramp admission
-        // does not drop styles that the previous numeric-only planner admitted.
+        // Non-8 styles share the exact same numeric gate whether style is null (EMPTY catalog)
+        // or resolved. Style 8's equality exemption requires a known style.id (style?.id == 8), so
+        // compare non-8 style IDs between the StyleCatalog.EMPTY and shipped-catalog runs.
         assertTrue(withRamps.isNotEmpty())
-        assertEquals(numericOnly, withRamps)
+        assertEquals(numericOnly.filter { it != 8 }, withRamps.filter { it != 8 })
 
         // The winner carries the exact ScheduleAdmission result (ramps + aligned schedule) so
         // the bridge can build its rate lane from it instead of rebuilding a 0.5 s grid.
@@ -384,10 +456,9 @@ class ScheduleAdmissionTest {
         assertEquals(2.0, outRate.endValue)
         assertEquals(2.0, inRate.startValue)
         assertEquals(1.0, inRate.endValue)
-        // alignedBeatSchedule27 validates the catalog 1->2 / 2->1 ramps, then drives the actual
-        // clock with outExitRate = outSpan / inSpan (TahoeStepSchedule.java:190-207). For this
-        // equal-span fixture both lanes therefore run at 1x; the ratio case is covered by the
-        // schedule admission unit tests above.
+        // alignedBeatSchedule27 validates the catalog 1->2 / 2->1 ramps and drives separate
+        // lane clocks with scaleRatio = mult * inBeats / outBeats (TahoeStepSchedule.java:228-233).
+        // For this equal-span, equal-bar fixture scaleRatio = 1 so both lanes run at 1x.
         val outExitRate = (nine.outgoing.endSec - nine.outgoing.startSec) /
             (nine.incoming.endSec - nine.incoming.startSec)
         assertEquals(1.0, schedule.outgoing.first().rate, 1e-6)
@@ -426,5 +497,224 @@ class ScheduleAdmissionTest {
         val brokenWinners = AutoMixPlanner(brokenCatalog).evaluate(input)
         assertFalse(brokenWinners.any { it.styleId == 8 })
         assertTrue(brokenWinners.any { it.styleId == 9 })
+    }
+
+    private fun transitionTimeAtSongTime(steps: List<ScheduleAdmission.Step>, songSec: Double): Double {
+        if (steps.isEmpty()) return 0.0
+        if (songSec <= steps.first().songStart) return steps.first().transitionStart
+        if (songSec >= steps.last().songEnd) return steps.last().transitionEnd
+        for (step in steps) {
+            if (songSec <= step.songEnd) {
+                val fraction = (songSec - step.songStart) / (step.songEnd - step.songStart)
+                return step.transitionStart + fraction * (step.transitionEnd - step.transitionStart)
+            }
+        }
+        return steps.last().transitionEnd
+    }
+
+    @Test
+    fun partialRateSchedulesMatch26B131ClosedForm() {
+        val catalog = shippedCatalog()
+        assumeTrue(catalog != null, "app/src/main/assets/automix/TransitionStyles.json not found")
+        val loaded = catalog!!
+        val previous = PlaybackEndState(song = 0.25, stretchedSong = 1.25)
+        val outSpan = 6.4 // 4 bars at 150 BPM: 4 * (240/150) = 6.4 s
+        val outBeats = 16L
+
+        for ((styleId, family, fraction) in listOf(
+            Triple(15, StrategyFamily.BEAT_MATCHED_HIPHOP, 0.75),
+            Triple(16, StrategyFamily.BEAT_MATCHED_POP, 0.5)
+        )) {
+            val style = loaded.byId(styleId)!!
+            for (inBars in listOf(3, 4)) {
+                val inSpan = inBars * 2.0 // 120 BPM follow: 2.0 s per bar
+                val inBeats = (inBars * 4).toLong()
+                val outgoing = Candidate(
+                    0, 4, 0.0, outSpan, 1.0,
+                    firstBeat = 0, lastBeat = 16, firstNonShort = 0, lastNonShort = 4
+                )
+                val incoming = Candidate(
+                    0, inBars, 0.0, inSpan, 1.0,
+                    firstBeat = 0, lastBeat = inBars * 4, firstNonShort = 0, lastNonShort = inBars
+                )
+                val outView = ScheduleAdmission.SongView(
+                    (0..4).map { it * 1.6 }, (0..4).map { (it * 4).toLong() }
+                )
+                val inView = ScheduleAdmission.SongView(
+                    (0..inBars).map { it * 2.0 }, (0..inBars).map { (it * 4).toLong() }
+                )
+                val result = ScheduleAdmission.scheduleRecipe(
+                    family = family,
+                    style = style,
+                    outgoing = outgoing,
+                    incoming = incoming,
+                    relationshipIndex = 1,
+                    outgoingSong = outView,
+                    incomingSong = inView,
+                    outgoingPrevious = previous,
+                    incomingPrevious = null,
+                    recipeBars = 4
+                )
+                assertEquals(ScheduleAdmission.Outcome.ADMITTED, result.outcome,
+                    "style $styleId inBars=$inBars rejected: " + result.failure)
+                val schedule = result.schedule!!
+
+                // Pure alignedBeatSchedule27 path with default relationshipIndex derivation agrees.
+                val direct = ScheduleAdmission.alignedBeatSchedule27(
+                    outgoing = outgoing,
+                    incoming = incoming,
+                    outgoingRamps = ScheduleAdmission.resolveLaneRamps(style, true, 0.0, outSpan, outBeats),
+                    incomingRamps = ScheduleAdmission.resolveLaneRamps(style, false, 0.0, inSpan, inBeats),
+                    outgoingDownbeats = ScheduleAdmission.downbeatSongTimes(outgoing, outView.downbeatTimes),
+                    incomingDownbeats = ScheduleAdmission.downbeatSongTimes(incoming, inView.downbeatTimes),
+                    outgoingPrevious = previous
+                )
+                assertNotNull(direct)
+                assertEquals(schedule.durationSeconds, direct!!.durationSeconds, 1e-12)
+
+                val scaleRatio = inBeats.toDouble() / outBeats.toDouble()
+                val outEndRate = (outSpan / inSpan) * scaleRatio
+                val inStartRate = 1.0 / outEndRate
+                assertEquals(0.80, outEndRate, 1e-12)
+                assertEquals(1.25, inStartRate, 1e-12)
+
+                val outRampTime = fraction * outSpan * ln(outEndRate) / (outEndRate - 1.0)
+                val outEndTime = outRampTime + (1.0 - fraction) * outSpan / outEndRate
+                val inRampTime = fraction * inSpan * ln(inStartRate) / (inStartRate - 1.0)
+                val inDur = inRampTime + (1.0 - fraction) * inSpan
+                val inOffset = maxOf(0.0, outEndTime - inDur)
+
+                assertEquals(outEndTime, schedule.durationSeconds, 1e-8)
+                assertEquals(outRampTime, transitionTimeAtSongTime(schedule.outgoing, fraction * outSpan), 1e-8)
+                assertEquals(outEndTime, transitionTimeAtSongTime(schedule.outgoing, outSpan), 1e-8)
+                assertEquals(inOffset, schedule.incoming.first().transitionStart, 1e-8)
+                assertEquals(inOffset + inRampTime, transitionTimeAtSongTime(schedule.incoming, fraction * inSpan), 1e-8)
+                assertEquals(outEndTime, transitionTimeAtSongTime(schedule.incoming, inSpan), 1e-8)
+
+                // Reference decimals from C1 (Core27Check vectors).
+                if (inBars == 3 && styleId == 15) assertEquals(1.838861, inOffset, 1e-5)
+                if (inBars == 3 && styleId == 16) assertEquals(1.892574, inOffset, 1e-5)
+                if (inBars == 4) assertEquals(0.0, inOffset, 1e-12)
+
+                assertEquals(inStartRate, schedule.incoming.first().rate, 0.02)
+                assertEquals(outEndRate, schedule.outgoing.last().rate, 1e-8)
+                for (step in schedule.outgoing) {
+                    if (step.transitionStart >= outRampTime - 1e-9) {
+                        assertEquals(outEndRate, step.rate, 1e-8)
+                    }
+                }
+                for (step in schedule.incoming) {
+                    if (step.transitionStart >= inOffset + inRampTime - 1e-9) {
+                        assertEquals(1.0, step.rate, 1e-8)
+                    }
+                }
+                // previous stretchedSong - song = +1.0 is carried into the outgoing stretched end.
+                val outOrigin = schedule.outgoing.first().songStart
+                assertEquals(outOrigin + 1.0 + outEndTime, schedule.outgoing.last().stretchedEnd, 1e-8)
+            }
+        }
+    }
+
+    @Test
+    fun unityFourToThreeRightAlignsIncomingWithoutStretchingRates() {
+        fun checkUnity(style: StyleDef) {
+            // 120 BPM -> 120 BPM: out 4 bars (8 s, 16 beats), in 3 bars (6 s, 12 beats), rel = 1.
+            val outgoing = Candidate(0, 4, 0.0, 8.0, 1.0, firstBeat = 0, lastBeat = 16)
+            val incoming = Candidate(0, 3, 0.0, 6.0, 1.0, firstBeat = 0, lastBeat = 12)
+            val outDb = (0..4).map { it * 2.0 }
+            val inDb = (0..3).map { it * 2.0 }
+            val outRamps = ScheduleAdmission.resolveLaneRamps(style, true, 0.0, 8.0, 16L)
+            val inRamps = ScheduleAdmission.resolveLaneRamps(style, false, 0.0, 6.0, 12L)
+            val schedule = ScheduleAdmission.alignedBeatSchedule27(
+                outgoing, incoming, outRamps, inRamps, outDb, inDb, relationshipIndex = 1
+            )
+            assertNotNull(schedule)
+            schedule!!
+            assertEquals(8.0, schedule.durationSeconds, 1e-9)
+            assertEquals(0.0, schedule.outgoing.first().transitionStart, 1e-9)
+            assertEquals(8.0, schedule.outgoing.last().transitionEnd, 1e-9)
+            assertEquals(2.0, schedule.incoming.first().transitionStart, 1e-9)
+            assertEquals(8.0, schedule.incoming.last().transitionEnd, 1e-9)
+            assertEquals(0.0, schedule.incoming.first().songStart, 1e-9)
+            assertEquals(6.0, schedule.incoming.last().songEnd, 1e-9)
+            for (step in schedule.outgoing + schedule.incoming) {
+                assertEquals(1.0, step.rate, 1e-9)
+            }
+        }
+
+        // Deterministic synthetic style 16 shape (f = 0.5 window, 1->2 / 2->1 linear).
+        val synthetic16 = styleWithTimeStretch(
+            16,
+            listOf(timeStretch(tsRate(1.0, 2.0, endTime = RelativeTime(0.5, 0.0)))),
+            listOf(timeStretch(tsRate(2.0, 1.0, endTime = RelativeTime(0.5, 0.0))))
+        )
+        checkUnity(synthetic16)
+        val catalog = shippedCatalog()
+        if (catalog != null) checkUnity(catalog.byId(16)!!)
+    }
+
+    @Test
+    fun unityRateEndpointsAndWindowToleranceAreAccepted() {
+        val song = songView(8)
+        val candidate = Candidate(0, 8, 0.0, 16.0)
+        val unityStyle = linearRampStyle(id = 8, outEnd = 1.0, inStart = 1.0, inEnd = 1.0)
+        val unity = ScheduleAdmission.scheduleRecipe(
+            StrategyFamily.BEAT_MATCHED_FILTERED_CROSSFADE,
+            unityStyle, candidate, candidate, 1, song, song
+        )
+        assertEquals(ScheduleAdmission.Outcome.ADMITTED, unity.outcome, "unity failed: " + unity.failure)
+        assertTrue(unity.schedule!!.outgoing.all { abs(it.rate - 1.0) < 1e-9 })
+        assertTrue(unity.schedule!!.incoming.all { abs(it.rate - 1.0) < 1e-9 })
+
+        // Window alignment tolerance is 1e-6 (not old 1e-9): a 5e-8 normalized offset passes.
+        fun withWindowOffset(delta: Double) = styleWithTimeStretch(
+            8,
+            listOf(timeStretch(tsRate(1.0, 2.0, endTime = RelativeTime(0.5, 0.0)))),
+            listOf(timeStretch(tsRate(2.0, 1.0, endTime = RelativeTime(0.5 + delta, 0.0))))
+        )
+        val within = withWindowOffset(5e-8)
+        val outRamps = ScheduleAdmission.resolveLaneRamps(within, true, 0.0, 16.0, 32L)
+        val inRamps = ScheduleAdmission.resolveLaneRamps(within, false, 0.0, 16.0, 32L)
+        assertNotNull(
+            ScheduleAdmission.alignedBeatSchedule27(candidate, candidate, outRamps, inRamps, song.downbeatTimes, song.downbeatTimes)
+        )
+        val outside = withWindowOffset(1e-4)
+        assertNull(
+            ScheduleAdmission.alignedBeatSchedule27(
+                candidate, candidate,
+                ScheduleAdmission.resolveLaneRamps(outside, true, 0.0, 16.0, 32L),
+                ScheduleAdmission.resolveLaneRamps(outside, false, 0.0, 16.0, 32L),
+                song.downbeatTimes, song.downbeatTimes
+            )
+        )
+    }
+
+    @Test
+    fun scheduleRecipeUsesSharedOutgoingBpmAndDelayBeatForBothLanes() {
+        val catalog = shippedCatalog()
+        assumeTrue(catalog != null, "app/src/main/assets/automix/TransitionStyles.json not found")
+        // Style 15 has AUX_DELAY fx_delay_delay_time driven by dynamic_beat_length on its outgoing
+        // lane; mirror that instruction onto the incoming lane to verify shared bpm/delayBeat there too.
+        val base = catalog!!.byId(15)!!
+        val style = base.copy(
+            incoming = base.incoming + base.outgoing.filter { it.name == "AUX_DELAY" }
+        )
+        val outgoing = Candidate(0, 4, 0.0, 6.4, 1.0, firstBeat = 0, lastBeat = 16) // 150 BPM -> delayBeat 0.8
+        val incoming = Candidate(0, 4, 0.0, 8.0, 1.0, firstBeat = 0, lastBeat = 16) // 120 BPM alone -> delayBeat 0.5
+        val outView = ScheduleAdmission.SongView((0..4).map { it * 1.6 }, (0..4).map { (it * 4).toLong() })
+        val inView = ScheduleAdmission.SongView((0..4).map { it * 2.0 }, (0..4).map { (it * 4).toLong() })
+
+        val result = ScheduleAdmission.scheduleRecipe(
+            StrategyFamily.BEAT_MATCHED_HIPHOP, style, outgoing, incoming, 1, outView, inView
+        )
+        assertEquals(ScheduleAdmission.Outcome.ADMITTED, result.outcome, "shared bpm admit: " + result.failure)
+        val sharedOutDelay = result.outgoingRamps.single { it.parameterId == "fx_delay_delay_time" }
+        val sharedInDelay = result.incomingRamps.single { it.parameterId == "fx_delay_delay_time" }
+        assertEquals(0.8, sharedOutDelay.startValue, 1e-12)
+        assertEquals(0.8, sharedInDelay.startValue, 1e-12)
+
+        // Legacy 5-arg resolveLaneRamps still computes its own lane tempo (120 BPM -> 0.5 s).
+        val ownLaneRamps = ScheduleAdmission.resolveLaneRamps(style, false, 0.0, 8.0, 16L)
+        assertEquals(0.5, ownLaneRamps.single { it.parameterId == "fx_delay_delay_time" }.startValue, 1e-12)
     }
 }

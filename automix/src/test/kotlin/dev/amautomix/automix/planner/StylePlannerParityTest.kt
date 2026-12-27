@@ -77,7 +77,8 @@ class StylePlannerParityTest {
         incoming = makeSong(),
         outgoingGenres = setOf(genre),
         incomingGenres = setOf(genre),
-        tonalityTag = 1
+        // CORE27 bitmask: bit0 (Style 9) + bit1 (Style 17) both set.
+        tonalityTag = 3
     )
 
     @Test
@@ -189,20 +190,21 @@ class StylePlannerParityTest {
         // --- Pop family (both Pop -> Pop only, no Filtered): styles 16 and 20 ---
         val pop = planner.evaluate(pairInput(14)).associateBy { it.styleId }
         assertEquals(setOf(16, 20), pop.keys)
-        // Style 16 (in +1): outgoing [56,60] 112..120; incoming [4,8] shifted [5,9] 10..18.
+        // Style 16 (inShift=2 -> +8 full events at mult=1 = +2 bars): out [56,60] 112..120;
+        // incoming prepared [4,8] shifted to [6,10] = 12..20; base 50 + 0.001*(120-20).
         val p16 = pop.getValue(16)
         assertEquals(112.0, p16.outgoing.startSec, tolerance)
         assertEquals(120.0, p16.outgoing.endSec, tolerance)
-        assertEquals(10.0, p16.incoming.startSec, tolerance)
-        assertEquals(18.0, p16.incoming.endSec, tolerance)
-        assertEquals(100.102, p16.score, tolerance)
-        // Style 20 (out +2, in 0): [52,56] shifted [54,58] 108..116; incoming [4,8] 8..16.
+        assertEquals(12.0, p16.incoming.startSec, tolerance)
+        assertEquals(20.0, p16.incoming.endSec, tolerance)
+        assertEquals(50.100, p16.score, tolerance)
+        // Style 20 (out +2 bars -> [54,58] 108..116, in +1 bar -> [5,9] 10..18): 50 + 0.001*(116-18).
         val p20 = pop.getValue(20)
         assertEquals(108.0, p20.outgoing.startSec, tolerance)
         assertEquals(116.0, p20.outgoing.endSec, tolerance)
-        assertEquals(8.0, p20.incoming.startSec, tolerance)
-        assertEquals(16.0, p20.incoming.endSec, tolerance)
-        assertEquals(100.100, p20.score, tolerance)
+        assertEquals(10.0, p20.incoming.startSec, tolerance)
+        assertEquals(18.0, p20.incoming.endSec, tolerance)
+        assertEquals(50.098, p20.score, tolerance)
 
         // --- Dance family (17/19) + Filtered (8/9/12) for a genre-17 pair ---
         val dance = planner.evaluate(pairInput(17)).associateBy { it.styleId }
@@ -273,13 +275,14 @@ class StylePlannerParityTest {
         // Incoming last-section candidate [0,2] = 2 bars -> matchedBars 2 / outgoing 4 = 0.5 < 0.75.
         // The loose schedule admission alone would accept scaledIn 2 <= out 4, so the matched-bar
         // gate is what rejects it (TahoePlanner27.java:386-390).
-        assertTrue(ScheduleAdmission.numericAdmits(StrategyFamily.BEAT_MATCHED_HIPHOP, 4, 2, 1))
+        assertFalse(ScheduleAdmission.numericAdmits(StrategyFamily.BEAT_MATCHED_HIPHOP, 4, 2, 1))
         assertTrue(hipHopWinners(2).isEmpty())
 
         // [0,3] = 3 bars -> 3/4 = 0.75 exactly passes both the gate and the loose admission.
+        // matchedBarCount is now equal-length-only (-1 for 3 vs 4 bars).
         val three = hipHopWinners(3)
         assertEquals(setOf(15, 18), three.map { it.styleId }.toSet())
-        assertTrue(three.all { it.matchedBars == 3 })
+        assertTrue(three.all { it.matchedBars == -1 })
         // Style 15's incoming shift +1 moves [0,3] to [1,4]; style 18 keeps [0,3].
         val style15 = three.first { it.styleId == 15 }
         val style18 = three.first { it.styleId == 18 }

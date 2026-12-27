@@ -73,13 +73,13 @@ class SpatialTransitionTimingTest {
         assertEquals(1115.0, map.offsetAtStereoMs(300_000.0), 0.0001)
         assertEquals(1286.0, map.stereoToSpatialMs(171.0), 0.0001)
         assertEquals(1257.0, map.stereoToSpatialMs(171.0), 29.0)
-        assertEquals(198_466L, expectedSpatialDurationMs(200_000L, t))
-        assertEquals(198_466L, spatialEffectiveDurationMs(200_000L, t, 0L))
+        assertEquals(198_495L, expectedSpatialDurationMs(200_000L, t))
+        assertEquals(198_495L, spatialEffectiveDurationMs(200_000L, t, 0L))
         assertEquals(197_123L, spatialEffectiveDurationMs(200_000L, t, 197_123L))
 
         val policy = spatialSidePolicy(true, 200_000L, t)
         assertEquals(SpatialTransitionComplexity.ALL, policy.complexity)
-        assertEquals(198_466L, policy.expectedSpatialDurationMs)
+        assertEquals(198_495L, policy.expectedSpatialDurationMs)
         assertNotNull(policy.timeMap)
     }
 
@@ -129,9 +129,14 @@ class SpatialTransitionTimingTest {
     fun expectedSpatialDurationFallbackAndMissingMap() {
         val partial = timing(
             stereoLeadingSilenceMs = null,
+            stereoTrailingSilenceMs = null,
             startOffsetMs = 1200L,
         )
-        assertEquals(201_200L, expectedSpatialDurationMs(200_000L, partial))
+        assertEquals(200_000L, expectedSpatialDurationMs(200_000L, partial))
+        assertEquals(
+            200_000L,
+            expectedSpatialDurationMs(200_000L, partial.copy(stereoTrailingSilenceMs = 4197L, spatialTrailingSilenceMs = null)),
+        )
 
         val noInfo = timing(
             stereoLeadingSilenceMs = null,
@@ -146,6 +151,44 @@ class SpatialTransitionTimingTest {
         val policy = spatialSidePolicy(true, 200_000L, noInfo)
         assertNull(policy.timeMap)
         assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, policy.complexity)
+    }
+
+    @Test
+    fun spatialDurationMapMatchesCruelSummerAndShapeOfYouBenchmarks() {
+        val cruel = timing(
+            startOffsetMs = 793L,
+            endOffsetMs = 789L,
+            stereoLeadingSilenceMs = 0L,
+            spatialLeadingSilenceMs = 793L,
+            stereoTrailingSilenceMs = 250L,
+            spatialTrailingSilenceMs = 280L,
+            timeDriftMs = 6.0,
+            isCloseMatch = true,
+            offsetPoints = listOf(0L to 793L, 100_000L to 791L, 178_000L to 789L),
+        )
+        val cruelMap = SpatialTimeMap.create(cruel)!!
+        assertEquals(-207.0, cruelMap.stereoToSpatialMs(-1000.0), 1e-6)
+        assertEquals(793.0, cruelMap.stereoToSpatialMs(0.0), 1e-6)
+        assertEquals(50_792.0, cruelMap.stereoToSpatialMs(50_000.0), 1e-6)
+        assertEquals(178_789.0, cruelMap.stereoToSpatialMs(178_000.0), 1e-6)
+        assertEquals(190_789.0, cruelMap.stereoToSpatialMs(190_000.0), 1e-6)
+        // stereoExcl = 178_176 > last point 178_000 -> endOffset 789: 178_176 + 789 + 280 = 179_245.
+        assertEquals(179_245L, expectedSpatialDurationMs(178_426L, cruel))
+        assertEquals(179_245L, spatialSidePolicy(true, 178_426L, cruel).expectedSpatialDurationMs)
+
+        val shape = timing(
+            startOffsetMs = 46L,
+            endOffsetMs = 46L,
+            stereoLeadingSilenceMs = 0L,
+            spatialLeadingSilenceMs = 46L,
+            stereoTrailingSilenceMs = 100L,
+            spatialTrailingSilenceMs = 100L,
+            timeDriftMs = 0.0,
+            isCloseMatch = true,
+            offsetPoints = listOf(0L to 46L, 233_000L to 46L),
+        )
+        assertEquals(233_759L, expectedSpatialDurationMs(233_713L, shape))
+        assertEquals(233_759L, spatialSidePolicy(true, 233_713L, shape).expectedSpatialDurationMs)
     }
 
     @Test
@@ -284,15 +327,39 @@ class SpatialTransitionTimingTest {
 
     @Test
     fun complexityFollowsTimeDriftConfidenceAndCloseMatch() {
-        assertEquals(25.0, HIGH_CONFIDENCE_TIME_DRIFT_MS, 0.0)
+        assertEquals(40.0, HIGH_CONFIDENCE_TIME_DRIFT_MS, 0.0)
         assertEquals(SpatialTransitionComplexity.ALL, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 15.0, isCloseMatch = true)).complexity)
         assertEquals(SpatialTransitionComplexity.BEAT_MATCHED_OR_FALLBACK, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 15.0, isCloseMatch = false)).complexity)
-        assertEquals(SpatialTransitionComplexity.BEAT_MATCHED_OR_FALLBACK, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 15.0, isCloseMatch = null)).complexity)
-        assertEquals(SpatialTransitionComplexity.ALL, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 25.0, isCloseMatch = true)).complexity)
-        assertEquals(SpatialTransitionComplexity.ALL, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = -25.0, isCloseMatch = true)).complexity)
-        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 25.01, isCloseMatch = true)).complexity)
+        // Apple closeMatchConfidence <= 0 -> FALLBACK_ONLY even when timeDrift is tiny.
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 15.0, isCloseMatch = null)).complexity)
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 0.0, isCloseMatch = null)).complexity)
+        // Boundary 0.04s inclusive, with abs() preserved for negative drift.
+        assertEquals(SpatialTransitionComplexity.ALL, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 40.0, isCloseMatch = true)).complexity)
+        assertEquals(SpatialTransitionComplexity.ALL, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = -40.0, isCloseMatch = true)).complexity)
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 40.01, isCloseMatch = true)).complexity)
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = -40.01, isCloseMatch = true)).complexity)
+        assertEquals(SpatialTransitionComplexity.BEAT_MATCHED_OR_FALLBACK, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 35.0, isCloseMatch = false)).complexity)
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 40.01, isCloseMatch = false)).complexity)
         assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = Double.NaN, isCloseMatch = true)).complexity)
         assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, timing(timeDriftMs = null, isCloseMatch = true)).complexity)
+        // Non-spatial side stays ALL regardless of closeMatch/drift.
+        assertEquals(SpatialTransitionComplexity.ALL, spatialSidePolicy(false, 200_000L, timing(timeDriftMs = 99.0, isCloseMatch = null)).complexity)
+    }
+
+    @Test
+    fun nullCloseMatchIntersectsAllSideToFallbackOnlyAndCapsCandidateKinds() {
+        val nullClose = spatialSidePolicy(true, 200_000L, timing(timeDriftMs = 10.0, isCloseMatch = null))
+        val stereoAll = spatialSidePolicy(false, 200_000L, null)
+        val pair = spatialComplexityForPair(nullClose, stereoAll)
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, pair)
+        assertFalse(spatialCandidateAllowed(SpatialCandidateKind.BEAT_MATCHED, stereoAll, pair))
+        assertFalse(spatialCandidateAllowed(SpatialCandidateKind.SMART_STYLE, stereoAll, pair))
+        assertTrue(spatialCandidateAllowed(SpatialCandidateKind.FALLBACK_CROSSFADE, stereoAll, pair))
+        assertTrue(spatialCandidateAllowed(SpatialCandidateKind.FALLBACK_DEADAIR, stereoAll, pair))
+
+        val passthroughPolicy = stereoAll.copy(pcmRateStretchSupported = false)
+        assertFalse(spatialCandidateAllowed(SpatialCandidateKind.BEAT_MATCHED, passthroughPolicy, SpatialTransitionComplexity.ALL))
+        assertTrue(spatialCandidateAllowed(SpatialCandidateKind.FALLBACK_CROSSFADE, passthroughPolicy, SpatialTransitionComplexity.ALL))
     }
 
     @Test

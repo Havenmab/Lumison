@@ -19,8 +19,10 @@ import kotlin.math.sqrt
  *  - complexity mask / executability: TahoeTransitionComplexity.allowedMask + TahoeDuration
  *    .fallbackExecutable (only allowedComplexities == 1 runs the fallback pass).
  *
- * Gain curve tags are the Apple automation tags: 0 = ease-in 0.5 (1 - sqrt(1 - u)),
- * 64 = ease-out 0.5 (sqrt(u)); endpoint semantics follow the lifted Apple routine
+ * Gain curve tags follow TahoeDuration.applyCurve: 0 = ease-in 0.5 (1 - sqrt(1 - u)),
+ * 1 = ease-in 2 (u^2), 2 = ease-in 4 (u^4), 64 = ease-out 0.5 (sqrt(u)),
+ * 65 = ease-out 2 (1 - (1 - u)^2), 66 = ease-out 4 (1 - (1 - u)^4); unknown tags (including 128)
+ * fall back to linear u. Endpoint semantics follow the lifted Apple routine
  * (time >= endTime -> endValue, time <= startTime -> startValue).
  */
 
@@ -39,7 +41,11 @@ data class FallbackGainRamp(
         val u = (time - startTime) / (endTime - startTime)
         val shaped = when (curveTag and 0xFF) {
             0 -> 1.0 - sqrt(1.0 - u)
+            1 -> u * u
+            2 -> { val u2 = u * u; u2 * u2 }
             64 -> sqrt(u)
+            65 -> { val inv = 1.0 - u; 1.0 - inv * inv }
+            66 -> { val inv = 1.0 - u; val inv2 = inv * inv; 1.0 - inv2 * inv2 }
             else -> u
         }
         return startValue + shaped * (endValue - startValue)
@@ -87,10 +93,11 @@ object FallbackStyle {
      * am_apple_fallback_duration: choose the duration operand for the dedicated Fallback
      * Cross-Fade candidate. The routine itself is Apple assembly (not in the C reference); this is
      * the direct reading of the TahoeDuration.fallbackSeconds JNI wrapper: use the observed asset
-     * duration when it is known and positive, otherwise the catalog (expected) duration.
+     * duration when it is known and at least 2 s (native am_apple_fallback_duration b.ge 2.0 rule),
+     * otherwise the catalog (expected) duration.
      */
     fun fallbackDuration(expectedSeconds: Double, actualSeconds: Double, hasActual: Boolean): Double =
-        if (hasActual && actualSeconds.isFinite() && actualSeconds > 0.0) actualSeconds else expectedSeconds
+        if (hasActual && actualSeconds.isFinite() && actualSeconds >= 2.0) actualSeconds else expectedSeconds
 
     /**
      * TahoeDuration.fallbackRegions (be818-be91c / bedfc-bee04): both durations must be at least

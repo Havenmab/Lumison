@@ -85,11 +85,20 @@ object LaneExpander {
         if (regionEndSec < regionStartSec) return emptyList()
         val result = ArrayList<ResolvedRamp>()
         for (instruction in style.lane(outgoingLane)) {
-            val placementStart = instruction.placement.resolveStart(regionStartSec, regionEndSec)
-            val placementEnd = instruction.placement.resolveEnd(regionStartSec, regionEndSec)
+            // C27-17: clamp placement to [regionStartSec, regionEndSec] and automation to [pStart, pEnd].
+            val placementStart = clampSec(
+                instruction.placement.resolveStart(regionStartSec, regionEndSec),
+                regionStartSec,
+                regionEndSec
+            )
+            val placementEnd = clampSec(
+                instruction.placement.resolveEnd(regionStartSec, regionEndSec),
+                placementStart,
+                regionEndSec
+            )
             for (automation in instruction.automations) {
-                var startSec = automation.startTime.resolve(placementStart, placementEnd)
-                var endSec = automation.endTime.resolve(placementStart, placementEnd)
+                var startSec = clampSec(automation.startTime.resolve(placementStart, placementEnd), placementStart, placementEnd)
+                var endSec = clampSec(automation.endTime.resolve(placementStart, placementEnd), placementStart, placementEnd)
                 if (endSec < startSec) {
                     val midpoint = startSec + (endSec - startSec) * 0.5
                     startSec = midpoint
@@ -97,8 +106,7 @@ object LaneExpander {
                 }
                 val startValue = automation.startValue.resolve(bpm, dynamicBeatLengthSec)
                 val endValue = automation.endValue.resolve(bpm, dynamicBeatLengthSec)
-                if (!startSec.isFinite() || !endSec.isFinite() ||
-                    !startValue.isFinite() || !endValue.isFinite()
+                if (!startValue.isFinite() || !endValue.isFinite()
                 ) {
                     continue
                 }
@@ -117,6 +125,10 @@ object LaneExpander {
         }
         return result
     }
+
+    /** Non-finite times fall back to the lower bound, otherwise clamp to [lo, hi]. */
+    private fun clampSec(v: Double, lo: Double, hi: Double): Double =
+        if (!v.isFinite()) lo else maxOf(lo, minOf(hi, v))
 
     /**
      * Piecewise evaluation matching Apple / And-Mix semantics: inside a ramp

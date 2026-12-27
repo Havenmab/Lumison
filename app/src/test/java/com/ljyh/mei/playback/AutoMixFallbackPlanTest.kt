@@ -220,11 +220,11 @@ class AutoMixFallbackPlanTest {
         val plan = decision.plan
         val gains = plan.styleGains!!
         // The controller samples the fallback ramps over the 2 s window. Target playback gain
-        // (TahoeNativeWindowBridge.gain, FALLBACK) is the raw equal-power cos/sin curve, not the
-        // generic smoothstep equal-power curve: at 25% (0.5 s) the angle is pi/8.
+        // (TahoeNativeWindowBridge.gain, FALLBACK) now uses sqrt(1-x) / sqrt(x): at 25% (0.5 s)
+        // the gains are sqrt(0.75) and sqrt(0.25).
         val (outQuarter, inQuarter) = autoMixStyleGainsAt(0.25f, 1f, 0f, gains)
-        assertEquals(kotlin.math.cos(kotlin.math.PI / 8.0).toFloat(), outQuarter, 1e-5f)
-        assertEquals(kotlin.math.sin(kotlin.math.PI / 8.0).toFloat(), inQuarter, 1e-5f)
+        assertEquals(sqrt(0.75).toFloat(), outQuarter, 1e-5f)
+        assertEquals(sqrt(0.25).toFloat(), inQuarter, 1e-5f)
         val (outMid, inMid) = autoMixStyleGainsAt(0.5f, 1f, 0f, gains)
         assertEquals(sqrt(0.5).toFloat(), outMid, 1e-5f)
         assertEquals(sqrt(0.5).toFloat(), inMid, 1e-5f)
@@ -331,11 +331,10 @@ class AutoMixFallbackPlanTest {
             incomingStartRate = 1f,
         )
         assertEquals(0.5f, progress, 0.005f)
-        // At half the window the outgoing has started its 0.3 s linear fade (0.26 s into
-        // 0.22..0.52): the target plan GainRamp is linear, so the gain is 1 - 0.04/0.3 = 0.8667
-        // (the old sqrt tag curve would give sqrt(0.8667)).
+        // At half the window outgoing is in its 0.3 s gapless tag 0 fade (0.26 s into
+        // 0.22..0.52): 1->0 on curve tag 0 evaluates sqrt(1-u) = sqrt(0.8667).
         val (outgoingGain, incomingGain) = autoMixStyleGainsAt(0.5f, 1f, 0f, plan.styleGains)
-        assertEquals(1f - (0.26f - 0.22f) / 0.3f, outgoingGain, 1e-3f)
+        assertEquals(sqrt(1f - (0.26f - 0.22f) / 0.3f), outgoingGain, 1e-3f)
         assertEquals(1f, incomingGain, 1e-5f)
     }
 

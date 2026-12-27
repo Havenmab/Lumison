@@ -30,11 +30,20 @@ class FallbackStyleTest {
 
     @Test
     fun fallbackDurationPrefersTheObservedAssetDuration() {
-        // TahoeDuration.fallbackSeconds JNI: expected = catalog seconds, actual = upstream seconds
+        // TahoeDuration.fallbackSeconds JNI: expected = catalog seconds, actual = upstream seconds;
+        // native am_apple_fallback_duration uses b.ge 2.0 (actual >= 2.0, not > 0.0).
         assertEquals(171.084625, FallbackStyle.fallbackDuration(171.0, 171.084625, true), tolerance)
         assertEquals(171.0, FallbackStyle.fallbackDuration(171.0, 171.084625, false), tolerance)
         assertEquals(171.0, FallbackStyle.fallbackDuration(171.0, 0.0, true), tolerance)
         assertEquals(171.0, FallbackStyle.fallbackDuration(171.0, Double.NaN, true), tolerance)
+        assertEquals(200.0, FallbackStyle.fallbackDuration(200.0, 1.5, true), tolerance)
+        assertEquals(180.0, FallbackStyle.fallbackDuration(180.0, 1.5, true), tolerance)
+        assertEquals(2.0, FallbackStyle.fallbackDuration(180.0, 2.0, true), tolerance)
+        assertEquals(2.0, FallbackStyle.fallbackDuration(200.0, 2.0, true), tolerance)
+        assertEquals(180.0, FallbackStyle.fallbackDuration(180.0, 0.5, true), tolerance)
+        assertEquals(180.0, FallbackStyle.fallbackDuration(180.0, -1.0, true), tolerance)
+        assertEquals(180.0, FallbackStyle.fallbackDuration(180.0, Double.POSITIVE_INFINITY, true), tolerance)
+        assertEquals(180.0, FallbackStyle.fallbackDuration(180.0, 200.0, false), tolerance)
     }
 
     @Test
@@ -97,6 +106,23 @@ class FallbackStyleTest {
         assertEquals(0.25, linear.value(11.0), tolerance)
         assertEquals(0.0, linear.value(9.0), tolerance)
         assertEquals(1.0, linear.value(15.0), tolerance)
+
+        // TahoeDuration.applyCurve tags 1, 2, 65, 66 alongside 0 and 64:
+        // pairs are (shaped(u = 0.5), shaped(u = 0.25)) evaluated on a 0 -> 2 ramp.
+        for ((tag, atHalf, atQuarter) in listOf(
+            Triple(1, 0.25, 0.0625),
+            Triple(2, 0.0625, 0.00390625),
+            Triple(65, 0.75, 0.4375),
+            Triple(66, 0.9375, 0.68359375),
+            Triple(0, 1.0 - half, 1.0 - sqrt(0.75)),
+            Triple(64, half, sqrt(0.25))
+        )) {
+            val tagged = FallbackGainRamp(0.0, 2.0, 0.0, 2.0, tag)
+            assertEquals(2.0 * atQuarter, tagged.value(0.5), 1e-12, "tag $tag at u=0.25")
+            assertEquals(2.0 * atHalf, tagged.value(1.0), 1e-12, "tag $tag at u=0.5")
+            assertEquals(0.0, tagged.value(-1.0), tolerance)
+            assertEquals(2.0, tagged.value(2.0), tolerance)
+        }
     }
 
     @Test

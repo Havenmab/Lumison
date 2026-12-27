@@ -14,7 +14,8 @@ import dev.amautomix.automix.model.snapSectionsToPhraseGrid
  * ([TransitionInfo.flexEvents]) their raw scales are kept in [FlexSequence.events], while
  * [FlexSequence.downbeats] is the target `TahoeFlexEvent.downbeats` view: raw scale-3 markers
  * are snapped onto the four-bar phrase grid and only the snapped bars carry sectionBoundary.
- * The raw marker list stays untouched for Smart's incomingRhythmicStart scan. Without real
+ * Smart's section intervals and incomingRhythmicStart anchor read these snapped sectionBoundary
+ * flags; the rhythmic preceding-event scan still uses the full non-beat event stream. Without real
  * markers the event list is reconstructed by merging unique times: a time with a downbeat
  * becomes scale 1 (or 3 when sectionBoundary), otherwise a scale 0 beat. At a shared
  * beat/downbeat time only the downbeat event is kept.
@@ -198,3 +199,41 @@ fun firstPhraseDownbeat(downbeats: List<FlexDownbeat>): FlexDownbeat? {
     val first = firstPhraseBar(bars) ?: return null
     return downbeats.firstOrNull { it.nonShortOrdinal == first.barIndex }
 }
+
+/**
+ * TahoeFlexEvent.firstTimeSignature approximation: beats per bar derived from the first two bar
+ * downbeats (every scale >= 1 event is a downbeat in TahoeFlexEvent.downbeats, so section and
+ * segment markers count as bars). Counts scale-0 events strictly between their event ordinals and
+ * returns null when there are fewer than two bars or no scale-0 beat lies between them.
+ * This is a documented approximation of the unavailable track time-signature field.
+ */
+fun firstTimeSignature(events: List<FlexEvent>): Long? {
+    val bars = events.filter { it.scale >= 1 }
+    if (bars.size < 2) return null
+    val first = bars[0].eventOrdinal
+    val second = bars[1].eventOrdinal
+    if (first < 0 || second <= first || second > events.size) return null
+    var beats = 0
+    for (index in first + 1 until second) {
+        if (events[index].scale == 0) beats++
+    }
+    return if (beats > 0) beats.toLong() else null
+}
+
+/**
+ * Convenience overload for raw (timeSec to scale) pairs, e.g. decoded flexml videoEvents, so
+ * callers do not need to construct [FlexEvent] ordinals. Ordinals are the list positions.
+ */
+@JvmName("firstTimeSignatureOfPairs")
+fun firstTimeSignature(events: List<Pair<Double, Int>>): Long? {
+    var nonShort = -1
+    val flex = ArrayList<FlexEvent>(events.size)
+    for ((index, pair) in events.withIndex()) {
+        if (pair.second != 0) nonShort++
+        flex.add(FlexEvent(pair.first, pair.second, index, if (pair.second != 0) nonShort else -1))
+    }
+    return firstTimeSignature(flex)
+}
+
+/** Convenience overload over a precomputed [FlexSequence]'s full event stream. */
+fun firstTimeSignature(sequence: FlexSequence): Long? = firstTimeSignature(sequence.events)

@@ -86,9 +86,32 @@ class AutoMixSpatialPolicyTest {
     fun atmosMimeDetection() {
         assertTrue(isAtmosSpatialMime("audio/eac3-joc"))
         assertTrue(isAtmosSpatialMime("audio/eac3"))
+        assertTrue(isAtmosSpatialMime("audio/ac4"))
         assertFalse(isAtmosSpatialMime("audio/mp4a-latm"))
         assertFalse(isAtmosSpatialMime("audio/alac"))
+        assertFalse(isAtmosSpatialMime("audio/ac3"))
         assertFalse(isAtmosSpatialMime(null))
+        assertFalse(isAtmosSpatialMime("video/avc"))
+    }
+
+    @Test
+    fun atmosSpatialFormatCombinesMimeCodecsAndChannelCount() {
+        assertTrue(isAtmosSpatialFormat("audio/eac3-joc", "ec+3", 12))
+        assertTrue(isAtmosSpatialFormat("audio/eac3-joc", null, 2))
+        assertTrue(isAtmosSpatialFormat("audio/ac4", null, 2))
+        assertTrue(isAtmosSpatialFormat("audio/eac3", "EC+3", 2))
+        assertTrue(isAtmosSpatialFormat("audio/mp4a-latm", "ac-4", 2))
+        assertTrue(isAtmosSpatialFormat("audio/eac3", "ec-3", 6))
+        // Conservative for Apple's atmos:768 extractor quirk documented in LocalAudioDecoder.
+        assertTrue(isAtmosSpatialFormat("audio/eac3", "ec-3", 2))
+        assertTrue(isAtmosSpatialFormat("audio/eac3", null, 0))
+
+        assertFalse(isAtmosSpatialFormat("audio/ac3", "ac-3", 2))
+        assertFalse(isAtmosSpatialFormat("audio/mp4a-latm", "mp4a.40.2", 2))
+        assertFalse(isAtmosSpatialFormat("audio/alac", "alac", 2))
+        assertFalse(isAtmosSpatialFormat("video/avc", "avc1", 0))
+        assertFalse(isAtmosSpatialFormat(null, null, 0))
+        assertFalse(isAtmosSpatialFormat(null, "ec-3", 2))
     }
 
     @Test
@@ -323,6 +346,297 @@ class AutoMixSpatialPolicyTest {
         assertEquals(20000.0, rOut.startValue, 0.0)
         assertEquals(1.0, rIn.startSec, 1e-9) // stereo incoming side untouched
         assertEquals(10_000L + 1115L, mapped.plan.outgoingStartMs)
+    }
+
+    @Test
+    fun nullCloseMatchPairWithStereoAllOnlyProducesFallbackPlans() {
+        val input = appleSpatialTimingInput(blindingInfo())!!.copy(isCloseMatch = null, timeDriftMs = 10.0)
+        val outPolicy = spatialSidePolicy(true, 204_000L, input)
+        val inPolicy = spatialSidePolicy(false, 204_000L, null)
+        assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, outPolicy.complexity)
+        assertEquals(SpatialTransitionComplexity.ALL, inPolicy.complexity)
+        val outcome = planSpatialAwareDecision(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 180_000L,
+            outgoingPolicy = outPolicy,
+            incomingPolicy = inPolicy,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 202_466L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 0L,
+        )
+        assertNotNull(outcome)
+        val decision = outcome!!.stereoDecision
+        assertTrue(
+            decision.source == CupertinoAutoMixSource.FallbackCrossfade ||
+                decision.source == CupertinoAutoMixSource.FallbackDeadAir,
+        )
+        assertTrue(outcome.playbackPlan.outgoingRateLane == null)
+        assertTrue(outcome.playbackPlan.incomingRateLane == null)
+    }
+
+    @Test
+    fun unsupportedPcmRateStretchCapsAllMetadataPairToRateOneFallback() {
+        val baseTiming = appleSpatialTimingInput(blindingInfo())!!
+        val passthroughOut = spatialSidePolicy(true, 204_000L, baseTiming).copy(pcmRateStretchSupported = false)
+        val normalIn = spatialSidePolicy(true, 204_000L, baseTiming)
+        assertTrue(normalIn.pcmRateStretchSupported)
+        assertEquals(SpatialTransitionComplexity.ALL, spatialComplexityForPair(normalIn, normalIn))
+
+        val outcome = planSpatialAwareDecision(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 190_000L,
+            outgoingPolicy = passthroughOut,
+            incomingPolicy = normalIn,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 202_466L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 202_466L,
+        )
+        assertNotNull(outcome)
+        val source = outcome!!.stereoDecision.source
+        assertTrue(source == CupertinoAutoMixSource.FallbackDeadAir || source == CupertinoAutoMixSource.FallbackCrossfade)
+        assertTrue(outcome.playbackPlan.outgoingRateLane == null)
+        assertTrue(outcome.playbackPlan.incomingRateLane == null)
+        assertEquals(1.0f, outcome.playbackPlan.outgoingEndRate, 0.0f)
+        assertEquals(1.0f, outcome.playbackPlan.incomingStartRate, 0.0f)
+
+        val forceCrossOut = passthroughOut.copy(forceCrossfadeFallback = true)
+        val forced = planSpatialAwareDecision(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 190_000L,
+            outgoingPolicy = forceCrossOut,
+            incomingPolicy = normalIn,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 202_466L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 202_466L,
+        )
+        assertNotNull(forced)
+        assertEquals(CupertinoAutoMixSource.FallbackCrossfade, forced!!.stereoDecision.source)
+        assertEquals(1, forced.playbackPlan.styleId)
+        assertEquals(1.0f, forced.playbackPlan.outgoingEndRate, 0.0f)
+
+        // Emergency fallback only ever emits DeadAir or style 1 crossfade too.
+        val emergency = planSpatialEmergencyFallback(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            currentOutgoingPositionMs = 196_000L,
+            outgoingPolicy = passthroughOut,
+            incomingPolicy = normalIn,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 202_466L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 202_466L,
+            allowUnknownIncoming = true,
+        )
+        assertNotNull(emergency)
+        assertTrue(
+            emergency!!.stereoDecision.source == CupertinoAutoMixSource.FallbackDeadAir ||
+                emergency.stereoDecision.source == CupertinoAutoMixSource.FallbackCrossfade,
+        )
+        assertTrue(emergency.playbackPlan.outgoingRateLane == null)
+        assertTrue(emergency.playbackPlan.incomingRateLane == null)
+
+        // Pure stereo pair with default policies remains unmodified.
+        val stereoOut = spatialSidePolicy(false, 204_000L, null)
+        val stereoIn = spatialSidePolicy(false, 204_000L, null)
+        val stereoPair = planSpatialAwareDecision(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 190_000L,
+            outgoingPolicy = stereoOut,
+            incomingPolicy = stereoIn,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 0L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 0L,
+        )
+        assertNotNull(stereoPair)
+        assertEquals(stereoPair!!.stereoDecision.plan, stereoPair.playbackPlan)
+        assertFalse(stereoPair.outgoingIsSpatial || stereoPair.incomingIsSpatial)
+    }
+
+    @Test
+    fun reprojectSpatialDecisionFastPathRemapsLateArrivingOffset() {
+        val stereoDecision = selectSpatialAwareCupertinoDecision(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 100_000L,
+            pairComplexity = SpatialTransitionComplexity.FALLBACK_ONLY,
+            forceCrossfade = true,
+        )!!
+        // Use an interior crossfade window so tailAnchored EOF pinning does not mask the offset shift.
+        val previous = stereoDecision.copy(
+            plan = stereoDecision.plan.copy(
+                outgoingStartMs = 60_000L,
+                incomingStartMs = 10_000L,
+                durationMs = 6_000L,
+                outgoingSpanMs = 0L,
+                incomingSpanMs = 0L,
+            ),
+        )
+        assertEquals(CupertinoAutoMixSource.FallbackCrossfade, previous.source)
+
+        // Initial timing fetch failed (null): spatial side is FALLBACK_ONLY with identity timeMap.
+        val provisional = reprojectSpatialDecisionForTiming(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 55_000L,
+            previousStereoDecision = previous,
+            outgoingTiming = null,
+            incomingTiming = null,
+            outgoingIsSpatial = true,
+            incomingIsSpatial = false,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 204_000L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 204_000L,
+        )
+        assertNotNull(provisional)
+        assertEquals(60_000L, provisional!!.playbackPlan.outgoingStartMs)
+        assertEquals(previous, provisional.stereoDecision)
+
+        val lateTiming = appleSpatialTimingInput(blindingInfo())!!.copy(
+            startOffsetMs = 793L,
+            endOffsetMs = 793L,
+            offsetPoints = listOf(0L to 793L),
+            timeDriftMs = 6.0,
+            isCloseMatch = true,
+        )
+        val refreshed = reprojectSpatialDecisionForTiming(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 55_000L,
+            previousStereoDecision = previous,
+            outgoingTiming = lateTiming,
+            incomingTiming = null,
+            outgoingIsSpatial = true,
+            incomingIsSpatial = false,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 205_000L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 204_000L,
+        )
+        assertNotNull(refreshed)
+        assertEquals(previous, refreshed!!.stereoDecision)
+        assertEquals(previous.plan.outgoingStartMs + 793L, refreshed.playbackPlan.outgoingStartMs)
+        assertEquals(previous.plan.incomingStartMs, refreshed.playbackPlan.incomingStartMs)
+        assertTrue(refreshed.outgoingIsSpatial)
+        assertFalse(refreshed.incomingIsSpatial)
+
+        // Pure stereo pair keeps the unmapped previous stereo plan.
+        val stereoPair = reprojectSpatialDecisionForTiming(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 55_000L,
+            previousStereoDecision = previous,
+            outgoingTiming = lateTiming,
+            incomingTiming = lateTiming,
+            outgoingIsSpatial = false,
+            incomingIsSpatial = false,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 0L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 0L,
+        )
+        assertNotNull(stereoPair)
+        assertEquals(previous.plan, stereoPair!!.playbackPlan)
+
+        // BeatMatched previous candidate is not admitted when PCM stretch is unsupported; delegate.
+        val beatPrevious = previous.copy(source = CupertinoAutoMixSource.BeatMatched, styleId = 8)
+        val capped = reprojectSpatialDecisionForTiming(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 55_000L,
+            previousStereoDecision = beatPrevious,
+            outgoingTiming = lateTiming,
+            incomingTiming = null,
+            outgoingIsSpatial = true,
+            incomingIsSpatial = false,
+            outgoingExpectedStereoMs = 204_000L,
+            outgoingActualMs = 205_000L,
+            incomingExpectedStereoMs = 204_000L,
+            incomingActualMs = 204_000L,
+            outgoingPcmRateStretchSupported = false,
+        )
+        assertNotNull(capped)
+        assertTrue(
+            capped!!.stereoDecision.source == CupertinoAutoMixSource.FallbackCrossfade ||
+                capped.stereoDecision.source == CupertinoAutoMixSource.FallbackDeadAir,
+        )
+    }
+
+    @Test
+    fun reprojectSpatialDecisionReturnsNullWhenRefreshedSupportsSmartTransitionsFalse() {
+        val previous = selectSpatialAwareCupertinoDecision(
+            outgoing = track(204_000L),
+            incoming = track(204_000L),
+            catalog = catalog,
+            core = PlannerCore.CORE27,
+            currentOutgoingPositionMs = 100_000L,
+            pairComplexity = SpatialTransitionComplexity.FALLBACK_ONLY,
+            forceCrossfade = true,
+        )!!
+        val blockedTiming = appleSpatialTimingInput(blindingInfo(supportsSmart = false))!!
+        assertNull(
+            reprojectSpatialDecisionForTiming(
+                outgoing = track(204_000L),
+                incoming = track(204_000L),
+                catalog = catalog,
+                core = PlannerCore.CORE27,
+                currentOutgoingPositionMs = 100_000L,
+                previousStereoDecision = previous,
+                outgoingTiming = blockedTiming,
+                incomingTiming = null,
+                outgoingIsSpatial = true,
+                incomingIsSpatial = false,
+                outgoingExpectedStereoMs = 204_000L,
+                outgoingActualMs = 202_466L,
+                incomingExpectedStereoMs = 204_000L,
+                incomingActualMs = 0L,
+            ),
+        )
+        assertNull(
+            reprojectSpatialDecisionForTiming(
+                outgoing = track(204_000L),
+                incoming = track(204_000L),
+                catalog = catalog,
+                core = PlannerCore.CORE27,
+                currentOutgoingPositionMs = 100_000L,
+                previousStereoDecision = previous,
+                outgoingTiming = null,
+                incomingTiming = blockedTiming,
+                outgoingIsSpatial = false,
+                incomingIsSpatial = true,
+                outgoingExpectedStereoMs = 204_000L,
+                outgoingActualMs = 0L,
+                incomingExpectedStereoMs = 204_000L,
+                incomingActualMs = 202_466L,
+            ),
+        )
     }
 
     @Test

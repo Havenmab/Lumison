@@ -51,8 +51,9 @@ internal fun remixRateIndex(rate: Float, count: Int): Int {
  *  - pulse width (remixfx_gater_pw, default 0.5, not sampled by the bridge) sets
  *    lower = 0.8 - 1.8*pw, upper = 1.0 - 1.8*pw; open = clamp((sin(phase) - lower) /
  *    (upper - lower), 0, 1); gain = 1 - depth * (1 - open);
- *  - the gater noise layer (remixfx_gater_noise_level/cutoff) is not modelled: every
- *    reachable style leaves noise_level at 0, so gateNoiseGain would be 0 anyway.
+ *  - the gater noise gain is 10^(3*(noiseLevel - 1)) for noiseLevel > 0 (0 otherwise), independent
+ *    of noiseCutoff which only sets the one-pole noise low-pass coefficient; every reachable
+ *    style leaves noise_level at 0, so gateNoiseGain is 0 in the shipped catalog.
  *
  * TahoeDsp27 L467-468 advances gaterPhase on EVERY frame while the lane has REMIX_FX, even while
  * rxGateOn is false: the effect chain calls advance() once per frame. A style that switches the
@@ -88,13 +89,13 @@ internal class AutoMixGaterDsp {
         lower = 0.8 - 1.8 * pw
         upper = 1.0 - 1.8 * pw
         this.depth = depth.coerceIn(0f, 1f)
-        // TahoeDsp27: n = noiseLevel * noiseCutoff; gateNoiseGain = 10^(3 * (n - 1)) when n > 0.
+        // TahoeDsp27 beta44 (C27-18): gateNoiseGain depends on noiseLevel alone; noiseCutoff is LP coeff.
         val cutoff = noiseCutoff.coerceIn(0f, 1f)
-        val n = noiseLevel.coerceIn(0f, 1f) * cutoff
-        noiseGain = if (n <= 0f) 0f else 10.0.pow(3.0 * (n - 1.0)).toFloat()
+        val level = noiseLevel.coerceIn(0f, 1f)
+        noiseGain = if (level <= 0f) 0f else 10.0.pow(3.0 * (level - 1.0)).toFloat()
         this.noiseCutoff = cutoff
-        // Like the native gate, the noise layer keeps running even at depth 0 (gain stays 1).
-        active = on && (this.depth > BYPASS_EPSILON || noiseGain > 0f)
+        // TahoeDsp27 rxGateOn: the gate (and its noise layer) runs iff gater_on, even at depth 0.
+        active = on
     }
 
     fun flush() {
@@ -156,10 +157,11 @@ internal class AutoMixGaterDsp {
  *  - loop length = REPEATER_BEATS[(int) clamp(remixfx_repeater_rate)] beats
  *    (8, 4, 2, 1, 0.5, 0.25, 0.125, 0.0625 beats) resolved with the remix BPM clamp (30..260);
  *  - the dry/wet pair is equal-power: dry = cos(mix*pi/2), wet = sin(mix*pi/2) (dry = 0 at mix 1),
- *    smoothed per frame with a 2 ms one-pole including the native +1e-10 term and 1e-5 snap;
+ *    smoothed per frame with an 8.7 ms one-pole including the native +1e-10 term and 1e-5 snap;
  *  - the first loop is captured, then played back in place of the live signal; a 2 ms
- *    raised-cosine splice blends the loop tail into repBuf[0] over the last
- *    min(loopLen/4, int(sr*0.002)) samples (L414-421) and the dry/wet blend is applied only to
+ *    raised-cosine splice blends the loop tail into the corresponding loop head sample
+ *    repBuf[headIdx] (headIdx = min(loopLen - 1, xfadeSamples - remain)) over the last
+ *    min(loopLen/4, int(sr*0.002)) samples and the dry/wet blend is applied only to
  *    the loop playback (while capturing, live samples pass through untouched, L404-410);
  *  - active follows remixfx_repeater_on only (mix does not gate capture);
  *  - on a rate change while active the capture/loop cursors carry over: loopPos %= newLoop,
@@ -201,7 +203,7 @@ internal class AutoMixRepeaterDsp {
         wetSmoothed = 0f
         dryGain = 1f
         wetGain = 0f
-        smoothAlpha = (1.0 - exp(-1.0 / max(1.0, sampleRate * 0.002))).toFloat()
+        smoothAlpha = (1.0 - exp(-1.0 / max(1.0, sampleRate * 0.0087))).toFloat()
     }
 
     fun apply(bpm: Float, rate: Float, mix: Float, on: Boolean) {
@@ -294,14 +296,15 @@ internal class AutoMixRepeaterDsp {
                 if (capturePos < buffer.size) buffer[capturePos] = input
                 output = input
             } else {
-                // L411-426: loop playback with the 2 ms raised-cosine wrap splice.
+                // Loop playback with the 2 ms raised-cosine splice into the matching head sample.
                 val index = loopPos % loopSamples
                 var looped = buffer[index]
                 val xfadeSamples = min(loopSamples / 4, (sampleRate * 0.002).toInt())
                 val remain = loopSamples - index
-                if (remain < xfadeSamples) {
+                if (remain < xfadeSamples && xfadeSamples > 0) {
+                    val headIdx = minOf(loopSamples - 1, xfadeSamples - remain)
                     val w = (0.5 - 0.5 * cos(PI * remain / xfadeSamples)).toFloat()
-                    looped = looped * w + buffer[0] * (1f - w)
+                    looped = looped * w + buffer[headIdx] * (1f - w)
                 }
                 output = input * drySmoothed + looped * wetSmoothed
             }
@@ -320,6 +323,9 @@ internal class AutoMixRepeaterDsp {
         }
         return output
     }
+
+    /** Diagnostics/tests: current smoothed dry/wet loop gains (advance once per frame on ch 0). */
+    internal fun smoothedGains(): Pair<Float, Float> = drySmoothed to wetSmoothed
 
     companion object {
         const val BYPASS_EPSILON: Float = 0.0001f

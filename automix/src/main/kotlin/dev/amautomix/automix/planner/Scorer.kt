@@ -25,15 +25,9 @@ package dev.amautomix.automix.planner
  *     Other styles fall back to the legacy [vocals, loudness] shape.
  *
  * [PlannerCore.CORE27] (macOS 26B131 / TahoePlanner27.scoreStyle27):
- *   base: 8/12 -> 20.0, 9 -> 50.0, and 100.0 for the remaining 26B131 families (15/16/18/20);
- *   styles 17/19 branch.
- *   score = base * (leadingVocals ? 0.75 : 1.0) * (finite loudnessRatio ? ratio : 1.0)
- *           + 0.001 * endpointDifference  when the product is positive.
- *   Style 17 = 75.0 * loudness (leading vocals ignored) + endpoint difference.
- *   Style 19 = 17.0 * (leadingVocals ? 0.75 : 1.0) (loudness ignored) + endpoint difference.
- *   Tonality gates styles 9 and 17 (incompatible -> 0.0).
- *   Matched-bar, vocal-crossing, bar-count and tempo factors are NOT part of this
- *   score; the planner enforces them as gates before scoring.
+ *   exact branch port in [score27] (8 barFactor*20, 9 base 50 with crossing/vocal-map gates,
+ *   12 base 20, 16/20 base 50 with >-15dB and offset ratio, 15/18 base 100*barFactor,
+ *   17 base 75, 19 base 17). Tonality bitmask: bit0 for 9, bit1 for 17.
  */
 class Scorer(
     private val tonality: TonalityGate = TonalityGate.REQUIRE_POSITIVE,
@@ -51,11 +45,9 @@ class Scorer(
         9 -> if (core == PlannerCore.CORE27) 50.0 else 15.0
         17 -> 75.0
         19 -> 17.0
-        // 25G83: Hiphop 15/18 -> 100.0, Pop 16/20 -> 50.0; 26B131 uses 100.0 for Pop too.
         15, 18 -> 100.0
-        // 26B131 scoreStyle27 uses the else base 100.0 for Pop (16/20) too; the
-        // 25G83 table kept Pop at 50.0.
-        16, 20 -> if (core == PlannerCore.CORE27) 100.0 else 50.0
+        // 26B131 scoreStyle27 Pop 16/20 branch base = 50.0 (TahoePlanner27.java:649).
+        16, 20 -> 50.0
         else -> 0.0
     }
 
@@ -107,20 +99,38 @@ class Scorer(
         trailingLoudnessRatio: Double?,
         endpointDifference: Double,
         tonalityTag: Int,
-        // 25G83 style 9 uses the broader TahoeMusicalInput.eligibleWith predicate; other
-        // tonality-gated styles still use the key compatibility gate.
         musicEligible: Boolean = tonality.isCompatible(tonalityTag),
         tempoCompatible: Boolean = true,
         matchedBars: Int? = null,
-        // 0x2c0b71200: vocal activity crossing (both songs vocal at an aligned beat)
-        // -> factor 0.0 when true; missing structure/vocal map counts as true.
         crossing: Boolean = false,
         barRatio: Double = 1.0,
-        // am_apple_candidate_bars bar_count: style 8's third factor is bar_count / 8.0
-        barCount: Int? = null
+        barCount: Int? = null,
+        // CORE27 scoreStyle27 inputs (ignored by CORE26):
+        outBars: Int = 8,
+        scaledInBars: Int = 8,
+        reqBars: Int = 8,
+        offsetTrailingLoudnessRatio: Double? = trailingLoudnessRatio,
+        hasLeadLoudnessMap: Boolean = false,
+        outgoingMeanLoudness: Double? = null,
+        vocalMapsResolved: Boolean = true,
     ): Double {
         if (core == PlannerCore.CORE27) {
-            return score27(styleId, leadingVocals, trailingLoudnessRatio, endpointDifference, tonalityTag)
+            return score27(
+                styleId = styleId,
+                leadingVocals = leadingVocals,
+                trailingLoudnessRatio = trailingLoudnessRatio,
+                endpointDifference = endpointDifference,
+                tonalityTag = tonalityTag,
+                matchedBars = matchedBars ?: 8,
+                crossing = crossing,
+                outBars = outBars,
+                scaledInBars = scaledInBars,
+                reqBars = reqBars,
+                offsetTrailingLoudnessRatio = offsetTrailingLoudnessRatio,
+                hasLeadLoudnessMap = hasLeadLoudnessMap,
+                outgoingMeanLoudness = outgoingMeanLoudness,
+                vocalMapsResolved = vocalMapsResolved,
+            )
         }
         val loudness = if (trailingLoudnessRatio != null && trailingLoudnessRatio.isFinite()) {
             trailingLoudnessRatio
@@ -131,22 +141,20 @@ class Scorer(
         if (styleId == 9) {
             if (!musicEligible) return 0.0
         } else if (styleId in tonalityGatedStyles && !tonality.isCompatible(tonalityTag)) {
-            return 0.0 // tonality factor 0/1 (style 17 branch in 0x2c0b69f1c)
+            return 0.0
         }
         val tempo = if (tempoCompatible) 1.0 else 0.0
-        // am_apple_style8_score: bar_factor = bar_count / 8.0, falling back to the ratio.
         val bars = if (barCount != null) barCount / 8.0 else barRatio
         val factors: DoubleArray = when (styleId) {
             8 -> doubleArrayOf(tempo, vocals, bars, loudness)
             9 -> doubleArrayOf(
                 tempo,
-                1.0, // tonality-compatibility factor (0/1) is enforced by the gate above
-                if ((matchedBars ?: 8) > 7) 1.0 else 0.0,   // 0x2c0b70ef8: matched_bars > 7
-                if (crossing) 0.0 else 1.0,                  // vocal crossing (0x2c0b71200)
+                1.0,
+                if ((matchedBars ?: 8) > 7) 1.0 else 0.0,
+                if (crossing) 0.0 else 1.0,
                 vocals,
                 loudness
             )
-            // am_apple_style12_score: dual-tempo predicate, matched_bars > 7, vocals, loudness
             12 -> doubleArrayOf(tempo, if ((matchedBars ?: 8) > 7) 1.0 else 0.0, vocals, loudness)
             17 -> doubleArrayOf(tempo, 1.0, vocals, loudness)
             19 -> doubleArrayOf(tempo, 1.0, vocals, 1.0)
@@ -156,49 +164,79 @@ class Scorer(
     }
 
     /**
-     * 26B131 TahoePlanner27.scoreStyle27: the style-specific 26B131 score.
-     * No matched-bar, crossing, bar-count or tempo multiplier is applied here;
-     * those are planner gates (or gone in 26B131).
+     * Exact port of TahoePlanner27.scoreStyle27 (TahoePlanner27.java:586-676).
+     *
+     * - tonalityTag is a bitmask: style 9 requires (tag and 1) != 0; style 17 requires (tag and 2) != 0.
+     * - [trailingLoudnessRatio] is the offset-0 ratio (used by 8, 9, 12, 17); [offsetTrailingLoudnessRatio]
+     *   is the ratio computed on the shifted window incomingShift * -0.25 (used by 15, 16, 18, 20).
+     * - [outgoingMeanLoudness] is the closed-interval outgoing mean when [hasLeadLoudnessMap] is true.
      */
-    private fun score27(
+    fun score27(
         styleId: Int,
         leadingVocals: Boolean,
         trailingLoudnessRatio: Double?,
         endpointDifference: Double,
-        tonalityTag: Int
+        tonalityTag: Int,
+        matchedBars: Int = 8,
+        crossing: Boolean = false,
+        outBars: Int = 8,
+        scaledInBars: Int = 8,
+        reqBars: Int = 8,
+        offsetTrailingLoudnessRatio: Double? = trailingLoudnessRatio,
+        hasLeadLoudnessMap: Boolean = false,
+        outgoingMeanLoudness: Double? = null,
+        vocalMapsResolved: Boolean = true,
     ): Double {
-        // 26B131 smart_40m.log: style 9 (BM - Filter expansion) and style 17
-        // (Dance - Repeater) require compatible tonalities; incompatible or
-        // unavailable tonality scores 0.0.
-        // TahoePlanner27.scoreStyle27 uses the raw tag comparison (tag <= 0), not the
-        // injectable TonalityGate used by the 25G83 path.
-        if (styleId in CORE27_TONALITY_GATED_STYLES && tonalityTag <= 0) {
-            return 0.0
-        }
-        val loudness = if (trailingLoudnessRatio != null && trailingLoudnessRatio.isFinite()) {
-            trailingLoudnessRatio
-        } else {
-            Double.NaN
-        }
+        if (styleId == 9 && (tonalityTag and 1) == 0) return 0.0
+        if (styleId == 17 && (tonalityTag and 2) == 0) return 0.0
+        val ratio = trailingLoudnessRatio ?: Double.NaN
+        val offsetRatio = offsetTrailingLoudnessRatio ?: Double.NaN
         return when (styleId) {
-            // 26B131 0x2b5eac7a8: Style 17 = 75.0 * trailingLoudnessRatio
-            // + 0.001 * endpointDiff (leading vocals are not a factor).
-            17 -> combine27(75.0, leadingVocals = false, loudness, endpointDifference)
-            // 26B131 0x2b5eac690: Style 19 = 17.0 * (leadingVocals ? 0.75 : 1.0)
-            // + 0.001 * endpointDiff (loudness is not a factor).
-            19 -> combine27(17.0, leadingVocals, Double.NaN, endpointDifference)
-            else -> {
-                val base = baseOf(styleId)
-                if (base > 0.0) combine27(base, leadingVocals, loudness, endpointDifference) else 0.0
+            8 -> {
+                val barFactor = if (reqBars > 0) scaledInBars.toDouble() / reqBars else 0.0
+                if (!(barFactor > 0.0)) return 0.0
+                combine27(20.0 * barFactor, leadingVocals, ratio, endpointDifference)
             }
+            9 -> {
+                if (matchedBars < 8 || !vocalMapsResolved) return 0.0
+                if (crossing) return 0.0
+                combine27(50.0, leadingVocals, ratio, endpointDifference)
+            }
+            12 -> {
+                if (matchedBars < 8) return 0.0
+                combine27(20.0, leadingVocals, ratio, endpointDifference)
+            }
+            16, 20 -> {
+                if (outBars != reqBars || outBars <= 0 || scaledInBars.toDouble() / outBars < 0.75) {
+                    return 0.0
+                }
+                if (hasLeadLoudnessMap &&
+                    (outgoingMeanLoudness == null || !outgoingMeanLoudness.isFinite() || !(outgoingMeanLoudness > -15.0))
+                ) {
+                    return 0.0
+                }
+                combine27(50.0, leadingVocals, offsetRatio, endpointDifference)
+            }
+            17 -> {
+                if (matchedBars < 8) return 0.0
+                combine27(75.0, false, ratio, endpointDifference)
+            }
+            19 -> {
+                if (matchedBars < 8) return 0.0
+                combine27(17.0, leadingVocals, Double.NaN, endpointDifference)
+            }
+            15, 18 -> {
+                if (outBars <= 0 || reqBars <= 0 || scaledInBars.toDouble() / outBars < 0.75) {
+                    return 0.0
+                }
+                val barFactor = scaledInBars.toDouble() / reqBars
+                if (!(barFactor > 0.0)) return 0.0
+                combine27(100.0 * barFactor, leadingVocals, offsetRatio, endpointDifference)
+            }
+            else -> 0.0
         }
     }
 
-    /**
-     * 26B131 sub_2b5ea7ec0: base * (leadingVocals ? 0.75 : 1.0) *
-     * (finite loudnessRatio ? ratio : 1.0); the endpoint term is added only when
-     * the product is positive.
-     */
     private fun combine27(
         base: Double,
         leadingVocals: Boolean,
@@ -209,11 +247,6 @@ class Scorer(
             (if (leadingVocals) 0.75 else 1.0) *
             (if (loudnessRatio.isFinite()) loudnessRatio else 1.0)
         return if (product > 0.0) product + 0.001 * endpointDifference else product
-    }
-
-    private companion object {
-        /** 26B131 scoreStyle27 gates style 9 and style 17 on compatible tonality. */
-        val CORE27_TONALITY_GATED_STYLES: Set<Int> = setOf(9, 17)
     }
 }
 

@@ -30,7 +30,10 @@ data class SongTimingBounds(
     val maximumIncomingEnd: Double
 ) {
     companion object {
-        fun fromPlanningDuration(durationSeconds: Double): SongTimingBounds {
+        fun fromPlanningDuration(
+            durationSeconds: Double,
+            maxIncomingCap: Double = 60.0
+        ): SongTimingBounds {
             if (!durationSeconds.isFinite() || durationSeconds <= 0.0) {
                 return SongTimingBounds(0.0, 0.0, Double.MAX_VALUE)
             }
@@ -42,7 +45,7 @@ data class SongTimingBounds(
             return SongTimingBounds(
                 minimumOutgoingStart = durationSeconds - preferred,
                 minimumOutgoingEnd = durationSeconds - minOf(durationSeconds, 60.0),
-                maximumIncomingEnd = minOf(preferred, 60.0)
+                maximumIncomingEnd = minOf(preferred, maxIncomingCap)
             )
         }
     }

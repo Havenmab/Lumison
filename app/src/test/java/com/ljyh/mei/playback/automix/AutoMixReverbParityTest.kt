@@ -145,28 +145,43 @@ class AutoMixReverbParityTest {
         AutoMixReverb2.reverbLengths(out, sampleRate, minimum, maximum, AutoMixReverb2.draws(1), randomize)
     }
 
-    /** Target TahoeDsp27 HP2 10 Hz -> LP2 22 kHz wet-branch filter chain, one channel. */
+    /**
+     * Core27 AUX wet-branch LP2 22 kHz filter, one channel. Per beta44 G8 default HP2 (10 Hz)
+     * fails hp2Fc > 10 and is bypassed; LP2 is active at 44.1/48 kHz (< sr*0.4995).
+     */
     private class WetFilterChain(sampleRate: Double) {
-        private val coefficients = arrayOf(
-            AutoMixStyle8Filter.coefficients(AutoMixFilterKind.HIGHPASS, 10f, 0f, sampleRate),
-            AutoMixStyle8Filter.coefficients(AutoMixFilterKind.LOWPASS, 22000f, 0f, sampleRate),
-        )
-        private val inputHistory = Array(2) { Array(2) { DoubleArray(2) } }
-        private val outputHistory = Array(2) { Array(2) { DoubleArray(2) } }
+        private val lp = AutoMixStyle8Filter.coefficients(AutoMixFilterKind.LOWPASS, 22000f, 0f, sampleRate)
+        private val inputHistory = Array(2) { DoubleArray(2) }
+        private val outputHistory = Array(2) { DoubleArray(2) }
         private val input = FloatArray(1)
         private val output = FloatArray(1)
 
         fun process(channel: Int, value: Float): Float {
             input[0] = value
             AutoMixStyle8Filter.process(
-                1, input, 1, output, 1, coefficients[0],
-                inputHistory[0][channel], outputHistory[0][channel],
+                1, input, 1, output, 1, lp,
+                inputHistory[channel], outputHistory[channel],
             )
-            AutoMixStyle8Filter.process(
-                1, output, 1, input, 1, coefficients[1],
-                inputHistory[1][channel], outputHistory[1][channel],
-            )
-            return input[0]
+            return output[0]
+        }
+    }
+
+    /** Reference G6 1st-order 250 Hz high-pass (DF1 double) for REMIX reverb wet tails. */
+    private class ReferenceRemixHighPass(sampleRate: Double) {
+        private val omega = minOf(2.0 * kotlin.math.PI * 250.0 / sampleRate, 3.1101767270538954)
+        private val k = kotlin.math.tan(omega * 0.5)
+        private val b0 = 1.0 / (1.0 + k)
+        private val b1 = -b0
+        private val a1 = (k - 1.0) / (1.0 + k)
+        private val x1 = DoubleArray(2)
+        private val y1 = DoubleArray(2)
+
+        fun process(channel: Int, input: Float): Float {
+            val x = input.toDouble()
+            val y = b0 * x + b1 * x1[channel] - a1 * y1[channel]
+            x1[channel] = x
+            y1[channel] = y
+            return y.toFloat()
         }
     }
 
@@ -465,16 +480,22 @@ class AutoMixReverbParityTest {
         val output = FloatArray(2)
         val referenceOutput = FloatArray(2)
         val scratch = FloatArray(16)
+        val hpf = ReferenceRemixHighPass(rate)
+        val fxFadeAlpha = (1.0 - kotlin.math.exp(-1.0 / (rate * 0.010))).toFloat()
+        var mixSmoothed = 0f
         for (index in 0 until 4_000) {
             val left = if (index == 0) 1f else 0f
             val right = if (index == 0) -0.5f else 0f
             input[0] = left
             input[1] = right
             dsp.processFrame(input, output)
-            // Target L487-490 at dry=0, wet=1, send=1: out = reverb.out.
+            // G6 / beta44: on branch smooths wet mix with fxFadeAlpha and filters reverb via 250 Hz HPF.
+            mixSmoothed += (1f - mixSmoothed) * fxFadeAlpha
             reference.renderFrame(left, right, referenceOutput, scratch)
-            assertEquals("REMIX left frame " + index, referenceOutput[0], output[0], 1e-6f)
-            assertEquals("REMIX right frame " + index, referenceOutput[1], output[1], 1e-6f)
+            val expectedLeft = hpf.process(0, referenceOutput[0]) * (1f * mixSmoothed)
+            val expectedRight = hpf.process(1, referenceOutput[1]) * (1f * mixSmoothed)
+            assertEquals("REMIX left frame " + index, expectedLeft, output[0], 1e-6f)
+            assertEquals("REMIX right frame " + index, expectedRight, output[1], 1e-6f)
         }
     }
 
@@ -519,7 +540,7 @@ class AutoMixReverbParityTest {
     }
 
     @Test
-    fun auxReverbMatchesWetOnlyAppleReverb2ThenHp2Lp2() {
+    fun auxReverbMatchesWetOnlyAppleReverb2ThenLp2WithDefaultHp2Bypassed() {
         val settings = AutoMixEffectSettings(
             dryGain = 0f,
             wetGain = 1f,
@@ -569,7 +590,7 @@ class AutoMixReverbParityTest {
             input[1] = right
             dsp.processFrame(input, output)
             reference.renderFrame(left, right, referenceOutput, scratch)
-            // Target L528-537: AUReverb2 output (already wet-mixed) -> HP2 -> LP2 -> wetGain;
+            // Target G8: AUReverb2 output -> LP2 (HP2 default 10 Hz bypassed) -> wetGain;
             // dryGain is 0 here. No wet recovery and no extra dry/send term.
             val expectedLeft = filter.process(0, referenceOutput[0]) * settings.wetGain
             val expectedRight = filter.process(1, referenceOutput[1]) * settings.wetGain
@@ -623,7 +644,7 @@ class AutoMixReverbParityTest {
         assertArrayEquals("min .01 / max .1 jittered layout", aux01_10Rings44100, on.auxReverbRingFrames!!)
 
         // Min/max change: configureDelayLines rebuilds the rings and resets reverb history while
-        // the HP2/LP2 wet-branch filters are separate and keep their state. Use a fresh DSP so
+        // the LP2 wet-branch filter is a separate node and keeps its state. Use a fresh DSP so
         // the reference and the production chain both start from zero state.
         val changing = AutoMixEffectDsp()
         changing.configure(rate.toInt(), 2)
@@ -675,11 +696,11 @@ class AutoMixReverbParityTest {
     }
 
     @Test
-    fun wetBranchAppliesHp2Lp2EvenWhenAuxReverbWetIsZero() {
-        // TahoeDsp27 L334/L528-537: hasWetBranch is true for AUX_DELAY-only styles too (10/15/16)
-        // and for AUX_REVERB at fx_reverb_dry_wet=0. auxReverb at wet=0 is a passthrough, then
-        // hp2/lp2 run before wetGain. With dryGain=0, wetGain=1, delayDryWet=0 the output must be
-        // exactly the HP2(10 Hz)->LP2(22 kHz) filtered send, not the raw send.
+    fun wetBranchBypassesDefaultHp2ButAppliesLp2WhenAuxReverbWetIsZero() {
+        // TahoeDsp27 beta44 G8: hasWetBranch is true for AUX_DELAY-only styles (10/15/16) and for
+        // AUX_REVERB at fx_reverb_dry_wet=0. auxReverb at wet=0 is a passthrough, then active LP2
+        // (and HP2 only if > 10 Hz; default 10 Hz is bypassed). With dryGain=0, wetGain=1,
+        // delayDryWet=0 the output is LP2(22 kHz) filtered send and DC passes unattenuated.
         val settings = AutoMixEffectSettings(
             wetBranchEnabled = true,
             dryGain = 0f,
@@ -706,9 +727,9 @@ class AutoMixReverbParityTest {
             assertEquals("wet=0 left frame " + index, filter.process(0, 1f), output[0], 1e-6f)
             assertEquals("wet=0 right frame " + index, filter.process(1, 1f), output[1], 1e-6f)
         }
-        // The per-frame comparison above is the exact parity check. After 100 ms the 10 Hz high-pass
-        // has attenuated the DC drive strongly but not to zero (and the output must not remain 1.0).
-        assertTrue("HP2 must attenuate wet=0 DC, got " + output[0], abs(output[0]) < 0.1f)
+        // With HP2 bypassed, constant DC through LP2 22 kHz converges to ~1.0 (old 10 Hz HP2
+        // drove it below 0.1 within 100 ms — this is the discriminator for the G8 bypass).
+        assertTrue("HP2 bypass must preserve wet=0 DC, got " + output[0], abs(output[0] - 1.0f) < 0.01f)
     }
 
     @Test

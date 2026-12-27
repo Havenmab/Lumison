@@ -80,6 +80,11 @@ data class SmartAutoMixPlan(
      * for style gain/filter progress.
      */
     val outgoingSpanMs: Long = 0L,
+    /**
+     * Song-time anchor (ms) for incoming style gain/filter progress when the incoming deck's
+     * playback start was shifted earlier by a right-aligned pre-segment; -1 uses incomingStartMs.
+     */
+    val incomingAutomationStartMs: Long = -1L,
 )
 
 /**
@@ -190,8 +195,8 @@ internal fun autoMixFilterAt(
     val t = progress.coerceIn(0f, 1f) * filters.durationSeconds
     fun value(track: LaneTrack?, fallback: Float): Float = track?.valueAt(t)?.toFloat() ?: fallback
     fun remixCutoff(on: LaneTrack?, cutoff: LaneTrack?): Float {
-        if (on != null && value(on, 0f) < 0.5f) return 0f
-        return value(cutoff, 0f)
+        if (on == null || value(on, 0f) < 0.5f) return 0f
+        return value(cutoff, 1_000f)
     }
     return AutoMixFilterSettings(
         lowPassHz = value(lane.lowPassHz, AutoMixFilterState.DEFAULT_LOW_PASS_HZ),
@@ -229,7 +234,7 @@ internal fun autoMixFilterSettingsAtSongTime(
     val hasLp = ramps.any { it.instructionName == "LOW_PASS" }
     val hasRemixFx = ramps.any { it.instructionName == "REMIX_FX" }
     fun remixOn(parameterId: String): Boolean = hasRemixFx && eval(parameterId, 0f) >= 0.5f
-    fun remixCutoff(on: Boolean, cutoffId: String): Float = if (on) eval(cutoffId, 20_000f) else 0f
+    fun remixCutoff(on: Boolean, cutoffId: String): Float = if (on) eval(cutoffId, 1_000f) else 0f
     val remixAOn = remixOn("remixfx_filter_a_on")
     val remixBOn = remixOn("remixfx_filter_b_on")
     return AutoMixFilterSettings(

@@ -49,6 +49,11 @@ data class AppleAudioAnalysis(
     /** Apple's published fadeOut window (ms), available with extend=fades; -1 when absent. */
     val fadeOutStartMs: Long = -1L,
     val fadeOutEndMs: Long = -1L,
+    /**
+     * True only when Apple's vocal-activity map decoded in full (every element valid). Hand-built
+     * fixtures default to true; the parser sets false and discards partial lists when unresolved.
+     */
+    val vocalMapResolved: Boolean = true,
 )
 
 /** One decoded flexml-analysis videoEvents marker. */
@@ -64,16 +69,35 @@ data class AppleVocalRegion(
     val endMs: Long,
     val strength: String?,
 ) {
-    /** 0..4 for very-low..very-high; null for a bucket this build does not know. */
+    /** 0..4 for very-low..very-high (also veryLow / very_low); null for an unknown bucket. */
     val strengthRank: Int?
-        get() = when (strength?.lowercase()) {
-            "very-low" -> 0
+        get() = when (strength?.lowercase()?.filter { it != '-' && it != '_' && it != ' ' }) {
+            "verylow" -> 0
             "low" -> 1
             "medium" -> 2
             "high" -> 3
-            "very-high" -> 4
+            "veryhigh" -> 4
             else -> null
         }
+}
+
+/** Three-state observation of a catalog song's genre chain: pending/unresolved vs observed. */
+sealed interface GenreObservation {
+    /** Not fetched yet, failed to fetch, or returned genre names this build cannot map reliably. */
+    data object Pending : GenreObservation
+
+    /**
+     * Observed genre state. Empty [ids] is a confirmed absent-genre observation, not a pending one.
+     * [orderedIds] retains raw id strings including root "34" so a hierarchy builder can resolve
+     * parent edges; [parentById] maps a child id string to its attributes.parentId.
+     */
+    data class Observed(
+        val ids: Set<Int>,
+        val orderedIds: List<String> = emptyList(),
+        val parentById: Map<String, String> = emptyMap(),
+        val complete: Boolean = true,
+        val fromNameFallback: Boolean = false,
+    ) : GenreObservation
 }
 
 @Singleton
@@ -83,8 +107,8 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
     /** A song's analysis never changes, so a miss is remembered as well as a hit. */
     private val cache = ConcurrentHashMap<String, AppleAudioAnalysis?>()
     private val missing = ConcurrentHashMap.newKeySet<String>()
-    private val genreCache = ConcurrentHashMap<String, Set<Int>>()
-    private val genreMissing = ConcurrentHashMap.newKeySet<String>()
+    private val genreCache = ConcurrentHashMap<String, GenreObservation.Observed>()
+    private val genreFailureAt = ConcurrentHashMap<String, Long>()
     private val spatialCache = ConcurrentHashMap<String, AppleSongSpatialInfo>()
 
     /** The analysis of [ref], or null when it is not a catalog song or Apple publishes none. */
@@ -146,12 +170,12 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
         return cache[id]
     }
 
-    /** The already-cached catalog genre ids for [ref]; empty when not fetched yet. */
-    fun cachedGenreIds(ref: TrackRef?): Set<Int> {
-        val id = ref?.takeIf { it.providerId == ProviderIds.APPLE_MUSIC }?.trackId?.takeIf(::isCatalogSongId)
-            ?: return emptySet()
-        return genreCache[id].orEmpty()
-    }
+    /** The already-cached catalog genre ids for [ref]; empty when not fetched yet or observed empty. */
+    fun cachedGenreIds(ref: TrackRef?): Set<Int> = genreCache[cacheKey(ref)]?.ids.orEmpty()
+
+    /** The cached genre observation for [ref] (Pending when not cached); never starts a request. */
+    fun cachedGenreObservation(ref: TrackRef?): GenreObservation =
+        cacheKey(ref)?.let { genreCache[it] } ?: GenreObservation.Pending
 
     /** Spatial timing and smart-transition support for a catalog song, or null when unavailable. */
     @Suppress("UNUSED_PARAMETER")
@@ -195,42 +219,49 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
     }
 
     /**
-     * The song's catalog genre ids (relationships.genres), which the beat-matched transition gates
-     * compare against. Cached like the analysis; a miss is remembered too.
+     * The song's catalog genre ids (excluding root 34), or empty when pending or observed without
+     * non-root genres. Kept with its exact signature for existing callers.
      */
-    suspend fun genreIds(ref: TrackRef?, cacheMiss: Boolean = true): Set<Int> {
+    suspend fun genreIds(ref: TrackRef?, cacheMiss: Boolean = true): Set<Int> =
+        (genreObservation(ref, cacheMiss) as? GenreObservation.Observed)?.ids.orEmpty()
+
+    /**
+     * Three-state genre lookup. Fetches include=raw-genres first and falls back once to include=genres
+     * when the first fetch fails (non-2xx such as 400/404 or transport error) or throws.
+     *
+     * Caching rules:
+     * - Observed (including confirmed empty ids) is cached; a failure cooldown is never written on 2xx.
+     * - Network/HTTP failure with no song object records a short [GENRE_FAILURE_COOLDOWN_MS] timestamp
+     *   (never a permanent blacklist), honored only when [cacheMiss] is true; prefetch passes false.
+     * - Unmapped non-empty genreNames return Pending without caching Observed and without recording a
+     *   failure timestamp, so a later call can retry raw-genres immediately.
+     */
+    suspend fun genreObservation(ref: TrackRef?, cacheMiss: Boolean = true): GenreObservation {
         val id = ref?.takeIf { it.providerId == ProviderIds.APPLE_MUSIC }?.trackId?.takeIf(::isCatalogSongId)
-            ?: return emptySet()
+            ?: return GenreObservation.Pending
         genreCache[id]?.let { return it }
-        if (genreMissing.contains(id)) return emptySet()
-        val song = fetch("/v1/catalog/%s/songs/%s".format(http.storefront(), id), id, mapOf("include" to "genres"))
-            ?.children("data")?.firstOrNull()
-        val relationshipIds = song?.child("relationships")?.child("genres")?.children("data")
-            ?.mapNotNull { it.text("id")?.toIntOrNull() }
-            ?.filterNot { it == GENRE_ROOT_ID }
-            ?.toSet()
-            .orEmpty()
-        // The genre relationship normally lists the song's genre chain up to the root "Music",
-        // but some storefront tracks answer only that root (2026-12-17 device log: J-Pop / Anime
-        // songs came back as [34] alone, leaving every BeatMatched family unmatched). Their
-        // attributes still carry genre names, so map those to catalog genre ids as a fallback.
-        val ids = if (relationshipIds.isNotEmpty()) {
-            relationshipIds
-        } else {
-            song?.child("attributes").strings("genreNames")
-                .mapNotNull { GENRE_IDS_BY_NAME[it] }
-                .toSet()
-        }
-        if (ids.isEmpty()) {
-            if (cacheMiss) {
-                if (genreMissing.size >= MAX_CACHED) genreMissing.clear()
-                genreMissing += id
+        if (cacheMiss) {
+            val failedAt = genreFailureAt[id]
+            if (failedAt != null && System.currentTimeMillis() - failedAt < GENRE_FAILURE_COOLDOWN_MS) {
+                return GenreObservation.Pending
             }
-        } else {
-            if (genreCache.size >= MAX_CACHED) genreCache.clear()
-            genreCache[id] = ids
         }
-        return ids
+        val path = "/v1/catalog/%s/songs/%s".format(http.storefront(), id)
+        val body = fetch(path, id, mapOf("include" to "raw-genres"))
+            ?: fetch(path, id, mapOf("include" to "genres"))
+        val song = body?.children("data")?.firstOrNull()
+        if (song == null) {
+            if (genreFailureAt.size >= MAX_CACHED) genreFailureAt.clear()
+            genreFailureAt[id] = System.currentTimeMillis()
+            return GenreObservation.Pending
+        }
+        genreFailureAt.remove(id)
+        val observation = parseGenreObservationFromSong(song) ?: GenreObservation.Pending
+        if (observation is GenreObservation.Observed) {
+            if (genreCache.size >= MAX_CACHED) genreCache.clear()
+            genreCache[id] = observation
+        }
+        return observation
     }
 
     /** One request for up to [IDS_PER_REQUEST] catalog ids; ids without an analysis are simply absent. */
@@ -278,41 +309,121 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
     private fun isCatalogSongId(value: String): Boolean =
         value.isNotEmpty() && value.length <= MAX_ID_LENGTH && value.all { it in '0'..'9' }
 
+    private fun cacheKey(ref: TrackRef?): String? =
+        ref?.takeIf { it.providerId == ProviderIds.APPLE_MUSIC }?.trackId?.takeIf(::isCatalogSongId)
+
     private companion object {
         const val TAG = "AppleMusic"
         const val MAX_ID_LENGTH = 32
         const val IDS_PER_REQUEST = 50
         const val MAX_CACHED = 256
+        const val GENRE_FAILURE_COOLDOWN_MS = 60_000L
+    }
+}
 
-        /** The catalog genre tree root ("Music"): every song's genre chain ends there. */
-        const val GENRE_ROOT_ID = 34
+/** The catalog genre tree root ("Music"): every song's genre chain ends there. */
+private const val GENRE_ROOT_ID = 34
 
-        /**
-         * Genre names -> catalog genre ids, for the song attributes fallback when the genre
-         * relationship lists only the root. The names are the storefront (en-US) names of the
-         * ids the BeatMatched family tables use (StrategyFamily), plus the common top-level ones.
-         */
-        val GENRE_IDS_BY_NAME: Map<String, Int> = mapOf(
-            "Blues" to 2, "Children's Music" to 4, "Classical" to 5, "Country" to 6,
-            "Electronic" to 7, "Holiday" to 8, "Jazz" to 11, "Latin" to 12, "New Age" to 13,
-            "Pop" to 14, "R&B/Soul" to 15, "Soundtrack" to 16, "Dance" to 17,
-            "Hip-Hop/Rap" to 18, "Worldwide" to 19, "Alternative" to 20, "Rock" to 21,
-            "Christian" to 22, "Vocal" to 23, "Reggae" to 24, "J-Pop" to 27, "Anime" to 29,
-            "Alte" to 41, "Amapiano" to 42, "Afro-fusion" to 44, "African Dancehall" to 45,
-            "Fitness & Workout" to 50, "Karaoke" to 52, "Instrumental" to 53,
-            "Wedding Music" to 1032, "House" to 1048, "Lounge" to 1054,
-            "Christian Pop" to 1096, "Christian Rap" to 1097, "Contemporary Gospel" to 1100,
-            "Contemporary Latin" to 1116, "Pop Latino" to 1117, "Urbano latino" to 1119,
-            "Traditional Pop" to 1174, "Vocal Pop" to 1176, "Afro-Beat" to 1177,
-            "Afro-Pop" to 1178, "Indian Pop" to 1185, "Baile Funk" to 1229,
-            "Arabic Pop" to 1286, "Inspirational" to 100000, "EMO" to 100018,
-            "Pop Punk" to 100019, "Indie Pop" to 100020, "Punjabi Pop" to 100033,
-            "Malayalam" to 100035, "Kannada" to 100036, "Assamese" to 100039,
-            "Bhojpuri" to 100040, "Haryanvi" to 100041, "Odia" to 100042,
-            "Afro House" to 100049, "Afro Soul" to 100050, "Afrobeats" to 100051,
-            "Bongo-Flava" to 100053, "Coupé-Décalé" to 100054, "Gqom" to 100055,
+private const val MAX_GENRE_ITEMS = 128
+private val GENRE_ID_STRING = Regex("[0-9]{1,20}")
+
+/**
+ * Genre names -> catalog genre ids, for the song attributes fallback when the genre
+ * relationship lists only the root. The names are the storefront (en-US) names of the
+ * ids the BeatMatched family tables use (StrategyFamily), plus the common top-level ones.
+ */
+private val GENRE_IDS_BY_NAME: Map<String, Int> = mapOf(
+    "Blues" to 2, "Children's Music" to 4, "Classical" to 5, "Country" to 6,
+    "Electronic" to 7, "Holiday" to 8, "Jazz" to 11, "Latin" to 12, "New Age" to 13,
+    "Pop" to 14, "R&B/Soul" to 15, "Soundtrack" to 16, "Dance" to 17,
+    "Hip-Hop/Rap" to 18, "Worldwide" to 19, "Alternative" to 20, "Rock" to 21,
+    "Christian" to 22, "Vocal" to 23, "Reggae" to 24, "J-Pop" to 27, "Anime" to 29,
+    "Alte" to 41, "Amapiano" to 42, "Afro-fusion" to 44, "African Dancehall" to 45,
+    "Fitness & Workout" to 50, "Karaoke" to 52, "Instrumental" to 53,
+    "Wedding Music" to 1032, "House" to 1048, "Lounge" to 1054,
+    "Christian Pop" to 1096, "Christian Rap" to 1097, "Contemporary Gospel" to 1100,
+    "Contemporary Latin" to 1116, "Pop Latino" to 1117, "Urbano latino" to 1119,
+    "Traditional Pop" to 1174, "Vocal Pop" to 1176, "Afro-Beat" to 1177,
+    "Afro-Pop" to 1178, "Indian Pop" to 1185, "Baile Funk" to 1229,
+    "Arabic Pop" to 1286, "Inspirational" to 100000, "EMO" to 100018,
+    "Pop Punk" to 100019, "Indie Pop" to 100020, "Punjabi Pop" to 100033,
+    "Malayalam" to 100035, "Kannada" to 100036, "Assamese" to 100039,
+    "Bhojpuri" to 100040, "Haryanvi" to 100041, "Odia" to 100042,
+    "Afro House" to 100049, "Afro Soul" to 100050, "Afrobeats" to 100051,
+    "Bongo-Flava" to 100053, "Coupé-Décalé" to 100054, "Gqom" to 100055,
+)
+
+/**
+ * Pure genre parser for a catalog song resource (an element of a songs response's 'data' array).
+ * Returns null only when [song] is null. Prefers relationships.raw-genres data over genres data.
+ */
+internal fun parseGenreObservationFromSong(song: JsonObject?): GenreObservation? {
+    if (song == null) return null
+    val relationships = song.child("relationships")
+    val rawRelationship = relationships?.child("raw-genres")
+    val rawData = rawRelationship?.get("data").arrayOrNull()
+    val relationship = if (rawData != null) rawRelationship else relationships?.child("genres") ?: rawRelationship
+    val data = rawData ?: relationship?.get("data").arrayOrNull()
+
+    val orderedIds = LinkedHashSet<String>()
+    val parentById = LinkedHashMap<String, String>()
+    var complete = data != null && data.size() <= MAX_GENRE_ITEMS && relationship?.has("next") != true
+    if (data != null) {
+        for (element in data) {
+            val item = element.objectOrNull()
+            val id = item?.text("id")
+            if (item == null || item.text("type") != "genres" || id == null ||
+                !GENRE_ID_STRING.matches(id) || id.toIntOrNull() == null
+            ) {
+                complete = false
+                continue
+            }
+            orderedIds.add(id)
+            val parentId = item.child("attributes").text("parentId")
+            if (parentId != null) parentById[id] = parentId
+        }
+    }
+
+    val ids = orderedIds.mapNotNull { it.toIntOrNull() }
+        .filterNot { it == GENRE_ROOT_ID }
+        .toSet()
+    if (ids.isNotEmpty()) {
+        return GenreObservation.Observed(
+            ids = ids,
+            orderedIds = orderedIds.toList(),
+            parentById = parentById,
+            complete = complete,
+            fromNameFallback = false,
         )
     }
+
+    // The relationship normally lists the chain up to root "Music", but some storefront tracks answer
+    // only that root or nothing; attributes.genreNames still identify the genre when mapped below.
+    val genreNames = song.child("attributes").strings("genreNames")
+    val mappedIds = genreNames.mapNotNull { GENRE_IDS_BY_NAME[it] }
+        .filterNot { it == GENRE_ROOT_ID }
+        .toSet()
+    if (mappedIds.isNotEmpty()) {
+        return GenreObservation.Observed(
+            ids = mappedIds,
+            orderedIds = mappedIds.map(Int::toString),
+            parentById = emptyMap(),
+            complete = true,
+            fromNameFallback = true,
+        )
+    }
+    // Names exist but none are in our table: name-map coverage is incomplete, so stay Pending rather
+    // than falsely claiming the song has no genre.
+    if (genreNames.isNotEmpty()) return GenreObservation.Pending
+
+    // Confirmed empty (explicit empty data, or beta45's 2xx-without-genre-relationship sentinel).
+    return GenreObservation.Observed(
+        ids = emptySet(),
+        orderedIds = emptyList(),
+        parentById = parentById,
+        complete = true,
+        fromNameFallback = false,
+    )
 }
 
 /** Decodes flexml-analysis videoEvents; invalid score/time entries are skipped like the target. */
@@ -350,6 +461,7 @@ internal fun parseAudioAnalysisAttributes(attributes: JsonObject): AppleAudioAna
             element.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
         }.orEmpty()
     val fadeOut = attributes.child("fades")?.child("fadeOut")
+    val vocalMap = decodeVocalActivity(attributes)
     val loudnessMain = attributes.child("loudness")?.child("main")?.doubleNumber("value")
     // A song like HappyCoaster publishes loudnessCurve (2 Hz) + fades on audio-analysis with no
     // beats/bpm and its beats in flexml-analysis. Never discard loudness/fades for lack of beats.
@@ -376,17 +488,37 @@ internal fun parseAudioAnalysisAttributes(attributes: JsonObject): AppleAudioAna
         keyEnding = keyOf("ending"),
         loudnessBeginning = attributes.child("loudness")?.child("beginning")?.doubleNumber("value"),
         loudnessEnding = attributes.child("loudness")?.child("ending")?.doubleNumber("value"),
-        vocalActivity = (
-            attributes.children("vocalActivity") + attributes.children("vocalActivities")
-        ).mapNotNull { row ->
-            val start = row.wholeNumber("startInMilliseconds") ?: return@mapNotNull null
-            val end = row.wholeNumber("endInMilliseconds") ?: return@mapNotNull null
-            AppleVocalRegion(start, end, row.text("strength"))
-        }.sortedBy(AppleVocalRegion::startMs),
+        vocalActivity = vocalMap.first,
         loudnessCurve = loudnessCurve,
         fadeOutStartMs = fadeOut?.wholeNumber("startInMilliseconds") ?: -1L,
         fadeOutEndMs = fadeOut?.wholeNumber("endInMilliseconds") ?: -1L,
+        vocalMapResolved = vocalMap.second,
     )
+}
+
+/**
+ * Strict vocal-activity decode: prefer vocalActivity, else vocalActivities (never concatenate both).
+ * Unless every raw element decodes with finite 0 <= start < end ms and a known 0..4 strength, returns
+ * an empty list and resolved=false so partial maps are never treated as complete.
+ */
+private fun decodeVocalActivity(attributes: JsonObject): Pair<List<AppleVocalRegion>, Boolean> {
+    val array = attributes.get("vocalActivity").arrayOrNull()
+        ?: attributes.get("vocalActivities").arrayOrNull()
+        ?: return emptyList<AppleVocalRegion>() to false
+    val decoded = ArrayList<AppleVocalRegion>(array.size())
+    for (element in array) {
+        val row = element.objectOrNull() ?: return emptyList<AppleVocalRegion>() to false
+        val start = row.doubleNumber("startInMilliseconds")?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: return emptyList<AppleVocalRegion>() to false
+        val end = row.doubleNumber("endInMilliseconds")?.takeIf { it.isFinite() && it > start }
+            ?: return emptyList<AppleVocalRegion>() to false
+        val strength = row.text("strength")
+        val region = AppleVocalRegion(start.roundToLong(), end.roundToLong(), strength)
+        val rank = region.strengthRank ?: return emptyList<AppleVocalRegion>() to false
+        if (rank !in 0..4) return emptyList<AppleVocalRegion>() to false
+        decoded.add(region)
+    }
+    return decoded.sortedBy(AppleVocalRegion::startMs) to true
 }
 
 /** Median-interval BPM from scale-0 beat timestamps (ms); 0 when fewer than 2 plausible intervals. */

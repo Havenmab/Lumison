@@ -74,7 +74,13 @@ class LoudnessModelTest {
     @Test
     fun samplingFrequencyRule() {
         assertEquals(2.0, LoudnessModel.samplingFrequency(100, 50.0)!!, 1e-12)
-        assertEquals(2.0, LoudnessModel.samplingFrequency(201, 100.0)!!, 1e-12) // 2.01 -> rint 2.0 -> forced 2.0
+        assertEquals(2.0, LoudnessModel.samplingFrequency(201, 100.0)!!, 1e-12) // 2.01 in [1.5, 2.5) -> forced 2.0
+        // ARM64 frinta ties-away-from-zero: 1.5 -> 2.0 forced, 2.5 -> 3 != 2 so raw 2.5.
+        assertEquals(2.0, LoudnessModel.samplingFrequency(15, 10.0)!!, 1e-12) // 1.5 boundary inclusive
+        assertEquals(2.0, LoudnessModel.samplingFrequency(3, 2.0)!!, 1e-12) // 1.5
+        assertEquals(2.5, LoudnessModel.samplingFrequency(250, 100.0)!!, 1e-12) // 2.5 not forced to 2.0
+        assertEquals(2.5, LoudnessModel.samplingFrequency(5, 2.0)!!, 1e-12)
+        assertEquals(1.49, LoudnessModel.samplingFrequency(149, 100.0)!!, 1e-12)
         assertEquals(4.0, LoudnessModel.samplingFrequency(100, 25.0)!!, 1e-12)
         assertNull(LoudnessModel.samplingFrequency(0, 10.0))
         assertNull(LoudnessModel.samplingFrequency(10, 0.0))
@@ -100,6 +106,22 @@ class LoudnessModelTest {
         assertFalse(LoudnessModel.vocalCrossing(intArrayOf(0, 5), intArrayOf(0, 4)))
         // no aligned overlap -> no crossing
         assertFalse(LoudnessModel.vocalCrossing(intArrayOf(0, 2), intArrayOf(2, 0)))
+    }
+
+    @Test
+    fun meanLoudnessClosedAndVocalSequenceIndexSemantics() {
+        val s = listOf(LoudnessSample(-10.0, 1.0), LoudnessSample(-20.0, 2.0), LoudnessSample(-30.0, 3.0))
+        assertEquals(-15.0, LoudnessModel.meanLoudnessClosed(s, 1.0, 2.0)!!, 1e-12)
+        assertNull(LoudnessModel.meanLoudnessClosed(s, 4.0, 5.0))
+        assertNull(LoudnessModel.meanLoudnessClosed(s, 3.0, 2.0))
+        val withInf = s + LoudnessSample(Double.POSITIVE_INFINITY, 2.5)
+        assertNull(LoudnessModel.meanLoudnessClosed(withInf, 1.0, 3.0))
+
+        // TahoeClassificationOverlap.sequence: index increments before keep check, so with
+        // everyOther=true positions 0 and 2 are kept -> one interval (t0, t2).
+        val regions = listOf(VocalActivityRegion(0.0, 10.0, 4))
+        val seq = LoudnessModel.vocalActivitySequence(listOf(0.0, 0.5, 1.0, 1.5), true, regions)
+        assertEquals(listOf(4), seq.toList())
     }
 
     @Test

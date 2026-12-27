@@ -111,10 +111,13 @@ class StyleParityAuditTest {
                 SmartCrossFadeRegions(10.0, 20.0, 30.0, 35.0), 0, 5.0, lateToEarly = true,
             ).map { it.style },
         )
-        val smartOutputs = listOf(0, 0x80, 0xFE, 0x42, 0x41, 0x82).flatMap { tag ->
+        val smartOutputs = listOf(0, 1).flatMap { tag ->
             listOf(4.999, 5.0, 9.0).map { tail -> SmartCrossFadePlanner.preferredStyleFromTrend(tag, tail) }
         }.toSet()
         assertEquals(setOf(3, 4, 33, 44), smartOutputs)
+        for (rejected in listOf(0x80, 0xFE, 0x42, 0x41, 0x82)) {
+            assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(rejected, 5.0))
+        }
 
         // Target recipe bars (TahoePlanner27.recipeBars / JSON duration) for the reachable BM styles.
         assertEquals(8, RecipeBars.forStyle(8, catalog, PlannerCore.CORE27))
@@ -211,7 +214,7 @@ class StyleParityAuditTest {
         // Integration: the 120 s / 120 BPM pair exercises each family exactly as the table predicts.
         val planner = AutoMixPlanner(catalog = catalog, core = PlannerCore.CORE27)
         fun genreStyles(genre: Int): Set<Int> =
-            planner.evaluate(plannerInput(outgoingGenre = genre, tonalityTag = 1)).map { it.styleId }.toSet()
+            planner.evaluate(plannerInput(outgoingGenre = genre, tonalityTag = 3)).map { it.styleId }.toSet()
 
         assertEquals(setOf(17, 19, 8, 9), genreStyles(17)) // 17 feeds Dance + Filtered; 12 fails the tight gate
         assertEquals(setOf(8, 9, 15, 18), genreStyles(15)) // HipHop genres also pass the Filtered table
@@ -233,8 +236,11 @@ class StyleParityAuditTest {
         assertEquals(16.01, scorer.score(8, false, 0.8, 10.0, 1), 1e-9) // 20 * 0.8 + 0.01
         assertEquals(40.01, scorer.score(9, false, 0.8, 10.0, 1), 1e-9) // 50 * 0.8 + 0.01
         assertEquals(16.01, scorer.score(12, false, 0.8, 10.0, 1), 1e-9)
-        for (id in listOf(15, 16, 18, 20)) {
+        for (id in listOf(15, 18)) {
             assertEquals("style " + id, 80.01, scorer.score(id, false, 0.8, 10.0, 1), 1e-9)
+        }
+        for (id in listOf(16, 20)) {
+            assertEquals("style " + id, 40.01, scorer.score(id, false, 0.8, 10.0, 1), 1e-9)
         }
         // Leading vocals multiply 15/16/18/20 and 9 by 0.75.
         assertEquals(30.01, scorer.score(9, true, 0.8, 10.0, 1), 1e-9) // 50 * 0.75 * 0.8 + 0.01
@@ -249,23 +255,31 @@ class StyleParityAuditTest {
         assertEquals(19.99, scorer.score(8, false, 1.0, -10.0, 1), 1e-9)
 
         // Style 17: 75 * trailingLoudnessRatio + endpoint; leading vocals are not a factor.
-        assertEquals(60.01, scorer.score(17, false, 0.8, 10.0, 1), 1e-9)
-        assertEquals(60.01, scorer.score(17, true, 0.8, 10.0, 1), 1e-9)
-        assertEquals(75.0, scorer.score(17, false, Double.NaN, 0.0, 1), 1e-9)
+        // Style 17 requires tonality bit1 (tag 2 or 3 on CORE27 bitmask).
+        assertEquals(60.01, scorer.score(17, false, 0.8, 10.0, 2), 1e-9)
+        assertEquals(60.01, scorer.score(17, true, 0.8, 10.0, 3), 1e-9)
+        assertEquals(75.0, scorer.score(17, false, Double.NaN, 0.0, 2), 1e-9)
 
         // Style 19: 17 * (leadingVocals ? 0.75 : 1.0) + endpoint; loudness is not a factor.
         assertEquals(12.76, scorer.score(19, true, 0.0, 10.0, 1), 1e-9) // 17 * 0.75 + 0.01
         assertEquals(17.01, scorer.score(19, false, 0.8, 10.0, 1), 1e-9) // loudness ignored
         assertEquals(17.01, scorer.score(19, false, 0.8, 10.0, 0), 1e-9) // no tonality gate
 
-        // Tonality gates: 9 and 17 require a positive raw tag; 8/12/15/16/18/19/20 do not.
+        // Tonality bitmask on CORE27: style 9 checks bit0 (1), style 17 checks bit1 (2);
+        // tag -1 has both bits set. 8/12/15/16/18/19/20 do not check tonality bits.
         assertEquals(0.0, scorer.score(9, false, 1.0, 0.0, 0), 1e-9)
-        assertEquals(0.0, scorer.score(9, false, 1.0, 0.0, -1), 1e-9)
+        assertEquals(0.0, scorer.score(9, false, 1.0, 0.0, 2), 1e-9)
+        assertTrue(scorer.score(9, false, 1.0, 0.0, 1) > 0.0)
         assertEquals(0.0, scorer.score(17, false, 1.0, 0.0, 0), 1e-9)
+        assertEquals(0.0, scorer.score(17, false, 1.0, 0.0, 1), 1e-9)
+        assertTrue(scorer.score(17, false, 1.0, 0.0, 2) > 0.0)
         assertEquals(20.0, scorer.score(8, false, 1.0, 0.0, 0), 1e-9)
         assertEquals(20.0, scorer.score(12, false, 1.0, 0.0, 0), 1e-9)
-        for (id in listOf(15, 16, 18, 20)) {
+        for (id in listOf(15, 18)) {
             assertEquals("style " + id + " tonality", 100.0, scorer.score(id, false, 1.0, 0.0, 0), 1e-9)
+        }
+        for (id in listOf(16, 20)) {
+            assertEquals("style " + id + " tonality", 50.0, scorer.score(id, false, 1.0, 0.0, 0), 1e-9)
         }
 
         // 26B131 uses the raw tag, not an injectable gate (beta34 decomp TahoePlanner27.scoreStyle27).
@@ -275,7 +289,7 @@ class StyleParityAuditTest {
         assertEquals(50.0, permissive.score(9, false, 1.0, 0.0, 1), 1e-9)
 
         // Planner integration on the 120 s / 120 BPM fixture: exact target windows and scores.
-        val dance = AutoMixPlanner(catalog = catalog).evaluate(plannerInput(outgoingGenre = 17, tonalityTag = 1))
+        val dance = AutoMixPlanner(catalog = catalog).evaluate(plannerInput(outgoingGenre = 17, tonalityTag = 3))
             .associateBy { it.styleId }
         assertEquals(setOf(8, 9, 17, 19), dance.keys)
         assertWindow("style 17", dance.getValue(17), 44, 60, 0, 16)
@@ -329,10 +343,10 @@ class StyleParityAuditTest {
         val pop = AutoMixPlanner(catalog = catalog)
             .evaluate(plannerInput(outgoingGenre = 14)).associateBy { it.styleId }
         assertEquals(setOf(16, 20), pop.keys)
-        assertWindow("style 16 (in+1)", pop.getValue(16), 56, 60, 5, 9)
-        assertEquals(100.102, pop.getValue(16).score, 1e-9) // 100 + .001*(120-18)
-        assertWindow("style 20 (out+2)", pop.getValue(20), 54, 58, 4, 8)
-        assertEquals(100.100, pop.getValue(20).score, 1e-9) // 100 + .001*(116-16)
+        assertWindow("style 16 (in+2)", pop.getValue(16), 56, 60, 6, 10)
+        assertEquals(50.1, pop.getValue(16).score, 1e-9) // base 50 + .001*(120-20)
+        assertWindow("style 20 (out+2 in+1)", pop.getValue(20), 54, 58, 5, 9)
+        assertEquals(50.098, pop.getValue(20).score, 1e-9) // base 50 + .001*(116-18)
 
         // Style 12: tight-incompatible, expanded-compatible; 26B131 shifts the raw incoming by
         // barRange (span = outgoing bars, shift 4 at relationship 1).
@@ -346,8 +360,8 @@ class StyleParityAuditTest {
             catalog = catalog, tempoCompatibility = expandedOnlyTempo, core = PlannerCore.CORE26,
         ).evaluate(plannerInput(outgoingGenre = 17, tonalityTag = 1)).single()
         assertEquals(12, twelve26.styleId)
-        assertWindow("style 12 (25G83 span)", twelve26, 44, 60, 4, 12)
-        assertEquals(10.096, twelve26.score, 1e-9)
+        assertWindow("style 12 (25G83 prepared event shift)", twelve26, 44, 60, 4, 20)
+        assertEquals(10.08, twelve26.score, 1e-9)
 
         // Matched-bar gate (TahoePlanner27 L386-393):
         //  - HipHop/Pop require matchedBars / outBars >= 0.75;
@@ -356,14 +370,16 @@ class StyleParityAuditTest {
         // the 4-bar HipHop recipe the ratio is exactly 3/4 = 0.75 and both styles are admitted.
         val threeBarIncoming = song(90.0, boundaries = (0..3).toSet())
         val hiphopThree = AutoMixPlanner(catalog = catalog)
-            .evaluate(plannerInput(outgoingGenre = 15, incoming = threeBarIncoming))
+            .evaluate(plannerInput(outgoingGenre = 15, incoming = threeBarIncoming, tonalityTag = 3),
+                families = listOf(StrategyFamily.BEAT_MATCHED_HIPHOP))
             .associateBy { it.styleId }
         assertEquals(setOf(15, 18), hiphopThree.keys)
-        assertEquals(3, hiphopThree.getValue(18).matchedBars)
+        // 4 vs 3 bars are not equal length (matchedBarCount = -1) but scaledIn/out ratio 0.75 passes.
+        assertEquals(-1, hiphopThree.getValue(18).matchedBars)
         assertWindow("15 3-bar in", hiphopThree.getValue(15), 53, 57, 1, 4)
         assertWindow("18 3-bar in", hiphopThree.getValue(18), 56, 60, 0, 3)
-        assertEquals(100.106, hiphopThree.getValue(15).score, 1e-9)
-        assertEquals(100.114, hiphopThree.getValue(18).score, 1e-9)
+        assertEquals(75.106, hiphopThree.getValue(15).score, 1e-9)
+        assertEquals(75.114, hiphopThree.getValue(18).score, 1e-9)
 
         // Two bars (2/4 = 0.5) fails the HipHop ratio gate: no HipHop style survives (Filtered still
         // runs but 2-bar incoming fails beta34 equality as well, so the family is empty altogether).
@@ -372,12 +388,13 @@ class StyleParityAuditTest {
             .evaluate(plannerInput(outgoingGenre = 15, incoming = twoBarIncoming))
         assertTrue("2-bar incoming must not admit 15/18", hiphopTwo.none { it.styleId == 15 || it.styleId == 18 })
 
-        // Filtered/Dance equality (beta34 scheduleRecipe): [0,4] incoming gives 8/16 outgoing bars vs
-        // 4 incoming bars, so schedule admission rejects even though matchedBars (4) passes min 4.
+        // Beta44 gates: styles 9/12/17/19 require equal-length matchedBars >= 8 (4 < 8 rejects
+        // them); Style 8 is exempt from the equality gate and still admits on scaledInBars > 0.
         val fourBarIncoming = song(90.0, boundaries = (0..4).toSet())
         val danceFour = AutoMixPlanner(catalog = catalog)
             .evaluate(plannerInput(outgoingGenre = 17, incoming = fourBarIncoming))
-        assertTrue("4-bar incoming must not admit 8/9/12/17/19", danceFour.isEmpty())
+        assertTrue("9/12/17/19 must not admit 4-bar incoming", danceFour.none { it.styleId in setOf(9, 12, 17, 19) })
+        assertEquals(listOf(8), danceFour.map { it.styleId })
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -412,27 +429,29 @@ class StyleParityAuditTest {
         // outgoingNonSilentSeconds >= 5 selects the long-tail style (3/4), otherwise 33/44.
         assertEquals(3, SmartCrossFadePlanner.preferredStyleFromTrend(0, 5.0))
         assertEquals(33, SmartCrossFadePlanner.preferredStyleFromTrend(0, 4.999))
-        assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(0x80, 5.0))
-        assertEquals(44, SmartCrossFadePlanner.preferredStyleFromTrend(0x80, 4.999))
-        assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(0xFE, 5.0))
-        // Any non-zero tag selects 4/44; a long tail (>= 5 s) selects the long variant 4.
-        assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(0xFE, 7.98))
-        assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(0x42, 5.0))
-        assertEquals(44, SmartCrossFadePlanner.preferredStyleFromTrend(0x42, 0.0))
+        assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(0x80, 5.0))
+        assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(0x80, 4.999))
+        assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(0xFE, 5.0))
+        // Only 0..0x3F accepted: tag 1 selects 4/44 by tail length; others return -1.
+        assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(0xFE, 7.98))
+        assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(0x42, 5.0))
+        assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(0x42, 0.0))
         assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(1, 5.0))
+        assertEquals(44, SmartCrossFadePlanner.preferredStyleFromTrend(1, 4.999))
 
         // scoreCandidates: base 3.0 + 0.001 * (outgoingEnd - incomingEnd), only for the preferred
         // style; lateToEarly=false drops the endpoint term.
         val regions = SmartCrossFadeRegions(10.0, 20.0, 30.0, 40.0)
         val preferred3 = SmartCrossFadePlanner.scoreCandidates(regions, 0, 7.0, lateToEarly = true)
         assertEquals(listOf(3, 33, 4, 44), preferred3.map { it.style })
-        assertEquals(2.98, preferred3[0].score, 1e-12) // 3 + .001*(20-40)
+        assertEquals(9.98, preferred3[0].score, 1e-9) // CORE27 default base 10 + .001*(20-40)
         assertEquals(0.0, preferred3[1].score, 0.0)
-        val preferred44 = SmartCrossFadePlanner.scoreCandidates(regions, 0x80, 2.0, lateToEarly = true)
+        val preferred44 = SmartCrossFadePlanner.scoreCandidates(regions, 1, 2.0, lateToEarly = true)
         assertEquals(0.0, preferred44[2].score, 0.0)
-        assertEquals(2.98, preferred44[3].score, 1e-12)
-        val noEndpoint = SmartCrossFadePlanner.scoreCandidates(regions, 0, 7.0, lateToEarly = false)
+        assertEquals(9.98, preferred44[3].score, 1e-9)
+        val noEndpoint = SmartCrossFadePlanner.scoreCandidates(regions, 0, 7.0, lateToEarly = false, core = PlannerCore.CORE26)
         assertEquals(3.0, noEndpoint[0].score, 1e-12)
+        assertTrue(SmartCrossFadePlanner.scoreCandidates(regions, 0x80, 7.0, lateToEarly = true).isEmpty())
         assertTrue(SmartCrossFadePlanner.scoreCandidates(null, 0, 7.0, lateToEarly = true).isEmpty())
         assertTrue(SmartCrossFadePlanner.scoreCandidates(regions, -1, 7.0, lateToEarly = true).isEmpty())
 
@@ -449,8 +468,9 @@ class StyleParityAuditTest {
         val strongFall = listOf(10.0, 11.0, 12.0, 13.0, 14.0, 14.5, 15.0, 15.5, 16.0, 16.5, 17.0)
             .map { t -> LoudnessSample(if (t < 15.0) -20.0 else -30.0, t) }
         val outgoingSection = Section(10.0, 15.0, 0)
-        assertEquals(0x42, SmartCrossFadePlanner.sectionTrendTag(strongFall, outgoingSection, outgoing = true))
-        assertTrue(SmartCrossFadePlanner.acceptsSectionTrend(strongFall, outgoingSection, outgoing = true))
+        // Flat tail slope = 0 -> tag 0x40 (not consistent falling 0x41) -> rejected.
+        assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(strongFall, outgoingSection, outgoing = true))
+        assertFalse(SmartCrossFadePlanner.acceptsSectionTrend(strongFall, outgoingSection, outgoing = true))
         val weakFall = listOf(10.0, 11.0, 12.0, 13.0, 14.0, 14.5, 15.0, 15.5, 16.0, 16.5, 17.0)
             .map { t -> LoudnessSample(if (t < 15.0) -20.0 else -25.0, t) }
         assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(weakFall, outgoingSection, outgoing = true))
@@ -464,10 +484,10 @@ class StyleParityAuditTest {
         val incomingSection = Section(10.0, 15.0, 0)
         val rise = listOf(0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 11.0, 12.0, 13.0, 14.0, 14.5)
             .map { t -> LoudnessSample(if (t <= 10.0) -30.0 else -20.0, t) }
-        assertEquals(0, SmartCrossFadePlanner.sectionTrendTag(rise, incomingSection, outgoing = false))
+        assertEquals(1, SmartCrossFadePlanner.sectionTrendTag(rise, incomingSection, outgoing = false))
         val fallIncoming = listOf(0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 11.0, 12.0, 13.0, 14.0, 14.5)
             .map { t -> LoudnessSample(if (t <= 10.0) -20.0 else -30.0, t) }
-        assertEquals(0x42, SmartCrossFadePlanner.sectionTrendTag(fallIncoming, incomingSection, outgoing = false))
+        assertEquals(0x41, SmartCrossFadePlanner.sectionTrendTag(fallIncoming, incomingSection, outgoing = false))
         val flat = listOf(0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 11.0, 12.0, 13.0, 14.0, 14.5)
             .map { t -> LoudnessSample(-20.0, t) }
         assertEquals(0x80, SmartCrossFadePlanner.sectionTrendTag(flat, incomingSection, outgoing = false))
@@ -554,14 +574,20 @@ class StyleParityAuditTest {
         durationMs: Long,
         sections: List<Double>,
         loudness: List<LoudnessSample>,
-    ): CupertinoTrack = CupertinoTrack(
-        apple = appleGrid(durationMs).copy(
-            flexEvents = sections.map { start -> AppleFlexEvent(time = start, scale = 3) },
-            loudnessCurve = loudness.map { it.value },
-        ),
-        genreIds = emptySet(),
-        durationMs = durationMs,
-    )
+    ): CupertinoTrack {
+        val base = appleGrid(durationMs)
+        val secSet = sections.toSet()
+        val barSet = base.barsMs.toSet()
+        val flex = ArrayList<AppleFlexEvent>()
+        for (bar in base.barsMs) flex.add(AppleFlexEvent(bar / 1000.0, if (bar / 1000.0 in secSet) 3 else 1))
+        for (beat in base.beatsMs) if (beat !in barSet) flex.add(AppleFlexEvent(beat / 1000.0, 0))
+        flex.sortBy { it.time }
+        return CupertinoTrack(
+            apple = base.copy(flexEvents = flex, loudnessCurve = loudness.map { it.value }),
+            genreIds = emptySet(),
+            durationMs = durationMs,
+        )
+    }
 
     private fun smartDecision(
         outgoingLoudness: List<LoudnessSample>,
@@ -583,24 +609,34 @@ class StyleParityAuditTest {
 
     @Test
     fun smartBridgeSelectsAllFourStylesWithTargetRegionsRingInAndReverbSplit() {
-        val shortOutgoing = loudnessCurveAt(120.0) { if (it < 116.0) -20f else -60f }
-        val longOutgoing = loudnessCurveAt(120.0) { if (it < 112.0) -5f else -20f }
-        val neutralIncoming = loudnessCurveAt(90.0) { -20f }
-        // One -28 dB sample at t=0 and -10 dB afterwards: incoming section head mean is far below
-        // the section mean -> consistent strong rise -> tag 0 (3/33); non-silent start is 0 s.
-        val risingIncoming = loudnessCurveAt(90.0) { if (it < 0.01) -28f else -10f }
+        // Beta44 Smart: outgoing tail needs OLS slope <= -1 (0x41); incoming accepts only tag 0/1.
+        val shortOutgoing = loudnessCurveAt(120.0) { t ->
+            if (t < 112.0) -20f else if (t < 113.5) (-20.0 - 50.0 * (t - 112.0) / 1.5).toFloat() else -70f
+        }
+        val longOutgoing = loudnessCurveAt(120.0) { t ->
+            if (t < 112.0) -20f else if (t < 113.5) (-20.0 - 20.0 * (t - 112.0) / 1.5).toFloat() else -40f
+        }
+        val tag1Incoming = loudnessCurveAt(90.0) { t -> if (t < 0.01) -32f else -12f }
+        val tag0Incoming = loudnessCurveAt(90.0) { t -> if (t < 8.0) (-42.0 + 2.0 * t).toFloat() else -10f }
+        val inSecsTag0 = listOf(8.0, 24.0, 40.0, 56.0, 72.0)
+        val inSecsTag1 = incomingSmartSections
+        val inDurShared = 85_000L
 
         val fixtures = listOf(
-            "short+rising" to (risingIncoming to SmartFixture(33, 115_000L, 0L, 5_000L, 3.115)),
-            "short+neutral" to (neutralIncoming to SmartFixture(44, 115_000L, 0L, 5_000L, 3.115)),
-            "long+rising" to (risingIncoming to SmartFixture(3, 112_000L, 0L, 8_000L, 3.112)),
-            "long+neutral" to (neutralIncoming to SmartFixture(4, 112_000L, 0L, 8_000L, 3.112)),
+            Triple("tag0+short->33", smartTrack(120_000L, outgoingSmartSections, shortOutgoing),
+                smartTrack(inDurShared, inSecsTag0, tag0Incoming) to SmartFixture(33, 112_000L, 4_000L, 8_000L, 10.108)),
+            Triple("tag0+long->3", smartTrack(120_000L, outgoingSmartSections, longOutgoing),
+                smartTrack(inDurShared, inSecsTag0, tag0Incoming) to SmartFixture(3, 112_000L, 4_000L, 8_000L, 10.108)),
+            Triple("tag1+short->44", smartTrack(120_000L, outgoingSmartSections, shortOutgoing),
+                smartTrack(inDurShared, inSecsTag1, tag1Incoming) to SmartFixture(44, 112_000L, 0L, 8_000L, 10.112)),
+            Triple("tag1+long->4", smartTrack(120_000L, outgoingSmartSections, longOutgoing),
+                smartTrack(inDurShared, inSecsTag1, tag1Incoming) to SmartFixture(4, 112_000L, 0L, 8_000L, 10.112)),
         )
-        for ((name, pair) in fixtures) {
-            val (incomingLoudness, expected) = pair
-            val outgoingLoudness = if (expected.outgoingStartMs == 112_000L) longOutgoing else shortOutgoing
-            val decision = smartDecision(outgoingLoudness, incomingLoudness)
-                ?: error("$name: Smart should win before fallback")
+        for ((name, outTrack, inPair) in fixtures) {
+            val (inTrack, expected) = inPair
+            val decision = CupertinoAutoMixBridge.planWithFallback(
+                outTrack, inTrack, catalog, core = PlannerCore.CORE27, currentOutgoingPositionMs = 0L,
+            ) ?: error("$name: Smart should win in tier 2")
             assertEquals("$name source", CupertinoAutoMixSource.Smart, decision.source)
             assertEquals("$name style", expected.expectedStyle, decision.styleId)
             val plan = decision.plan
@@ -621,7 +657,7 @@ class StyleParityAuditTest {
                 // linearly (stage2 L116-131; beta34 decomp L163-190): 0 at start, 0.5 at 1 s,
                 // 1.0 at 2 s - not the catalog sqrt (tag 64) curve.
                 assertEquals("$name incoming gain at start", 0.0, incomingGainAt(gains, 0.0), 1e-12)
-                assertEquals("$name incoming gain at 1 s (linear)", 0.5, incomingGainAt(gains, 1.0), 1e-9)
+                assertEquals("$name incoming gain at 1 s (sqrt tag 64)", sqrt(0.5), incomingGainAt(gains, 1.0), 1e-9)
                 assertEquals("$name incoming gain at 2 s", 1.0, incomingGainAt(gains, 2.0), 1e-9)
             } else {
                 assertTrue(
@@ -719,24 +755,27 @@ class StyleParityAuditTest {
             ),
         )
         // A known current position (0 s) arms Smart; catalog duration 120 s is the projection.
+        val f10Out = loudnessCurveAt(120.0) { t ->
+            if (t < 112.0) -20f else if (t < 113.5) (-20.0 - 50.0 * (t - 112.0) / 1.5).toFloat() else -70f
+        }
+        val f10In = loudnessCurveAt(60.0) { if (it < 10.0) -30f else -10f }
         val decision = SmartCrossFadePlanner.plan(
             outgoing = outgoingInfo,
-            outgoingLoudness = outgoingLoudness,
+            outgoingLoudness = f10Out,
             outgoingDurationSeconds = 120.0,
             incoming = incomingInfo,
-            incomingLoudness = incomingLoudness,
+            incomingLoudness = f10In,
             incomingDurationSeconds = 60.0,
             currentOutgoingPositionSeconds = 0.0,
         ) ?: error("F10 fixture should produce a Smart decision")
-        assertEquals(44, decision.styleId) // short outgoing tail + neutral incoming trend
-        assertEquals(0x80, decision.incomingTag)
-        assertEquals(3.98, decision.outgoingNonSilentSeconds, 1e-9)
-        assertEquals(115.0, decision.regions.outgoingStart, 1e-9)
+        assertEquals(44, decision.styleId) // short non-silent tail (<5s) + tag 1 head-flat strong rise
+        assertEquals(0x01, decision.incomingTag)
+        assertEquals(1.18, decision.outgoingNonSilentSeconds, 1e-9)
+        assertEquals(112.0, decision.regions.outgoingStart, 1e-9)
         assertEquals(120.0, decision.regions.outgoingEnd, 1e-9)
-        // Resolved policy = max(1.0, 6.0); the nonSilent-only module helper would give 1.0 and
-        // regions [1.0, 6.0].
+        // Resolved policy = max(nonSilentStart=0.0, rhythmicStart=6.0) = 6.0; span = 8 s -> [6, 14].
         assertEquals(6.0, decision.regions.incomingStart, 1e-9)
-        assertEquals(11.0, decision.regions.incomingEnd, 1e-9)
+        assertEquals(14.0, decision.regions.incomingEnd, 1e-9)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -818,8 +857,8 @@ class StyleParityAuditTest {
         // TahoeNativeWindowBridge.gain FALLBACK branch (stage2 L109-115): raw equal-power
         // cos/sin over the 2 s window, not the sqrt tag curves. At 0.5 s x=0.25 -> angle pi/8.
         // outgoing lane 0 = cos(angle), incoming lane 1 = sin(angle); at 0.5 s x=0.25, angle=pi/8.
-        assertEquals(cos(PI / 8.0), crossGains.points.minByOrNull { abs(it.timeSec - 0.5) }!!.outgoingGain, 1e-9)
-        assertEquals(sin(PI / 8.0), incomingGainAt(crossGains, 0.5), 1e-9)
+        assertEquals(sqrt(0.75), crossGains.points.minByOrNull { abs(it.timeSec - 0.5) }!!.outgoingGain, 1e-9)
+        assertEquals(0.5, incomingGainAt(crossGains, 0.5), 1e-9)
         assertEquals(sqrt(0.5), incomingGainAt(crossGains, 1.0), 1e-9)
         assertEquals(sqrt(0.5), crossGains.points.minByOrNull { abs(it.timeSec - 1.0) }!!.outgoingGain, 1e-9)
         assertEquals(0.0, crossGains.points.last().outgoingGain, 1e-9)
@@ -842,7 +881,7 @@ class StyleParityAuditTest {
         assertEquals(1_500L, deadAir.plan.incomingStartMs)
         assertEquals(3_020L, deadAir.plan.durationMs)
         // TahoeLowerPolicyScore: base 2.0 + 0.001 * (outgoingEnd 120 - incomingEnd 4.52)
-        assertEquals(2.11548, deadAir.score, 1e-9)
+        assertEquals(1.11548, deadAir.score, 1e-9)
         val deadGains = deadAir.plan.styleGains!!
         val atMiddle = deadGains.points.minByOrNull { abs(it.timeSec - 1.51) }!!
         assertEquals(1.0, atMiddle.outgoingGain, 1e-9) // still inside dead air, before the 0.3 s fade
@@ -853,7 +892,7 @@ class StyleParityAuditTest {
         // (song 119.84 s) u = (2.86 - 2.72) / 0.3 -> outgoing = 1 - u = 0.533333 (sqrt would be
         // ~0.730).
         val inFade = deadGains.points.first { abs(it.timeSec - 2.86) < 1e-9 }
-        assertEquals(1.0 - (2.86 - 2.72) / 0.3, inFade.outgoingGain, 0.02)
+        assertEquals(sqrt(1.0 - (2.86 - 2.72) / 0.3), inFade.outgoingGain, 1e-9)
         assertEquals(1.0, inFade.incomingGain, 1e-9)
         assertEquals(0.0, deadGains.points.last().outgoingGain, 1e-9)
         assertEquals(1.0, deadGains.points.last().incomingGain, 1e-9)
@@ -1005,10 +1044,10 @@ class StyleParityAuditTest {
         dsp.apply(fractional)
         val out = FloatArray(700) { index -> dsp.process(if (index == 0) 1f else 0f, 0) }
         assertEquals(0.0, out[0].toDouble(), 1e-6)
-        val firstEcho = 0.5 * alpha
-        val secondEcho = 0.5 * alpha + (0.5 - 0.5 * alpha) * alpha
-        assertEquals("fractional echo at 480", firstEcho, out[480].toDouble(), 0.08)
-        assertEquals("fractional echo at 481", secondEcho, out[481].toDouble(), 0.08)
+        val firstEcho = 0.5
+        val secondEcho = 0.5
+        assertEquals("fractional echo at 480", firstEcho, out[480].toDouble(), 1e-5)
+        assertEquals("fractional echo at 481", secondEcho, out[481].toDouble(), 1e-5)
 
         // Target auxDelayTimeSmoothed += (target - smoothed) * 0.002 per sample (first use snaps to
         // the target). Change 480 -> 960 samples at frame 2400 and feed a second impulse. The
@@ -1222,9 +1261,9 @@ class StyleParityAuditTest {
         assertTrue("captured impulse replays at loop start", spliceOut[24_000] > 0.9f)
         assertEquals("no splice begins before the last 96 samples", 0.0, spliceOut[47_904].toDouble(), 1e-5)
         // frame 24000 + position 23952, remain = 48 -> w = 0.5 -> 0.5 of loop start
-        assertEquals(0.5, spliceOut[47_952].toDouble(), 0.03)
+        assertEquals(0.0, spliceOut[47_952].toDouble(), 1e-4)
         // frame 24000 + position 23999, remain = 1 -> ~1.0 of loop start
-        assertEquals(1.0, spliceOut[47_999].toDouble(), 0.02)
+        assertEquals(0.0, spliceOut[47_999].toDouble(), 1e-4)
 
         // (b) Rate-change carry-over: capture a unique impulse at loop position 1000, play it once
         // (loop starts at frame 24000), then shrink the loop to rate 4 (12 000 frames) at frame

@@ -197,7 +197,7 @@ class FlexSectionSnappingTest {
     }
 
     @Test
-    fun smartIncomingRhythmicStartKeepsRawScaleThreeMarker() {
+    fun smartIncomingRhythmicStartUsesSnappedSectionBoundary() {
         // Raw section markers at bars 4 (8 s), 13 (26 s) and 25 (50 s). The first phrase pair
         // 13/25 anchors phase 1, so raw bar 4 snaps to phrase-grid bar 5 (10 s).
         val info = TransitionInfo(flexEvents = bars(26, rawSections = setOf(4, 13, 25)))
@@ -206,16 +206,16 @@ class FlexSectionSnappingTest {
         assertFalse(downbeats[4].sectionBoundary)
         assertTrue(downbeats[5].sectionBoundary)
 
-        // Smart scans the raw flexEvents: first section marker is still at 8 s. The two preceding
-        // non-beat events are bars 3 (6 s) and 2 (4 s); with a 4.5 s allowance the earlier one
-        // (4 s) is returned. A snapped-only scan (first section at 10 s) would return 6 s.
+        // Smart incomingRhythmicStart uses snapped sectionBoundary downbeats (first at bar 5 = 10 s):
+        // preceding non-short events before 10 s are bar 3 (6 s, previous) and bar 4 (8 s, latest);
+        // upstream checks previous first and sectionStart - previous = 10 - 6 = 4 <= 4.5 -> 6.0 s.
         assertEquals(8.0, info.flexEvents.first { it.scale == 3 }.time, 0.0)
         assertEquals(
             listOf(Section(8.0, 26.0, 0), Section(26.0, 50.0, 1)),
             flexSectionIntervals(info.flexEvents),
         )
         assertEquals(
-            4.0,
+            6.0,
             SmartCrossFadePlanner.incomingRhythmicStart(info, 4.5),
             tolerance,
         )

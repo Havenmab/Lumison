@@ -159,6 +159,21 @@ class TempoMapTest {
     }
 
     @Test
+    fun strictCandidateMeanNeverFallsBackToFirstOrGlobalBpm() {
+        // Fully contained spans still average normally.
+        assertEquals((120.0 + 120.0 + 160.0) / 3.0, TempoMap.candidateMeanBpmStrict(variable, 0.0, 5.5)!!, 1e-9)
+        assertEquals(110.0, TempoMap.candidateMeanBpmStrict(realFlex, 0.0, 3.8)!!, 1e-9)
+        // No complete span inside the window -> null (candidateMeanBpm still falls back to 120).
+        assertEquals(120.0, TempoMap.candidateMeanBpm(variable, 0.5, 1.5), 1e-9)
+        assertEquals(null, TempoMap.candidateMeanBpmStrict(variable, 0.5, 1.5))
+        assertEquals(null, TempoMap.candidateMeanBpmStrict(realFlex, 2.0, 3.5))
+        assertEquals(null, TempoMap.candidateMeanBpmStrict(realFlex, 3.5, 3.8))
+        assertEquals(null, TempoMap.candidateMeanBpmStrict(TransitionInfo(averageTempo = 120.0), 0.0, 10.0))
+        assertEquals(null, TempoMap.candidateMeanBpmStrict(variable, 5.0, 5.0))
+        assertEquals(null, TempoMap.candidateMeanBpmStrict(variable, 5.0, 2.0))
+    }
+
+    @Test
     fun legacyNoFlexKeepsBarAndTempoSegmentFallbacks() {
         val noBarGrid = TransitionInfo(
             averageTempo = 115.0,

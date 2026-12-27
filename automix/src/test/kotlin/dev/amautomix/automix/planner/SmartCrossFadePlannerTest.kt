@@ -18,9 +18,10 @@ import org.junit.jupiter.api.Test
  * candidate branch of TransitionDiagnostics.probeLoudnessRegions (25G83).
  *
  * Synthetic defaults: outgoing last section [30, 40] at -10 dB with a tail after 40 s; incoming
- * first section [0, 10]. A -20 dB tail is 10 dB below the section (a falling outgoing trend); a
- * flat -20 dB incoming curve gives the neutral tag 0x80; a -20 dB sample at 0 followed by -5 dB
- * gives a +13.6 dB rise (consistent -> incoming tag 0).
+ * first section [0, 10] (or [5, 15] for tagZeroIncoming). Outgoing needs delta <= -6 dB AND a
+ * consistent tail slope <= -1 dB/s (tag 0x41). Incoming accepts only tags 0x00..0x3F: tag 0 needs
+ * head delta >= +6 dB and a consistent head slope >= +1 dB/s; tag 1 is a strong rise with a flat
+ * or inconsistent head slope. Neutral 0x80 and falling 0x40/0x41 are rejected incoming.
  */
 class SmartCrossFadePlannerTest {
     private val tolerance = 1e-12
@@ -78,6 +79,8 @@ class SmartCrossFadePlannerTest {
         lateToEarly: Boolean = true,
         observedOutgoingDurationSeconds: Double? = null,
         observedIncomingDurationSeconds: Double? = null,
+        core: PlannerCore = PlannerCore.CORE27,
+        safetyMarginSeconds: Double = 0.0,
     ): SmartCrossFadeDecision? = SmartCrossFadePlanner.plan(
         outgoing = outgoing,
         outgoingLoudness = outgoingLoudness,
@@ -89,11 +92,17 @@ class SmartCrossFadePlannerTest {
         lateToEarly = lateToEarly,
         observedOutgoingDurationSeconds = observedOutgoingDurationSeconds,
         observedIncomingDurationSeconds = observedIncomingDurationSeconds,
+        core = core,
+        safetyMarginSeconds = safetyMarginSeconds,
     )
 
-    /** 50 s outgoing with a 10 s non-silent tail at -20 dB: falling trend, 10 s run, stable 0 s. */
+    /**
+     * 50 s outgoing with a 10 s non-silent tail falling at -2 dB/s from -14 to -34 dB:
+     * delta <= -6 and consistent tail slope <= -1 -> outgoing tag 0x41, 10 s run, stable 0 s.
+     */
     private fun longTailOutgoing(): List<LoudnessSample> =
-        uniform(0.0, 39.0, 1.0, -10.0) + uniform(40.0, 50.0, 1.0, -20.0)
+        uniform(0.0, 39.0, 1.0, -10.0) +
+            (0..10).map { i -> LoudnessSample(-14.0 - 2.0 * i, 40.0 + i) }
 
     /**
      * 50 s outgoing: 4 s of -20 dB tail then -60 dB -> 4 s non-silent run and a 4 s stable prefix
@@ -104,14 +113,34 @@ class SmartCrossFadePlannerTest {
             uniform(40.0, 44.0, 1.0, -20.0) +
             uniform(45.0, 50.0, 1.0, -60.0)
 
-    /** First incoming section [0, 10]: -20 dB at 0 then -5 dB -> strong consistent rise -> tag 0. */
+    /**
+     * Track whose first incoming section is [5, 15] with a head before 5 s (needed for tag 0,
+     * since a section starting at 0 has a zero-time-variance head window and yields 0x01).
+     */
+    private fun tagZeroIncomingTrack(): TransitionInfo =
+        track(20.0, listOf(5.0 to 15.0, 15.0 to 20.0))
+
+    /**
+     * Incoming curve for [tagZeroIncomingTrack]: head 0..5 ramps -36..-26 (slope +2 dB/s,
+     * consistent), section 5..15 means -20.545 vs head mean -31 -> delta > +6 dB -> tag 0x00.
+     * Non-silent start is 0.0 and rhythmic start is NaN -> incoming region starts at 0.0.
+     */
+    private fun tagZeroIncoming(): List<LoudnessSample> =
+        (0..5).map { i -> LoudnessSample(-36.0 + 2.0 * i, i.toDouble()) } +
+            uniform(6.0, 20.0, 1.0, -20.0)
+
+    /**
+     * On [0, 10] the head window is only the sample at t=0 (zero time variance -> slope NaN), so
+     * the +13.6 dB section rise classifies the head as flat/undefined -> incoming tag 0x01.
+     * Accepted by isIncomingTrendAccepted; selects 4/44 via the non-zero tag branch.
+     */
     private fun risingIncoming(): List<LoudnessSample> =
         listOf(LoudnessSample(-20.0, 0.0)) + uniform(1.0, 20.0, 1.0, -5.0)
 
-    /** Flat -20 dB incoming curve -> neutral tag 0x80 and non-silent start 0. */
+    /** Flat -20 dB incoming curve -> neutral tag 0x80 (rejected by incoming trend gate). */
     private fun neutralIncoming(): List<LoudnessSample> = uniform(0.0, 20.0, 1.0, -20.0)
 
-    /** First incoming section [0, 10]: -10 dB at 0 then -30 dB -> strong consistent fall -> 0x42. */
+    /** Strong incoming drop -> 0x40 falling tag (slope -0.2 after single step -> flat class 1), rejected. */
     private fun fallingIncoming(): List<LoudnessSample> =
         listOf(LoudnessSample(-10.0, 0.0)) + uniform(1.0, 20.0, 1.0, -30.0)
 
@@ -128,6 +157,9 @@ class SmartCrossFadePlannerTest {
         assertEquals(5.0, SmartCrossFadePlanner.LONG_TAIL_SECONDS, tolerance)
         assertEquals(2.0, SmartCrossFadePlanner.MIN_TRUNCATED_SECONDS, tolerance)
         assertEquals(3.0, SmartCrossFadePlanner.BASE_STYLE_SCORE, tolerance)
+        assertEquals(10.0, SmartCrossFadePlanner.BASE_STYLE_SCORE_27, tolerance)
+        assertEquals(-60.0, SmartCrossFadePlanner.NON_SILENT_THRESHOLD_DB, tolerance)
+        assertEquals(10.5, SmartCrossFadePlanner.DEFAULT_SAFETY_MARGIN_SECONDS, tolerance)
         assertEquals(0.001, SmartCrossFadePlanner.END_TIME_SCORE_WEIGHT, tolerance)
     }
 
@@ -139,8 +171,8 @@ class SmartCrossFadePlannerTest {
             outgoing = outgoingTrack(),
             outgoingLoudness = longTailOutgoing(),
             outgoingDurationSeconds = 50.0,
-            incoming = incomingTrack(),
-            incomingLoudness = risingIncoming(),
+            incoming = tagZeroIncomingTrack(),
+            incomingLoudness = tagZeroIncoming(),
             incomingDurationSeconds = 20.0
         )
         assertNotNull(decision)
@@ -148,7 +180,7 @@ class SmartCrossFadePlannerTest {
         assertEquals(3, decision.styleId)
         assertEquals(0, decision.incomingTag)
         assertEquals(10.0, decision.outgoingNonSilentSeconds, tolerance)
-        assertEquals(3.04, decision.score, tolerance)
+        assertEquals(10.04, decision.score, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 50.0, 0.0, 10.0), decision.regions)
     }
 
@@ -156,46 +188,55 @@ class SmartCrossFadePlannerTest {
     fun aShortOutgoingTailSelectsStyle33EvenWhenTheTrendStillFalls() {
         val decision = planForTest(
             outgoingTrack(), shortTailOutgoing(), 50.0,
-            incomingTrack(), risingIncoming(), 20.0
+            tagZeroIncomingTrack(), tagZeroIncoming(), 20.0
         )!!
         assertEquals(33, decision.styleId)
         assertEquals(0, decision.incomingTag)
         assertEquals(4.0, decision.outgoingNonSilentSeconds, tolerance)
-        assertEquals(3.044, decision.score, tolerance)
+        assertEquals(10.044, decision.score, tolerance)
         assertEquals(SmartCrossFadeRegions(44.0, 50.0, 0.0, 6.0), decision.regions)
         assertEquals(
-            0x42,
+            0x41,
             SmartCrossFadePlanner.sectionTrendTag(shortTailOutgoing(), Section(30.0, 40.0), true)
         )
     }
 
     @Test
-    fun aNonZeroIncomingTrendSelectsStyle4Or44ByTheOutgoingTailLength() {
+    fun aNonZeroAcceptedIncomingTrendSelectsStyle4Or44AndRejectedTagsDecline() {
+        // Tag 1 (0x01, strong rise with flat/1-sample head slope) is accepted and non-zero -> 4/44.
         val long = planForTest(
             outgoingTrack(), longTailOutgoing(), 50.0,
-            incomingTrack(), neutralIncoming(), 20.0
+            incomingTrack(), risingIncoming(), 20.0
         )!!
         assertEquals(4, long.styleId)
-        assertEquals(SmartCrossFadePlanner.TREND_NEUTRAL, long.incomingTag)
-        assertEquals(3.04, long.score, tolerance)
+        assertEquals(1, long.incomingTag)
+        assertEquals(10.04, long.score, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 50.0, 0.0, 10.0), long.regions)
 
         val short = planForTest(
             outgoingTrack(), shortTailOutgoing(), 50.0,
-            incomingTrack(), neutralIncoming(), 20.0
+            incomingTrack(), risingIncoming(), 20.0
         )!!
         assertEquals(44, short.styleId)
-        assertEquals(SmartCrossFadePlanner.TREND_NEUTRAL, short.incomingTag)
-        assertEquals(3.044, short.score, tolerance)
+        assertEquals(1, short.incomingTag)
+        assertEquals(10.044, short.score, tolerance)
         assertEquals(SmartCrossFadeRegions(44.0, 50.0, 0.0, 6.0), short.regions)
 
-        // A falling incoming tag is also non-zero -> 4 (the long outgoing tail wins).
-        val falling = planForTest(
-            outgoingTrack(), longTailOutgoing(), 50.0,
-            incomingTrack(), fallingIncoming(), 20.0
-        )!!
-        assertEquals(4, falling.styleId)
-        assertEquals(0x42, falling.incomingTag)
+        // Neutral 0x80 and falling 0x40 are outside 0x00..0x3F -> rejected before scoring.
+        assertNull(
+            planForTest(
+                outgoingTrack(), longTailOutgoing(), 50.0,
+                incomingTrack(), neutralIncoming(), 20.0
+            )
+        )
+        assertNull(
+            planForTest(
+                outgoingTrack(), longTailOutgoing(), 50.0,
+                incomingTrack(), fallingIncoming(), 20.0
+            )
+        )
+        assertEquals(0x80, SmartCrossFadePlanner.sectionTrendTag(neutralIncoming(), Section(0.0, 10.0), false))
+        assertEquals(0x40, SmartCrossFadePlanner.sectionTrendTag(fallingIncoming(), Section(0.0, 10.0), false))
     }
 
     @Test
@@ -208,7 +249,7 @@ class SmartCrossFadePlannerTest {
             uniform(46.0, 50.0, 1.0, -60.0)
         val decision = planForTest(
             outgoingTrack(), outgoingLoudness, 50.0,
-            incomingTrack(), risingIncoming(), 20.0
+            tagZeroIncomingTrack(), tagZeroIncoming(), 20.0
         )!!
         assertEquals(5.0, SmartCrossFadePlanner.outgoingNonSilentDuration(outgoingLoudness, 40.0), tolerance)
         assertEquals(
@@ -220,26 +261,31 @@ class SmartCrossFadePlannerTest {
         assertEquals(0, decision.incomingTag)
         assertEquals(5.0, decision.outgoingNonSilentSeconds, tolerance)
         assertEquals(SmartCrossFadeRegions(45.0, 50.0, 0.0, 5.0), decision.regions)
-        assertEquals(3.045, decision.score, tolerance)
+        assertEquals(10.045, decision.score, tolerance)
     }
 
     @Test
     fun preferredStyleFollowsTheIncomingTrendCodeAndOutgoingTailLength() {
-        // Only incoming tag 0 selects 3/33; the reference code returns 0 for a strong consistent rise.
         assertEquals(3, SmartCrossFadePlanner.preferredStyleFromTrend(0, 5.0))
         assertEquals(33, SmartCrossFadePlanner.preferredStyleFromTrend(0, 4.999))
         assertEquals(33, SmartCrossFadePlanner.preferredStyleFromTrend(0, 0.0))
-        // Every non-zero code selects 4/44: neutral, unavailable, falling and inconsistent-rise bits.
+        // Accepted non-zero tags (0x01..0x3F) select 4/44.
+        for (tag in listOf(1, 2, 0x3F)) {
+            assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(tag, 5.0))
+            assertEquals(44, SmartCrossFadePlanner.preferredStyleFromTrend(tag, 4.999))
+        }
+        // Rejected codes (neutral, unavailable, falling, negative, >0x3F) return -1.
         for (tag in listOf(
             SmartCrossFadePlanner.TREND_NEUTRAL,
             SmartCrossFadePlanner.TREND_UNAVAILABLE,
+            0x40,
             0x41,
             0x42,
-            1,
-            2
+            0x80,
+            -1
         )) {
-            assertEquals(4, SmartCrossFadePlanner.preferredStyleFromTrend(tag, 5.0))
-            assertEquals(44, SmartCrossFadePlanner.preferredStyleFromTrend(tag, 4.999))
+            assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(tag, 5.0))
+            assertEquals(-1, SmartCrossFadePlanner.preferredStyleFromTrend(tag, 4.999))
         }
     }
 
@@ -247,27 +293,27 @@ class SmartCrossFadePlannerTest {
     fun lateToEarlyFlagOnlyControlsTheEndpointTerm() {
         val withEndpoint = planForTest(
             outgoingTrack(), longTailOutgoing(), 50.0,
-            incomingTrack(), risingIncoming(), 20.0
+            tagZeroIncomingTrack(), tagZeroIncoming(), 20.0
         )!!
         val withoutEndpoint = planForTest(
             outgoingTrack(), longTailOutgoing(), 50.0,
-            incomingTrack(), risingIncoming(), 20.0,
+            tagZeroIncomingTrack(), tagZeroIncoming(), 20.0,
             lateToEarly = false
         )!!
         assertEquals(3, withoutEndpoint.styleId)
-        assertEquals(3.0, withoutEndpoint.score, tolerance)
+        assertEquals(10.0, withoutEndpoint.score, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 50.0, 0.0, 10.0), withoutEndpoint.regions)
-        assertEquals(3.04, withEndpoint.score, tolerance)
+        assertEquals(10.04, withEndpoint.score, tolerance)
     }
 
     @Test
     fun planSortsLoudnessSamplesBySongTime() {
         val decision = planForTest(
             outgoingTrack(), longTailOutgoing().reversed(), 50.0,
-            incomingTrack(), risingIncoming().reversed(), 20.0
+            tagZeroIncomingTrack(), tagZeroIncoming().reversed(), 20.0
         )!!
         assertEquals(3, decision.styleId)
-        assertEquals(3.04, decision.score, tolerance)
+        assertEquals(10.04, decision.score, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 50.0, 0.0, 10.0), decision.regions)
         assertEquals(10.0, decision.outgoingNonSilentSeconds, tolerance)
     }
@@ -278,32 +324,42 @@ class SmartCrossFadePlannerTest {
     fun incomingTrendCodesAndConsistencyBitMatchTheReference() {
         val section = Section(10.0, 20.0)
 
-        // Consistent strong rise: head 0..10 at -30 dB, section 11..20 at -10 dB -> delta +18.2 dB.
-        val consistentRise = uniform(0.0, 10.0, 1.0, -30.0) + uniform(11.0, 20.0, 1.0, -10.0)
+        // Consistent strong rise: head 0..10 ramps -40..-20 (slope +2, mean -30), section mean ~-10.9.
+        val consistentRise = (0..10).map { i -> LoudnessSample(-40.0 + 2.0 * i, i.toDouble()) } +
+            uniform(11.0, 20.0, 1.0, -10.0)
         assertEquals(0, SmartCrossFadePlanner.sectionTrendTag(consistentRise, section, false))
         assertTrue(SmartCrossFadePlanner.acceptsSectionTrend(consistentRise, section, false))
 
-        // Alternating head: two direction changes -> inconsistent -> consistency bit 1 (rise tag 1).
+        // Strong rise with alternating head: inconsistent head slope -> tag 0x01 (accepted).
         val inconsistentRise = samples(
             0.0 to -40.0, 1.0 to -10.0, 2.0 to -40.0, 3.0 to -10.0, 4.0 to -40.0, 5.0 to -10.0,
             6.0 to -40.0, 7.0 to -10.0, 8.0 to -40.0, 9.0 to -10.0, 10.0 to -40.0
         ) + uniform(11.0, 20.0, 1.0, -10.0)
         assertEquals(1, SmartCrossFadePlanner.sectionTrendTag(inconsistentRise, section, false))
+        assertTrue(SmartCrossFadePlanner.acceptsSectionTrend(inconsistentRise, section, false))
 
-        // Flat -20 dB -> neutral 0x80.
+        // Flat -20 dB -> neutral 0x80 (not accepted).
         assertEquals(
             SmartCrossFadePlanner.TREND_NEUTRAL,
             SmartCrossFadePlanner.sectionTrendTag(uniform(0.0, 20.0, 1.0, -20.0), section, false)
         )
+        assertFalse(
+            SmartCrossFadePlanner.acceptsSectionTrend(
+                uniform(0.0, 20.0, 1.0, -20.0), section, false
+            )
+        )
 
-        // Strong falls: consistent -> 0x42, alternating head -> 0x41.
-        val consistentFall = uniform(0.0, 10.0, 1.0, -10.0) + uniform(11.0, 20.0, 1.0, -30.0)
-        assertEquals(0x42, SmartCrossFadePlanner.sectionTrendTag(consistentFall, section, false))
-        val inconsistentFall = samples(
-            0.0 to -10.0, 1.0 to -20.0, 2.0 to -10.0, 3.0 to -20.0, 4.0 to -10.0, 5.0 to -20.0,
-            6.0 to -10.0, 7.0 to -20.0, 8.0 to -10.0, 9.0 to -20.0, 10.0 to -10.0
-        ) + uniform(11.0, 20.0, 1.0, -30.0)
-        assertEquals(0x41, SmartCrossFadePlanner.sectionTrendTag(inconsistentFall, section, false))
+        // Strong incoming falls use the SECTION window's slope/consistency:
+        // section ramp 10..20 from -12 at -2 dB/s (consistent slope <= -1) -> 0x41, and 0x41 is
+        // NOT an accepted incoming tag (only 0x00..0x3F pass). Section slope -0.5 -> 0x40.
+        val fallingSlopeSection = uniform(0.0, 9.0, 1.0, -5.0) +
+            (0..10).map { i -> LoudnessSample(-12.0 - 2.0 * i, 10.0 + i) }
+        assertEquals(0x41, SmartCrossFadePlanner.sectionTrendTag(fallingSlopeSection, section, false))
+        assertFalse(SmartCrossFadePlanner.acceptsSectionTrend(fallingSlopeSection, section, false))
+        val shallowSlopeSection = uniform(0.0, 9.0, 1.0, -5.0) +
+            (0..10).map { i -> LoudnessSample(-20.0 - 0.5 * i, 10.0 + i) }
+        assertEquals(0x40, SmartCrossFadePlanner.sectionTrendTag(shallowSlopeSection, section, false))
+        assertFalse(SmartCrossFadePlanner.acceptsSectionTrend(shallowSlopeSection, section, false))
 
         // 0xFE paths: empty map, no section samples, and no head sample (section starts at 0 but
         // the first loudness sample is at 1 s).
@@ -337,60 +393,60 @@ class SmartCrossFadePlannerTest {
     }
 
     @Test
-    fun outgoingSectionTrendRequiresAStrongFallAndATail() {
+    fun outgoingSectionTrendRequiresConsistentFallingTailSlope() {
         val section = Section(30.0, 40.0)
-        val falling = uniform(30.0, 39.0, 1.0, -10.0) + uniform(40.0, 50.0, 1.0, -20.0)
-        assertEquals(0x42, SmartCrossFadePlanner.sectionTrendTag(falling, section, true))
+        // Section -10 dB, tail ramping -14..-34 at -2 dB/s: delta -14, consistent slope <= -1 -> 0x41.
+        val falling = uniform(30.0, 39.0, 1.0, -10.0) +
+            (0..10).map { i -> LoudnessSample(-14.0 - 2.0 * i, 40.0 + i) }
+        assertEquals(0x41, SmartCrossFadePlanner.sectionTrendTag(falling, section, true))
         assertTrue(SmartCrossFadePlanner.acceptsSectionTrend(falling, section, true))
 
-        // Alternating tail: two direction changes -> consistency bit 1 (0x41), still a fall.
-        val inconsistent = uniform(30.0, 39.0, 1.0, -10.0) + samples(
-            40.0 to -10.0, 41.0 to -30.0, 42.0 to -10.0, 43.0 to -30.0, 44.0 to -10.0,
-            45.0 to -30.0, 46.0 to -10.0, 47.0 to -30.0, 48.0 to -10.0, 49.0 to -30.0,
-            50.0 to -10.0
-        )
-        assertEquals(0x41, SmartCrossFadePlanner.sectionTrendTag(inconsistent, section, true))
-        assertTrue(SmartCrossFadePlanner.acceptsSectionTrend(inconsistent, section, true))
+        // Flat -16 dB tail (delta -6.0) has slope 0 -> computeTrendTag 0x40, and the outgoing
+        // sectionTrendTag fading mask rejects 0x40 (only 0x41 survives) -> -1.
+        val flatTail = uniform(30.0, 39.0, 1.0, -10.0) + uniform(40.0, 50.0, 1.0, -16.0)
+        assertEquals(0x40, SmartCrossFadePlanner.computeTrendTag(flatTail, 0, 10, 10, 21))
+        assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(flatTail, section, true))
+        assertFalse(SmartCrossFadePlanner.acceptsSectionTrend(flatTail, section, true))
 
-        // A sample exactly at the section end belongs to the tail; without a tail sample there
-        // is no fall (tailStart == count -> -1).
-        assertEquals(
-            0x42,
-            SmartCrossFadePlanner.sectionTrendTag(
-                uniform(30.0, 39.0, 1.0, -10.0) + listOf(LoudnessSample(-20.0, 40.0)),
-                section,
-                true
-            )
+        // Non-monotonic tail with two direction changes is inconsistent -> tag 0x40 -> -1.
+        val nonMonoTail = uniform(30.0, 39.0, 1.0, -10.0) + samples(
+            40.0 to -25.0, 41.0 to -20.0, 42.0 to -30.0, 43.0 to -22.0, 44.0 to -35.0
         )
+        assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(nonMonoTail, section, true))
+        assertFalse(SmartCrossFadePlanner.acceptsSectionTrend(nonMonoTail, section, true))
+
+        // Without a tail sample there is no fall (tailStart == count -> -1).
         assertFalse(
             SmartCrossFadePlanner.acceptsSectionTrend(
                 uniform(30.0, 39.0, 1.0, -10.0), section, true
             )
         )
-
-        // Neutral and rising sections are not accepted (Smart needs a fading outgoing end).
-        assertFalse(
-            SmartCrossFadePlanner.acceptsSectionTrend(
-                uniform(30.0, 50.0, 1.0, -10.0), section, true
-            )
-        )
-        val rising = uniform(30.0, 39.0, 1.0, -20.0) + uniform(40.0, 50.0, 1.0, -10.0)
-        assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(rising, section, true))
-
-        // The 6 dB threshold is inclusive: delta -6.0 accepts, -5.999 does not.
-        val sectionOnly = uniform(30.0, 39.0, 1.0, -10.0)
-        assertEquals(
-            0x42,
-            SmartCrossFadePlanner.sectionTrendTag(
-                sectionOnly + uniform(40.5, 49.5, 1.0, -16.0), section, true
-            )
-        )
         assertEquals(
             -1,
             SmartCrossFadePlanner.sectionTrendTag(
-                sectionOnly + uniform(40.5, 49.5, 1.0, -15.999), section, true
+                uniform(30.0, 39.0, 1.0, -10.0) + listOf(LoudnessSample(-60.0, 40.0)),
+                section,
+                true
             )
         )
+
+        // Rising tail is not accepted even with a positive slope.
+        val rising = uniform(30.0, 39.0, 1.0, -20.0) + uniform(40.0, 50.0, 1.0, -10.0)
+        assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(rising, section, true))
+
+        // The -6 dB delta threshold is inclusive, combined with tail slope <= -1:
+        // tail at 40.5..49.5 (mean time 45, mean level -16) falling at -2 dB/s -> delta exactly -6.
+        val sectionOnly = uniform(30.0, 39.0, 1.0, -10.0)
+        val exactSix = sectionOnly + (0..9).map {
+            val t = 40.5 + it
+            LoudnessSample(-16.0 - 2.0 * (t - 45.0), t)
+        }
+        assertEquals(0x41, SmartCrossFadePlanner.sectionTrendTag(exactSix, section, true))
+        val justAboveSix = sectionOnly + (0..9).map {
+            val t = 40.5 + it
+            LoudnessSample(-15.999 - 2.0 * (t - 45.0), t)
+        }
+        assertEquals(-1, SmartCrossFadePlanner.sectionTrendTag(justAboveSix, section, true))
     }
 
     // ---- regions, truncation and placement ----
@@ -509,6 +565,34 @@ class SmartCrossFadePlannerTest {
             AfterPlacement.TOO_EARLY,
             SmartCrossFadePlanner.outgoingAfterPlacement(regions, 50.0, 50.0)
         )
+
+        // safetyMarginSeconds (SmartRegionCheck + DEFAULT_SAFETY_MARGIN_SECONDS = 10.5):
+        val marginRegions = SmartCrossFadeRegions(50.5, 60.0, 0.0, 9.5)
+        assertEquals(
+            AfterPlacement.ALLOWED,
+            SmartCrossFadePlanner.outgoingAfterPlacement(marginRegions, 40.0, 100.0, 10.5)
+        )
+        assertEquals(
+            AfterPlacement.TOO_EARLY,
+            SmartCrossFadePlanner.outgoingAfterPlacement(
+                SmartCrossFadeRegions(50.49, 60.0, 0.0, 9.51), 40.0, 100.0, 10.5
+            )
+        )
+        assertEquals(
+            AfterPlacement.INVALID_REQUEST,
+            SmartCrossFadePlanner.outgoingAfterPlacement(marginRegions, 90.0, 100.0, 10.5)
+        )
+        // Invalid margins are INVALID_REQUEST, but null position still returns UNKNOWN first.
+        for (badMargin in listOf(-0.1, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertEquals(
+                AfterPlacement.INVALID_REQUEST,
+                SmartCrossFadePlanner.outgoingAfterPlacement(regions, 0.0, 50.0, badMargin)
+            )
+            assertEquals(
+                AfterPlacement.UNKNOWN,
+                SmartCrossFadePlanner.outgoingAfterPlacement(regions, null, 50.0, badMargin)
+            )
+        }
     }
 
     @Test
@@ -522,9 +606,9 @@ class SmartCrossFadePlannerTest {
 
         // A known asset duration with an unknown position is UNKNOWN, not ALLOWED.
         assertNull(decide(null))
-        assertEquals(3, decide(0.0))
-        assertEquals(3, decide(39.0))
-        assertEquals(3, decide(40.0))
+        assertEquals(4, decide(0.0))
+        assertEquals(4, decide(39.0))
+        assertEquals(4, decide(40.0))
         assertNull(decide(40.5))
         assertNull(decide(49.9))
         assertNull(decide(50.0))
@@ -546,15 +630,15 @@ class SmartCrossFadePlannerTest {
         )?.styleId
 
         // No observed asset: the catalog duration (50 s) is the projection.
-        assertEquals(3, decide(0.0, null))
-        assertEquals(3, decide(39.0, null))
-        assertEquals(3, decide(40.0, null))
+        assertEquals(4, decide(0.0, null))
+        assertEquals(4, decide(39.0, null))
+        assertEquals(4, decide(40.0, null))
         assertNull(decide(40.5, null))
         assertNull(decide(null, null))
 
         // An observed asset shorter than the catalog duration is the projection and caps the
         // request validation: current 39.5 s is inside the catalog (50 s) but past the asset (39 s).
-        assertEquals(3, decide(39.0, 39.0))
+        assertEquals(4, decide(39.0, 39.0))
         assertNull(decide(39.1, 39.0))
         // A known asset with an unknown current position is UNKNOWN, not ALLOWED.
         assertNull(decide(null, 50.0))
@@ -570,8 +654,8 @@ class SmartCrossFadePlannerTest {
             observedIncomingDurationSeconds = observedIncoming
         )?.styleId
 
-        assertEquals(3, decide(null))
-        assertEquals(3, decide(10.0))
+        assertEquals(4, decide(null))
+        assertEquals(4, decide(10.0))
         assertNull(decide(9.99))
     }
 
@@ -605,21 +689,22 @@ class SmartCrossFadePlannerTest {
             tolerance
         )
 
-        // The stable prefix shifts the outgoing region start to 42.5 s; the non-silent run fades
-        // too fast and is rejected, so the neutral incoming tag selects 44 (short tail).
+        // The stable prefix shifts the outgoing region start to 42.5 s; under the -60 dB raw
+        // non-silent rule the whole tail down to -36 dB is non-silent -> 5.5 s run (long tail).
+        // Tag-0 incoming selects style 3 and CORE27 base 10.0 gives score 10.0425.
         val decision = planForTest(
             outgoing = manyStableOutgoingTrack(),
             outgoingLoudness = outgoingLoudness,
             outgoingDurationSeconds = 45.5,
-            incoming = incomingTrack(),
-            incomingLoudness = neutralIncoming(),
+            incoming = tagZeroIncomingTrack(),
+            incomingLoudness = tagZeroIncoming(),
             incomingDurationSeconds = 20.0
         )!!
-        assertEquals(44, decision.styleId)
-        assertEquals(SmartCrossFadePlanner.TREND_NEUTRAL, decision.incomingTag)
-        assertEquals(0.0, decision.outgoingNonSilentSeconds, tolerance)
+        assertEquals(3, decision.styleId)
+        assertEquals(0, decision.incomingTag)
+        assertEquals(5.5, decision.outgoingNonSilentSeconds, tolerance)
         assertEquals(SmartCrossFadeRegions(42.5, 45.5, 0.0, 3.0), decision.regions)
-        assertEquals(3.0425, decision.score, tolerance)
+        assertEquals(10.0425, decision.score, tolerance)
     }
 
     private fun manyStableOutgoingTrack(): TransitionInfo =
@@ -660,7 +745,7 @@ class SmartCrossFadePlannerTest {
     }
 
     @Test
-    fun outgoingNonSilentDurationRequiresAStableRunAtTheSectionEnd() {
+    fun outgoingNonSilentDurationUsesRawMinus60PrefixWithoutMeanOrFadeGate() {
         assertEquals(
             10.0,
             SmartCrossFadePlanner.outgoingNonSilentDuration(longTailOutgoing(), 40.0),
@@ -672,19 +757,23 @@ class SmartCrossFadePlannerTest {
             tolerance
         )
 
-        // A 1 dB/s fall is accepted (with the reference's 1e-4 slack); a 2 dB/s fall is not.
-        val oneDb = samples(
-            40.0 to -20.0, 41.0 to -21.0, 42.0 to -22.0, 43.0 to -23.0, 44.0 to -24.0,
-            45.0 to -60.0
+        // SmartRegionCheck fastFade: steep fade (-4 dB/s from 13 to 14 s) has NO Smart fade-rate gate.
+        val fastFade = samples(
+            10.0 to -20.0, 11.0 to -20.0, 12.0 to -20.0, 13.0 to -20.0, 14.0 to -28.0, 15.0 to -36.0
         )
-        assertEquals(4.0, SmartCrossFadePlanner.outgoingNonSilentDuration(oneDb, 40.0), tolerance)
+        assertEquals(2.0, SmartCrossFadePlanner.outgoingNonSilentDuration(fastFade, 13.0), tolerance)
         val twoDb = samples(
             40.0 to -20.0, 41.0 to -22.0, 42.0 to -24.0, 43.0 to -26.0, 44.0 to -28.0,
             45.0 to -60.0
         )
-        assertEquals(0.0, SmartCrossFadePlanner.outgoingNonSilentDuration(twoDb, 40.0), tolerance)
+        assertEquals(4.0, SmartCrossFadePlanner.outgoingNonSilentDuration(twoDb, 40.0), tolerance)
 
-        // A single-sample run has an undefined slope; a sample at -30 dB at the end is silent.
+        // SmartRegionCheck thresholdTail: -59.9 is non-silent, -60.0 is silent.
+        val thresholdTail = samples(10.0 to -45.0, 11.0 to -59.9, 12.0 to -60.0, 13.0 to -10.0)
+        assertEquals(1.0, SmartCrossFadePlanner.outgoingNonSilentDuration(thresholdTail, 10.0), tolerance)
+        assertEquals(0.0, SmartCrossFadePlanner.outgoingNonSilentDuration(thresholdTail, 12.0), tolerance)
+
+        // A single-sample run yields end-start = 0.0 s; -30 dB is above -60 so still non-silent.
         assertEquals(
             0.0,
             SmartCrossFadePlanner.outgoingNonSilentDuration(
@@ -693,7 +782,7 @@ class SmartCrossFadePlannerTest {
             tolerance
         )
         assertEquals(
-            0.0,
+            1.0,
             SmartCrossFadePlanner.outgoingNonSilentDuration(
                 samples(39.0 to -20.0, 40.0 to -30.0, 41.0 to -20.0), 40.0
             ),
@@ -724,23 +813,31 @@ class SmartCrossFadePlannerTest {
     }
 
     @Test
-    fun incomingNonSilentStartScansBackFromTheSectionStart() {
+    fun incomingNonSilentStartScansBackAboveMinus60Db() {
         val section = Section(10.0, 20.0)
         assertEquals(
             9.0,
             SmartCrossFadePlanner.incomingNonSilentStart(
                 samples(
-                    8.0 to -50.0, 9.0 to -20.0, 9.5 to -20.0, 10.0 to -20.0, 11.0 to -20.0
+                    8.0 to -65.0, 9.0 to -20.0, 9.5 to -20.0, 10.0 to -20.0, 11.0 to -20.0
                 ),
                 section
             ),
             tolerance
         )
-        // A sample exactly at the section start is the anchor; -30 dB or below stops the run.
+        // A sample exactly at the section start is the anchor; -60 dB or below stops the run,
+        // while -30 dB is now above the -60 dB threshold and therefore non-silent.
         assertTrue(
             SmartCrossFadePlanner.incomingNonSilentStart(
-                samples(9.0 to -20.0, 10.0 to -30.0), section
+                samples(9.0 to -20.0, 10.0 to -60.0), section
             ).isNaN()
+        )
+        assertEquals(
+            9.0,
+            SmartCrossFadePlanner.incomingNonSilentStart(
+                samples(9.0 to -20.0, 10.0 to -30.0), section
+            ),
+            tolerance
         )
         // No sample at the start: the last sample before the start anchors the backward scan.
         assertEquals(
@@ -756,17 +853,36 @@ class SmartCrossFadePlannerTest {
                 samples(9.0 to -20.0, 13.0 to -20.0), Section(10.0, 12.0)
             ).isNaN()
         )
-        // Silent before/at the start, even with a loud sample inside the section -> NaN.
+        // Silent (<= -60 dB) before/at the start, even with a loud sample inside the section -> NaN.
         assertTrue(
             SmartCrossFadePlanner.incomingNonSilentStart(
-                samples(9.0 to -40.0, 11.0 to -20.0), section
+                samples(9.0 to -60.0, 11.0 to -20.0), section
             ).isNaN()
         )
-        // The run stops at the first sample at/below -30 dB.
+        // The run stops at the first sample at/below -60 dB.
         assertEquals(
             8.0,
             SmartCrossFadePlanner.incomingNonSilentStart(
-                samples(7.0 to -30.5, 8.0 to -20.0, 9.0 to -20.0, 10.0 to -20.0), section
+                samples(7.0 to -60.5, 8.0 to -20.0, 9.0 to -20.0, 10.0 to -20.0), section
+            ),
+            tolerance
+        )
+        // Upstream SmartRegionCheck quietHead (4.0) and quietContinuous (1.0) vectors on [5, 8].
+        assertEquals(
+            4.0,
+            SmartCrossFadePlanner.incomingNonSilentStart(
+                samples(0.0 to -65.0, 1.0 to -55.0, 2.0 to -40.0, 3.0 to -60.0,
+                    4.0 to -20.0, 5.0 to -20.0, 6.0 to -20.0),
+                Section(5.0, 8.0)
+            ),
+            tolerance
+        )
+        assertEquals(
+            1.0,
+            SmartCrossFadePlanner.incomingNonSilentStart(
+                samples(0.0 to -65.0, 1.0 to -55.0, 2.0 to -40.0, 3.0 to -35.0,
+                    4.0 to -32.0, 5.0 to -20.0, 6.0 to -20.0),
+                Section(5.0, 8.0)
             ),
             tolerance
         )
@@ -844,27 +960,30 @@ class SmartCrossFadePlannerTest {
 
     @Test
     fun planUsesTheUnclampedOutgoingSpanForTheRhythmicStart() {
-        val outgoingLoudness =
-            uniform(0.0, 39.0, 1.0, -10.0) + uniform(40.0, 44.0, 1.0, -20.0)
+        // Tail ramps -16..-24 at -2 dB/s -> outgoing 0x41, non-silent run 4.0 s, stable 0 s.
+        val outgoingLoudness = uniform(0.0, 39.0, 1.0, -10.0) +
+            (0..4).map { i -> LoudnessSample(-16.0 - 2.0 * i, 40.0 + i) }
         val incomingInfo = track(
             40.0,
             listOf(20.0 to 30.0),
             downbeats = listOf(15.0, 18.0),
             beats = listOf(17.0, 19.0)
         )
+        // Flat head at -28 (0..20) vs section ~-20.7 (21..40) -> incoming tag 1 (accepted).
+        val incomingLoudness = uniform(0.0, 20.0, 1.0, -28.0) + uniform(21.0, 40.0, 1.0, -20.0)
         val decision = planForTest(
             outgoingTrack(44.0), outgoingLoudness, 44.0,
-            incomingInfo, uniform(0.0, 40.0, 1.0, -20.0), 40.0
+            incomingInfo, incomingLoudness, 40.0
         )!!
         // The region is [40, 44] (4 s), but the reference searches max(track, start + 5) = 5 s
         // for the rhythmic anchor, so the downbeat 5 s before the section start (15 s) wins.
         assertEquals(15.0, SmartCrossFadePlanner.incomingRhythmicStart(incomingInfo, 5.0), tolerance)
         assertEquals(18.0, SmartCrossFadePlanner.incomingRhythmicStart(incomingInfo, 4.0), tolerance)
         assertEquals(44, decision.styleId)
-        assertEquals(SmartCrossFadePlanner.TREND_NEUTRAL, decision.incomingTag)
+        assertEquals(1, decision.incomingTag)
         assertEquals(4.0, decision.outgoingNonSilentSeconds, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 44.0, 15.0, 19.0), decision.regions)
-        assertEquals(3.025, decision.score, tolerance)
+        assertEquals(10.025, decision.score, tolerance)
     }
 
     @Test
@@ -876,8 +995,9 @@ class SmartCrossFadePlannerTest {
         // (TransitionDiagnostics.java:25932-26018). TahoeSmartCrossFade.stylingRegionsAt only falls
         // back to rhythmic when nonSilent is NaN because its caller supplies the precomputed start;
         // it is the timeline/diagnostic helper, not the policy input. Do not change this max.
+        // -65 dB is below the -60 dB non-silent threshold (use -65, not -40, to form a silent head).
         val incomingLoudness =
-            uniform(0.0, 16.0, 1.0, -40.0) + uniform(17.0, 40.0, 1.0, -20.0)
+            uniform(0.0, 16.0, 1.0, -65.0) + uniform(17.0, 40.0, 1.0, -20.0)
         val incomingInfo = track(
             40.0,
             listOf(20.0 to 30.0),
@@ -905,7 +1025,7 @@ class SmartCrossFadePlannerTest {
         assertEquals(0, decision.incomingTag)
         assertEquals(10.0, decision.outgoingNonSilentSeconds, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 50.0, 17.0, 27.0), decision.regions)
-        assertEquals(3.023, decision.score, tolerance)
+        assertEquals(10.023, decision.score, tolerance)
     }
 
     // ---- null / decline paths ----
@@ -1036,22 +1156,29 @@ class SmartCrossFadePlannerTest {
 
     @Test
     fun planEnforcesTheTwoSecondRegionMinimum() {
+        // Tail <= -60 dB (nonSilent 0) and falling at -4 dB/s (tag 0x41); incoming tag 1 -> style 44.
         val sectionOutgoing = uniform(0.0, 39.5, 0.5, -10.0)
-        val twoSeconds = sectionOutgoing + uniform(40.0, 42.0, 0.5, -60.0)
+        val twoSeconds = sectionOutgoing + (0..4).map {
+            val t = 40.0 + it * 0.5
+            LoudnessSample(-62.0 - 4.0 * (t - 40.0), t)
+        }
         val decision = planForTest(
             outgoingTrack(42.0), twoSeconds, 42.0,
-            incomingTrack(), neutralIncoming(), 20.0
+            incomingTrack(), risingIncoming(), 20.0
         )!!
         assertEquals(44, decision.styleId)
         assertEquals(0.0, decision.outgoingNonSilentSeconds, tolerance)
         assertEquals(SmartCrossFadeRegions(40.0, 42.0, 0.0, 2.0), decision.regions)
-        assertEquals(3.04, decision.score, tolerance)
+        assertEquals(10.04, decision.score, tolerance)
 
-        val tooShort = sectionOutgoing + uniform(40.0, 41.5, 0.5, -60.0)
+        val tooShort = sectionOutgoing + (0..3).map {
+            val t = 40.0 + it * 0.5
+            LoudnessSample(-62.0 - 4.0 * (t - 40.0), t)
+        }
         assertNull(
             planForTest(
                 outgoingTrack(41.5), tooShort, 41.5,
-                incomingTrack(), neutralIncoming(), 20.0
+                incomingTrack(), risingIncoming(), 20.0
             )
         )
     }
@@ -1061,7 +1188,7 @@ class SmartCrossFadePlannerTest {
         // The outgoing span is 10 s from incoming start 0: exactly 10 s of incoming audio fits.
         val decision = planForTest(
             outgoingTrack(), longTailOutgoing(), 50.0,
-            incomingTrack(), neutralIncoming(), 10.0
+            incomingTrack(), risingIncoming(), 10.0
         )!!
         assertEquals(4, decision.styleId)
         assertEquals(SmartCrossFadeRegions(40.0, 50.0, 0.0, 10.0), decision.regions)
@@ -1070,17 +1197,16 @@ class SmartCrossFadePlannerTest {
         assertNull(
             planForTest(
                 outgoingTrack(), longTailOutgoing(), 50.0,
-                incomingTrack(), neutralIncoming(), 8.0
+                incomingTrack(), risingIncoming(), 8.0
             )
         )
     }
 
     @Test
-    fun unavailableIncomingTrendCodeIsNonZeroAndStillRoutesToStyle4() {
-        // A zero-length incoming section [20, 20] has no sample at 20 in this curve, so the
-        // incoming tag is TREND_UNAVAILABLE (0xFE). The target still counts it as a trend
-        // (incomingTag >= 0); the rhythmic start (15 s) supplies the region anchor and the
-        // non-zero tag selects 4/44.
+    fun unavailableIncomingTrendCodeIsRejectedAndDeclinesSmart() {
+        // A zero-length incoming section [20, 20] with no sample at 20 has tag TREND_UNAVAILABLE
+        // (0xFE). Even though rhythmic start (15 s) is derivable, 0xFE is outside 0x00..0x3F and
+        // fails isIncomingTrendAccepted, so plan declines and scoring/style return empty/-1.
         val incomingLoudness =
             uniform(0.0, 19.0, 1.0, -20.0) + uniform(21.0, 40.0, 1.0, -20.0)
         val incomingInfo = track(
@@ -1093,6 +1219,9 @@ class SmartCrossFadePlannerTest {
             SmartCrossFadePlanner.TREND_UNAVAILABLE,
             SmartCrossFadePlanner.sectionTrendTag(incomingLoudness, Section(20.0, 20.0), false)
         )
+        assertFalse(
+            SmartCrossFadePlanner.acceptsSectionTrend(incomingLoudness, Section(20.0, 20.0), false)
+        )
         assertTrue(
             SmartCrossFadePlanner.incomingNonSilentStart(
                 incomingLoudness, Section(20.0, 20.0)
@@ -1103,42 +1232,50 @@ class SmartCrossFadePlannerTest {
             SmartCrossFadePlanner.incomingRhythmicStart(incomingInfo, 10.0),
             tolerance
         )
-
-        val decision = planForTest(
-            outgoingTrack(), longTailOutgoing(), 50.0,
-            incomingInfo, incomingLoudness, 40.0
-        )!!
-        assertEquals(SmartCrossFadePlanner.TREND_UNAVAILABLE, decision.incomingTag)
-        assertEquals(4, decision.styleId)
-        assertEquals(10.0, decision.outgoingNonSilentSeconds, tolerance)
-        assertEquals(SmartCrossFadeRegions(40.0, 50.0, 15.0, 25.0), decision.regions)
-        assertEquals(3.025, decision.score, tolerance)
+        assertNull(
+            planForTest(
+                outgoingTrack(), longTailOutgoing(), 50.0,
+                incomingInfo, incomingLoudness, 40.0
+            )
+        )
     }
 
     @Test
     fun planDeclinesWhenEveryCandidateScoreIsNonPositive() {
-        // Outgoing region [40, 42]; the incoming region starts at 5000 s, so the endpoint term
-        // drives the preferred style 33 score to 3.0 + 0.001 * (42 - 5002) = -1.96.
-        val outgoingLoudness =
-            uniform(30.0, 39.0, 1.0, -10.0) + uniform(40.0, 42.0, 1.0, -60.0)
+        // Outgoing region [40, 42] (tail -62/-66/-70 -> tag 0x41, nonSilent 0). Incoming section
+        // [20002, 20012] has non-silent start 20000 and tag 1 -> style 44 region [20000, 20002].
+        // Endpoint term = 42 - 20002 = -19960 -> score < 0 on BOTH cores (base 3.0 and 10.0).
+        val outgoingLoudness = uniform(0.0, 39.0, 1.0, -10.0) +
+            samples(40.0 to -62.0, 41.0 to -66.0, 42.0 to -70.0)
         val incomingLoudness = listOf(
-            LoudnessSample(-60.0, 0.0),
-            LoudnessSample(-60.0, 4999.0)
-        ) + uniform(5000.0, 5010.0, 1.0, -20.0)
-        val incomingInfo = track(5010.0, listOf(5000.0 to 5010.0))
+            LoudnessSample(-28.0, 0.0),
+            LoudnessSample(-60.0, 19999.0),
+            LoudnessSample(-28.0, 20000.0),
+            LoudnessSample(-28.0, 20001.0)
+        ) + uniform(20002.0, 20012.0, 1.0, -20.0)
+        val incomingInfo = track(20012.0, listOf(20002.0 to 20012.0))
         assertNull(
             planForTest(
                 outgoingTrack(42.0), outgoingLoudness, 42.0,
-                incomingInfo, incomingLoudness, 5010.0
+                incomingInfo, incomingLoudness, 20012.0
+            )
+        )
+        assertNull(
+            planForTest(
+                outgoingTrack(42.0), outgoingLoudness, 42.0,
+                incomingInfo, incomingLoudness, 20012.0, core = PlannerCore.CORE26
             )
         )
 
+        // Exact endpoint-term score check with CORE26 base 3.0 and CORE27 base 10.0.
         val regions = SmartCrossFadeRegions(40.0, 42.0, 5000.0, 5002.0)
-        val scores = SmartCrossFadePlanner.scoreCandidates(regions, 0, 0.0, lateToEarly = true)
-        val positiveStyle = scores.filter { it.score != 0.0 }
-        assertEquals(1, positiveStyle.size)
-        assertEquals(33, positiveStyle.single().style)
-        assertEquals(-1.96, positiveStyle.single().score, tolerance)
+        val scores26 = SmartCrossFadePlanner.scoreCandidates(
+            regions, 0, 0.0, lateToEarly = true, core = PlannerCore.CORE26
+        )
+        assertEquals(33, scores26.single { it.score != 0.0 }.style)
+        assertEquals(-1.96, scores26.single { it.score != 0.0 }.score, tolerance)
+        val scores27 = SmartCrossFadePlanner.scoreCandidates(regions, 0, 0.0, lateToEarly = true)
+        assertEquals(5.04, scores27.single { it.score != 0.0 }.score, tolerance)
     }
 
     // ---- scoring ----
@@ -1146,38 +1283,49 @@ class SmartCrossFadePlannerTest {
     @Test
     fun scoreCandidatesScoresOnlyThePreferredStyleAndAddsTheEndpointTerm() {
         val regions = SmartCrossFadeRegions(40.0, 50.0, 0.0, 10.0)
+        // Default core is CORE27 -> base 10.0; CORE26 -> base 3.0.
         val scores = SmartCrossFadePlanner.scoreCandidates(regions, 0, 10.0, lateToEarly = true)
         assertEquals(listOf(3, 33, 4, 44), scores.map { it.style })
-        assertEquals(3.04, scores[0].score, tolerance)
+        assertEquals(10.04, scores[0].score, tolerance)
         assertEquals(0.0, scores[1].score, tolerance)
         assertEquals(0.0, scores[2].score, tolerance)
         assertEquals(0.0, scores[3].score, tolerance)
 
-        // Non-zero tags score style 4 (or 44 for a short tail), including neutral and unavailable.
-        val neutral = SmartCrossFadePlanner.scoreCandidates(
-            regions, SmartCrossFadePlanner.TREND_NEUTRAL, 10.0, lateToEarly = true
+        val scores26 = SmartCrossFadePlanner.scoreCandidates(
+            regions, 0, 10.0, lateToEarly = true, core = PlannerCore.CORE26
         )
-        assertEquals(3.04, neutral[2].score, tolerance)
-        assertEquals(0.0, neutral[0].score, tolerance)
+        assertEquals(3.04, scores26[0].score, tolerance)
 
-        val unavailable = SmartCrossFadePlanner.scoreCandidates(
-            regions, SmartCrossFadePlanner.TREND_UNAVAILABLE, 10.0, lateToEarly = true
-        )
-        assertEquals(3.04, unavailable[2].score, tolerance)
+        // Accepted non-zero tag 1 scores style 4; rejected tags (neutral, unavailable, fall) empty.
+        val tagOne = SmartCrossFadePlanner.scoreCandidates(regions, 1, 10.0, lateToEarly = true)
+        assertEquals(10.04, tagOne[2].score, tolerance)
+        assertEquals(0.0, tagOne[0].score, tolerance)
+        for (rejected in listOf(
+            SmartCrossFadePlanner.TREND_NEUTRAL,
+            SmartCrossFadePlanner.TREND_UNAVAILABLE,
+            0x40, 0x41, -1, 0x42
+        )) {
+            assertTrue(
+                SmartCrossFadePlanner.scoreCandidates(regions, rejected, 10.0, lateToEarly = true).isEmpty()
+            )
+        }
 
         val shortTail = SmartCrossFadePlanner.scoreCandidates(regions, 0, 4.999, lateToEarly = true)
-        assertEquals(3.04, shortTail[1].score, tolerance)
+        assertEquals(10.04, shortTail[1].score, tolerance)
 
-        // lateToEarly=false removes the endpoint term; a negative term still yields a positive
-        // base score until it overwhelms the 3.0 base.
+        // lateToEarly=false removes the endpoint term; a negative term overwhelms the base when < 0.
         val withoutEndpoint = SmartCrossFadePlanner.scoreCandidates(regions, 0, 10.0, false)
-        assertEquals(3.0, withoutEndpoint[0].score, tolerance)
+        assertEquals(10.0, withoutEndpoint[0].score, tolerance)
         val negativeTerm = SmartCrossFadePlanner.scoreCandidates(
             SmartCrossFadeRegions(0.0, 2.0, 10.0, 12.0), 0, 10.0, lateToEarly = true
         )
-        assertEquals(2.99, negativeTerm[0].score, tolerance)
+        assertEquals(9.99, negativeTerm[0].score, tolerance)
+        val negativeTerm26 = SmartCrossFadePlanner.scoreCandidates(
+            SmartCrossFadeRegions(0.0, 2.0, 10.0, 12.0), 0, 10.0, lateToEarly = true,
+            core = PlannerCore.CORE26
+        )
+        assertEquals(2.99, negativeTerm26[0].score, tolerance)
 
-        // Null regions or a negative incoming tag yield no candidates at all.
         assertTrue(SmartCrossFadePlanner.scoreCandidates(null, 0, 10.0, true).isEmpty())
         assertTrue(SmartCrossFadePlanner.scoreCandidates(regions, -1, 10.0, true).isEmpty())
     }

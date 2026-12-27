@@ -9,6 +9,7 @@ import dev.amautomix.automix.model.TransitionInfo
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -102,5 +103,61 @@ class FlexEventsTest {
         assertEquals(1, seq.events.count { it.time == 2.0 })
         assertNotNull(seq.events.firstOrNull { it.time == 0.0 && it.scale == 3 })
         assertNotNull(seq.events.firstOrNull { it.time == 2.0 && it.scale == 1 })
+    }
+
+    // Ported from upstream FirstTimeSignatureCheck.java.
+    @Test
+    fun firstTimeSignatureCountsScaleZeroBeatsBetweenFirstTwoBars() {
+        val threeBeats = listOf(
+            FlexEvent(0.0, 1, 0, 0),
+            FlexEvent(0.5, 0, 1, -1),
+            FlexEvent(1.0, 0, 2, -1),
+            FlexEvent(1.5, 0, 3, -1),
+            FlexEvent(2.0, 1, 4, 1),
+        )
+        assertEquals(3L, firstTimeSignature(threeBeats))
+        assertEquals(
+            3L,
+            firstTimeSignature(
+                listOf(0.0 to 1, 0.5 to 0, 1.0 to 0, 1.5 to 0, 2.0 to 1)
+            )
+        )
+
+        // Section (3) and segment (2) markers are bars too; beats between the first pair count.
+        val twoBeats = listOf(
+            FlexEvent(0.0, 3, 0, 0),
+            FlexEvent(0.5, 0, 1, -1),
+            FlexEvent(1.0, 0, 2, -1),
+            FlexEvent(2.0, 2, 3, 1),
+            FlexEvent(2.5, 0, 4, -1),
+            FlexEvent(3.0, 1, 5, 2),
+        )
+        assertEquals(2L, firstTimeSignature(twoBeats))
+        assertEquals(
+            2L,
+            firstTimeSignature(listOf(0.0 to 3, 0.5 to 0, 1.0 to 0, 2.0 to 2, 2.5 to 0, 3.0 to 1))
+        )
+
+        // Fewer than two bars -> unavailable.
+        val oneBar = listOf(FlexEvent(0.0, 1, 0, 0), FlexEvent(0.5, 0, 1, -1))
+        assertNull(firstTimeSignature(oneBar))
+        assertNull(firstTimeSignature(listOf(0.0 to 1, 0.5 to 0)))
+        assertNull(firstTimeSignature(emptyList<FlexEvent>()))
+
+        // No beat between the first two bars -> unavailable.
+        val noBeatsBetween = listOf(FlexEvent(0.0, 1, 0, 0), FlexEvent(1.0, 1, 1, 1))
+        assertNull(firstTimeSignature(noBeatsBetween))
+        assertNull(firstTimeSignature(listOf(0.0 to 1, 1.0 to 1)))
+    }
+
+    @Test
+    fun firstTimeSignatureOverFlexSequenceUsesFullEventStream() {
+        val markers = listOf(
+            FlexMarker(0.0, 1), FlexMarker(0.5, 0), FlexMarker(1.0, 0), FlexMarker(1.5, 0),
+            FlexMarker(2.0, 1), FlexMarker(2.5, 0), FlexMarker(3.0, 1),
+        )
+        val seq = TransitionInfo(flexEvents = markers).toFlexSequence()
+        assertEquals(3L, firstTimeSignature(seq))
+        assertEquals(3L, firstTimeSignature(seq.events))
     }
 }

@@ -17,6 +17,7 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.tan
 
 /**
  * TahoeDsp27 L361: the AUX_REVERB randomization flag is the boolean threshold
@@ -72,7 +73,7 @@ data class AutoMixEffectSettings(
     val gaterDepth: Float = 1f,
     /** remixfx_gater_pw (0..1); the bridge does not sample it yet, so it keeps the native 0.5. */
     val gaterPulseWidth: Float = 0.5f,
-    /** remixfx_gater_noise_level / _cutoff (0..1 each); the emitter gain is 10^(3*(level*cutoff-1)). */
+    /** remixfx_gater_noise_level / _cutoff (0..1 each); emitter gain 10^(3*(level-1)) for level>0, else 0. */
     val gaterNoiseLevel: Float = 0f,
     val gaterNoiseCutoff: Float = 0f,
     /** REMIX_FX repeater: loop = one beat / rate; mix blends the loop with the live signal. */
@@ -321,7 +322,7 @@ class AutoMixEffectState {
  *   -> AUFilter peak EQ (Fcg1/Fcf1/Fbw1) -> main lane filters: AUHP1 -> AULP1
  *   -> dry (fx_mixer_dry)
  *   -> send (send_mixer_gain) -> delay (dry/wet, time, feedback, one-pole LP)
- *      -> AUX_REVERB (AUReverb2 -> HP2 10 Hz -> LP2 22 kHz, wet-only) -> wet (fx_mixer_wet)
+ *      -> AUX_REVERB (AUReverb2 -> LP2 22 kHz with HP2 default bypassed, wet-only) -> wet
  *
  * The lane and remix filters come from [AutoMixFilterDsp] so the remix pair sits after the
  * repeater and the main pair after the whole remix section, as in the native graph. The remix
@@ -372,13 +373,27 @@ internal class AutoMixEffectDsp {
     private var peakEqState = arrayOf<AutoMixBiquadState>()
     private var auxReverbActive = false
     private var reverb2: AutoMixReverb2? = null
-    // AUX_REVERB wet-only return stage (TahoeDsp27 L528-537): AppleReverb2 output (already mixed
-    // by wetPercent) -> HP2 10 Hz -> LP2 22 kHz -> caller's wetGain; no wet recovery, no dry add.
+    // AUX_REVERB wet-only return stage (TahoeDsp27 L591-620, G8): AppleReverb2 output -> optional
+    // HP2 (default 10 Hz bypassed) -> LP2 22 kHz (gated < sr*0.4995) -> caller's wetGain.
     private var auxStage: AutoMixSmartReverbReturn? = null
     private var auxSample: AutoMixSmartReverbSample? = null
     private var reverbPrepared = false
     private var reverbSecondsApplied = Float.NaN
     private var lfoSyncPositive = false
+    // G6 Remix FreezeReverb external 1st-order 250 Hz high-pass (rxReverbEq) and 10 ms mix smoother.
+    private var remixRevHpfB0 = 0.0
+    private var remixRevHpfB1 = 0.0
+    private var remixRevHpfA1 = 0.0
+    private var remixRevHpfX1L = 0.0
+    private var remixRevHpfY1L = 0.0
+    private var remixRevHpfX1R = 0.0
+    private var remixRevHpfY1R = 0.0
+    internal var rxRevMixSmoothed: Float = 0f
+        private set
+    internal var fxFadeAlpha: Float = 0f
+        private set
+    // False only while a scheduled lane is outside its DSP window (frozen filters).
+    private var laneFiltersEnabled = true
 
     /** Diagnostics: current REMIX_FX reverb ring lengths in frames (null before first use). */
     internal val remixReverbRingFrames: IntArray? get() = reverb2?.ringFrames
@@ -439,6 +454,10 @@ internal class AutoMixEffectDsp {
         reverbPrepared = false
         reverbSecondsApplied = Float.NaN
         lfoSyncPositive = false
+        configureRemixReverbHighPass()
+        rxRevMixSmoothed = 0f
+        fxFadeAlpha = (1.0 - exp(-1.0 / maxOf(1.0, sampleRate * 0.010))).toFloat()
+        laneFiltersEnabled = true
         apply(settings)
     }
 
@@ -524,14 +543,15 @@ internal class AutoMixEffectDsp {
             AutoMixBiquadCoefficients.PASSTHROUGH
         }
         peakEqActive = peakEq != AutoMixBiquadCoefficients.PASSTHROUGH
-        // Target TahoeDsp27 L334/L528-537: whenever the wet branch is open it ALWAYS runs the
+        // Target TahoeDsp27 L334/L587-620: whenever the wet branch is open it ALWAYS runs the
         // AUX AppleReverb2 (at wetPercent 0 that is a passthrough of the send/delay signal) and
-        // ALWAYS applies HP2 10 Hz / LP2 22 kHz before fx_mixer_wet. So this must not be gated by
-        // auxReverbDryWet: styles with AUX_DELAY only (or a wet=0 tick) still get the wet-branch
-        // filter, and an AUX_REVERB at wet=0 still feeds/filters the wet signal.
+        // applies active HP2 / LP2 before fx_mixer_wet (G8: default HP2 10 Hz bypassed; LP2 22 kHz
+        // active below sr*0.4995). So this must not be gated by auxReverbDryWet: styles with
+        // AUX_DELAY only (or a wet=0 tick) still get the wet-branch filter, and an AUX_REVERB at
+        // wet=0 still feeds/filters the wet signal.
         // Direct AutoMixEffectSettings callers that do not set wetBranchEnabled keep the old
         // auxReverbDryWet gate; production lanes set the flag from hasWetBranch so AUX_DELAY-only
-        // styles and wet=0 AUX_REVERB ticks still run the HP2/LP2 wet branch.
+        // styles and wet=0 AUX_REVERB ticks still run the wet branch.
         auxReverbActive = newSettings.wetBranchEnabled ||
             (newSettings.wetGain > BYPASS_EPSILON && newSettings.auxReverbDryWet > BYPASS_EPSILON)
         auxSample = if (auxReverbActive) buildAuxSample(newSettings) else null
@@ -546,10 +566,62 @@ internal class AutoMixEffectDsp {
         filters.apply(newSettings)
     }
 
-    /** Resets the biquad delay memories for a new filter schedule (fresh target DSP27 state). */
-    fun resetFilterStates() {
-        filters.resetStates()
+    /**
+     * Unconditional per-subblock filter update so Filter A/B's 50 ms cutoff smoother advances
+     * even on sub-blocks whose target settings are unchanged.
+     */
+    fun configureFiltersForSubBlock(newSettings: AutoMixFilterSettings, chunkFrames: Int = 64) {
+        filters.configureForSubBlock(newSettings, chunkFrames)
     }
+
+    /**
+     * Enables/disables lane filter processing for scheduled DSP window overlap (F3.4). When
+     * disabled, processMain/processRemix are skipped entirely so filter and smoother states
+     * freeze in place and output stays neutral until the schedule window overlaps again.
+     */
+    fun setLaneFiltersEnabled(enabled: Boolean) {
+        laneFiltersEnabled = enabled
+    }
+
+    private fun configureRemixReverbHighPass() {
+        val sr = sampleRate.toDouble()
+        if (sr <= 0.0) return
+        val omega = minOf(2.0 * PI * maxOf(10.0, 250.0) / sr, 3.1101767270538954)
+        val k = tan(omega * 0.5)
+        val b0 = 1.0 / (1.0 + k)
+        remixRevHpfB0 = b0
+        remixRevHpfB1 = -b0
+        remixRevHpfA1 = (k - 1.0) / (1.0 + k)
+        resetRemixReverbHighPassState()
+    }
+
+    private fun resetRemixReverbHighPassState() {
+        remixRevHpfX1L = 0.0
+        remixRevHpfY1L = 0.0
+        remixRevHpfX1R = 0.0
+        remixRevHpfY1R = 0.0
+    }
+
+    /** G6 dedicated Remix reverb 1st-order DF1 high-pass (coefficients kept, states per channel). */
+    internal fun processRemixReverbHpf(input: Float, channel: Int): Float {
+        val x = input.toDouble()
+        val y = if (channel == 0) {
+            val out = remixRevHpfB0 * x + remixRevHpfB1 * remixRevHpfX1L - remixRevHpfA1 * remixRevHpfY1L
+            remixRevHpfX1L = x
+            remixRevHpfY1L = out
+            out
+        } else {
+            val out = remixRevHpfB0 * x + remixRevHpfB1 * remixRevHpfX1R - remixRevHpfA1 * remixRevHpfY1R
+            remixRevHpfX1R = x
+            remixRevHpfY1R = out
+            out
+        }
+        return y.toFloat()
+    }
+
+    /** Diagnostics/tests: (b0, b1, a1) of the Remix reverb 250 Hz first-order high-pass. */
+    internal fun remixReverbHpfCoefficients(): DoubleArray =
+        doubleArrayOf(remixRevHpfB0, remixRevHpfB1, remixRevHpfA1)
 
     /**
      * Prepares the REMIX_FX reverb on first use and re-derives its decay when the style's
@@ -586,14 +658,13 @@ internal class AutoMixEffectDsp {
     }
 
     /**
-     * The AUX_REVERB branch is a wet-only path (TahoeDsp27 L528-537): AppleReverb2 at this
-     * sample (its output already mixes send and wet by wetPercent), then HP2 10 Hz -> LP2 22 kHz,
-     * then the caller's wetGain. Unlike the Smart return (smart_reverb_return.c), it has NO wet
-     * recovery and NO extra dry add - the main dry path is only added in [processFrame].
-     * The sample is rebuilt in [apply] whenever the settings change (per block, as the controller
-     * publishes the lane automations), so the render path allocates nothing and the aux reverb
-     * sees the latest min/max/randomize/decay/wet/gain. At wetPercent 0 the target still runs the
-     * wet branch: AppleReverb2 passes its send/delay input through and HP2/LP2 filter it.
+     * The AUX_REVERB branch is a wet-only path (TahoeDsp27 L591-620, G8): AppleReverb2 at this
+     * sample (its output already mixes send and wet by wetPercent), then active HP2 (default
+     * 10 Hz bypassed) / LP2 22 kHz (when < sr*0.4995), then the caller's wetGain. Unlike the Smart
+     * return (smart_reverb_return.c), it has NO wet recovery and NO extra dry add - the main dry
+     * path is only added in [processFrame]. The sample is rebuilt in [apply] whenever the
+     * settings change, so the render path allocates nothing. At wetPercent 0 the target still
+     * runs the wet branch: AppleReverb2 passes its send/delay input through and LP2 filters it.
      *
      * TahoeDsp27 L358-368 clamps every block: minDelay 0.0001..1 (default .008), maxDelay
      * min+.001..1 (default .05), randomize = fx_reverb_randomize_reflections >= 0.5 with the
@@ -634,6 +705,9 @@ internal class AutoMixEffectDsp {
         gater.flush()
         repeater.flush()
         filters.flush()
+        resetRemixReverbHighPassState()
+        rxRevMixSmoothed = 0f
+        laneFiltersEnabled = true
         tapeDelayBuffer.fill(0f)
         tapeDelayLowPassState.fill(0f)
         tapeDelayWriteCursor = 0
@@ -677,7 +751,7 @@ internal class AutoMixEffectDsp {
         for (channel in 0 until channels) {
             var value = inputs[channel] * active.inputGain
             value = repeater.process(value, channel)
-            value = filters.processRemix(value, channel)
+            if (laneFiltersEnabled) value = filters.processRemix(value, channel)
             value = gater.process(value, channel)
             if (flangerActive) value = flanger.process(value, channel, flangerPhase)
             frameValues[channel] = value
@@ -708,25 +782,33 @@ internal class AutoMixEffectDsp {
             tapeDelayWriteCursor += 1
             if (tapeDelayWriteCursor >= maxTapeDelaySamples) tapeDelayWriteCursor = 0
         }
-        // 2. REMIX_FX reverb (AppleReverb2, setParams(time, time*0.7, 100, 0)). remixfx_reverb
-        //    runs whenever rxRevOn: send = rxRevSend (clamped 0..1), then
-        //    out = l * rxRevDry + reverb.out * rxRevWet (TahoeDsp27 L487-490), even at send = 0.
+        // 2. REMIX_FX FreezeReverb (G6, TahoeDsp27 beta44 L561-569): while rxRevOn, smooth the
+        //    activation mix with fxFadeAlpha, render reverb on l*rxRevSend, pass the wet output
+        //    through the 250 Hz first-order HPF and add revL * (rxRevWet * rxRevMixSmoothed).
+        //    Off branch (upstream quirk kept verbatim): leave frame values untouched (no wet
+        //    added, no rxRevDry multiply) and only decrement rxRevMixSmoothed linearly by alpha.
         if (reverbActive) {
+            rxRevMixSmoothed += (1f - rxRevMixSmoothed) * fxFadeAlpha
             val reverb = reverb2
             val send = active.reverbSend.coerceIn(0f, 1f)
             val dry = active.reverbDry.coerceIn(0f, 1f)
             val wet = active.reverbWet.coerceIn(0f, 1f)
+            val wetMix = wet * rxRevMixSmoothed
             if (reverb != null) {
                 val leftValue = frameValues[0] * send
                 val rightValue = (if (channels >= 2) frameValues[1] else frameValues[0]) * send
                 reverb.renderFrame(leftValue, rightValue, reverbOutputs, reverbScratch)
+                val revL = processRemixReverbHpf(reverbOutputs[0], 0)
+                val revR = if (channels >= 2) processRemixReverbHpf(reverbOutputs[1], 1) else revL
                 for (channel in 0 until channels) {
-                    val reverbOut = reverbOutputs[if (channel == 0) 0 else if (channel == 1) 1 else 0]
-                    frameValues[channel] = frameValues[channel] * dry + reverbOut * wet
+                    val revOut = if (channel == 0) revL else if (channel == 1) revR else revL
+                    frameValues[channel] = frameValues[channel] * dry + revOut * wetMix
                 }
             } else {
                 for (channel in 0 until channels) frameValues[channel] *= dry
             }
+        } else if (rxRevMixSmoothed > 0f) {
+            rxRevMixSmoothed = maxOf(0f, rxRevMixSmoothed - fxFadeAlpha)
         }
         // 2a. AUFilter peak EQ (Fcg1/Fcf1/Fbw1), ahead of the main HP/LP (TahoeDsp27 L495-498).
         if (peakEqActive) {
@@ -736,8 +818,10 @@ internal class AutoMixEffectDsp {
         }
         // 2b. Main lane filters (AUHP1 -> AULP1) after the whole remix section, in front of the
         //     dry/send split (TahoeDsp27.processSubBlock L494-510).
-        for (channel in 0 until channels) {
-            frameValues[channel] = filters.processMain(frameValues[channel], channel)
+        if (laneFiltersEnabled) {
+            for (channel in 0 until channels) {
+                frameValues[channel] = filters.processMain(frameValues[channel], channel)
+            }
         }
         // 3. dry, and the send/delay path when the wet path is open
         for (channel in 0 until channels) {
@@ -765,21 +849,22 @@ internal class AutoMixEffectDsp {
             val filtered = lowPassState[channel] + lowPassCoefficient * (delayed - lowPassState[channel])
             lowPassState[channel] = filtered
             val send = value * active.sendGain
+            // LP damping only in feedback; wet uses raw tap (TahoeDsp27 D7-06 / G7).
             buffer[base + writeCursor] = clampAudio(send + filtered * delayFeedback)
-            frameDelayedMix[channel] = send * (1f - active.delayDryWet) + filtered * active.delayDryWet
+            frameDelayedMix[channel] = send * (1f - active.delayDryWet) + delayed * active.delayDryWet
         }
         writeCursor += 1
         if (writeCursor >= maxDelaySamples) writeCursor = 0
-        // 4. AUX_REVERB in the wet branch, then the wet gain. TahoeDsp27 L528-537 is wet-only:
-        //    AUReverb2 output (it already mixes send/wet by wetPercent) -> HP2 -> LP2 -> wetGain;
-        //    no wet recovery and no added dry (the dry path is frameDry above).
+        // 4. AUX_REVERB in the wet branch, then the wet gain. TahoeDsp27 L607-622 is wet-only:
+        //    AUReverb2 output -> active HP2 (default 10 Hz bypassed) -> LP2 (22 kHz < sr*0.4995)
+        //    -> wetGain; no wet recovery and no added dry (the dry path is frameDry above).
         if (auxReverbActive) {
             val stage = auxStage
             val sample = auxSample
             if (stage != null && sample != null) {
                 val leftMix = frameDelayedMix[0]
                 val rightMix = if (channels >= 2) frameDelayedMix[1] else frameDelayedMix[0]
-                // AUX wet-only return: AppleReverb2 output -> HP2 -> LP2 (no recovery/dry add).
+                // AUX wet-only return: AppleReverb2 output -> LP2 (HP2 default bypassed), no dry add.
                 stage.processAuxFrame(sample, leftMix, rightMix, auxReverbOutputs)
                 for (channel in 0 until channels) {
                     val wet = auxReverbOutputs[if (channel == 0) 0 else if (channel == 1) 1 else 0]
@@ -1099,9 +1184,18 @@ class AutoMixEffectProcessor(
             val songMidMs = contentPositionMs(processedBefore + chunkFrames / 2.0)
             val songEndMs = contentPositionMs(processedBefore + chunkFrames.toDouble())
             val refMs = songMidMs ?: songStartMs ?: 0.0
-            val windowStartMs = (schedule.startMs - DSP27_PREROLL_MS).toDouble()
-            val windowEndMs = (schedule.endMs + DSP27_TAIL_MS).toDouble()
-            if (refMs >= windowStartMs && refMs <= windowEndMs) {
+            val blockStartMs = songStartMs ?: refMs
+            val blockEndMs = songEndMs ?: refMs
+            // F3.4 Core27 beta44 strict DSP window overlap: [blockStart, blockEnd] must overlap
+            // [startMs, endMs] (no -150 ms / +5 s margins). Core26 keeps its legacy window.
+            val inWindow = if (schedule.gainRampPerFrame) {
+                refMs >= (schedule.startMs - DSP27_PREROLL_MS).toDouble() &&
+                    refMs <= (schedule.endMs + DSP27_TAIL_MS).toDouble()
+            } else {
+                blockEndMs >= schedule.startMs.toDouble() && blockStartMs <= schedule.endMs.toDouble()
+            }
+            dsp.setLaneFiltersEnabled(inWindow)
+            if (inWindow) {
                 val filterSongMs = if (schedule.gainRampPerFrame) (songStartMs ?: refMs) else refMs
                 val filterSongSec = filterSongMs / 1_000.0
                 val settings = if (schedule.ramps.isNotEmpty()) {
@@ -1113,17 +1207,16 @@ class AutoMixEffectProcessor(
                         ?: AutoMixFilterSettings()
                 }
                 val scheduleChanged = schedule != appliedSchedule
-                applyScheduledFilters(schedule, settings)
+                applyScheduledFilters(schedule, settings, chunkFrames)
                 if (schedule.outGainInDsp && schedule.ramps.isNotEmpty()) {
                     if (schedule.gainRampPerFrame) {
                         val startGain = evalOutGain(schedule.ramps, (songStartMs ?: refMs) / 1_000.0)
                         val endGain = evalOutGain(schedule.ramps, (songEndMs ?: refMs) / 1_000.0)
                         if (scheduleChanged || !outGainInitialized) {
-                            // TahoeLaneDsp seeds currentGain from the timeline only at the start
-                            // of a stream; an outgoing lane armed mid-stream ramps from its
-                            // current gain (normally 1) to the end key instead of stepping to the
-                            // start key. The incoming pre-buffer starts at frame 0 -> start key.
-                            if (processedBefore == 0L) currentOutGain = startGain
+                            // D7 gainSeeded (TahoeLaneDsp L206-213): seed from the timeline's
+                            // current-position gain whenever a new timeline/lane is armed or
+                            // first (re)entered, even at a non-zero stream position.
+                            currentOutGain = startGain
                             outGainInitialized = true
                         }
                         targetOutGain = endGain
@@ -1142,12 +1235,14 @@ class AutoMixEffectProcessor(
                     outGainInitialized = true
                 }
             } else {
-                // Outside [start - 0.15 s, end + 5 s] the target recipe is not applied.
+                // Outside the active window: unity gain and bypassed filters. Lane filter
+                // memories are frozen (laneFiltersEnabled=false), not wiped, so brief exits do
+                // not reset biquad states on re-entry.
                 currentOutGain = 1f
                 targetOutGain = 1f
                 rampOutGainFrames = 0
                 outGainInitialized = false
-                applyScheduledFilters(schedule, AutoMixFilterSettings())
+                applyScheduledFilters(schedule, AutoMixFilterSettings(), chunkFrames)
             }
             return
         }
@@ -1182,30 +1277,26 @@ class AutoMixEffectProcessor(
             targetOutGain = 1f
             rampOutGainFrames = 0
         }
-        val filters = filterState?.snapshot()
-        if (filters != appliedFilters) {
-            appliedFilters = filters
-            // A missing filter state keeps all four filters on their bypass defaults.
-            dsp.applyFilters(filters ?: AutoMixFilterSettings())
-        }
+        dsp.setLaneFiltersEnabled(true)
+        val filters = filterState?.snapshot() ?: AutoMixFilterSettings()
+        appliedFilters = filters
+        // Advance Filter A/B cutoff smoothing on every 64-frame sub-block, even if unchanged.
+        dsp.configureFiltersForSubBlock(filters, chunkFrames)
     }
 
     private fun applyScheduledFilters(
         schedule: AutoMixFilterSchedule,
         settings: AutoMixFilterSettings,
+        chunkFrames: Int,
     ) {
         if (schedule != appliedSchedule) {
             appliedSchedule = schedule
-            scheduledFilterSettings = null
             appliedFilters = null
             outGainInitialized = false
-            // A new target transition starts from a fresh DSP stage, so its biquad memories start clean.
-            dsp.resetFilterStates()
         }
-        if (settings != scheduledFilterSettings) {
-            scheduledFilterSettings = settings
-            dsp.applyFilters(settings)
-        }
+        scheduledFilterSettings = settings
+        // Unconditional per-subblock configure advances G1 cutoff smoothing on equal settings.
+        dsp.configureFiltersForSubBlock(settings, chunkFrames)
     }
 
     private fun evalOutGain(ramps: List<ResolvedRamp>, songSec: Double): Float =
@@ -1229,7 +1320,7 @@ class AutoMixEffectProcessor(
     private companion object {
         /** TahoeDsp27.SUBBLOCK_FRAMES. */
         const val SUBBLOCK_FRAMES = 64
-        /** TahoeAudioProcessor: DSP27 runs while song is in [start - 0.15 s, end + 5 s]. */
+        /** Legacy window margins retained for the Core26 (gainRampPerFrame) branch only. */
         const val DSP27_PREROLL_MS = 150L
         const val DSP27_TAIL_MS = 5_000L
         /** Cancel recovery ramp: smooth a baked out_gain back to unity instead of stepping. */

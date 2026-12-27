@@ -13,38 +13,38 @@ import kotlin.math.ln
 /**
  * Target-style schedule admission for the 26B131 beat-matched planner.
  *
- * This is the Kotlin counterpart of the admission half of
- * `TahoePlanner27.scheduleRecipe` (stage2/android/src/TahoePlanner27.java:419-451):
+ * Kotlin port of `TahoePlanner27.scheduleRecipe` (stage2/android/src/TahoePlanner27.java:521-553)
+ * and `TahoeStepSchedule.alignedBeatSchedule27` (TahoeStepSchedule.java:188-337):
  *
- *   1. numeric gate over the candidate downbeat song times
- *      (`TahoeStepSchedule.downbeatSongTimes`): relationship range, positive outgoing
- *      bars, scaled incoming / outgoing ratio, scaled incoming <= outgoing and (beta34
- *      delta) scaled incoming == outgoing for non-HipHop/Pop families;
- *   2. resolve both lanes' style ramps (`TahoeStyleCatalog27.resolveLaneRamps`) and
- *      require the `TIME_STRETCHING` / `ts_rate` endpoints 1->2 (outgoing) and
- *      2->1 (incoming) on the linear curve with matching normalized ramp windows;
- *   3. run `TahoeStepSchedule.alignedBeatSchedule27` far enough to know whether the
- *      shared stepped schedule can be built (rate ramp clock, downbeat anchors,
- *      0.2 s step grid, step count / capacity and positive per-step rates).
+ *   1. numeric gate on the full flex-event beat span (`out.lastBeat - out.firstBeat`):
+ *      relationship in 0..2, beat spans > 0, `scaleRatio = mult * inBeats / outBeats` finite and in
+ *      `(0, 1 + 1e-9]`, and `abs(scaleRatio - 1) <= 1e-9` for non-HipHop/Pop families other than
+ *      style 8 (style 8 and HipHop/Pop are exempt from the equality rule). Pop additionally checks
+ *      `outBars == recipeBars` when a positive `recipeBars` is supplied. The candidate-loop bar ratio
+ *      (`scaledInBars / outBars >= 0.75` for HipHop/Pop) lives in [numericAdmits] / planner bar gates;
+ *   2. resolve both lanes' style ramps (`LaneExpander.resolveRamps` with C27-17 region clamping)
+ *      using ONE shared outgoing-derived bpm and delayBeat, and require `TIME_STRETCHING` /
+ *      `ts_rate` linear endpoints either unity 1->1 / 1->1 or standard 1->2 / 2->1 on normalized
+ *      windows matching within 1e-6;
+ *   3. build separate outgoing/incoming BeatRatePlan clocks, right-align the shorter incoming
+ *      region at `inTransitionStart = max(0, outDuration - inDuration)` (<=1e-9 snapped to 0),
+ *      and generate each lane's exact 0.2 s step grid via [StepSchedule.boundaries] with no epsilon.
  *
  * Data provenance: the catalog is loaded from
  * `app/src/main/assets/automix/TransitionStyles.json`, which is byte-identical to the
- * target `stage2/android/resources/transition_styles_27.json` (293033 bytes, sha256
- * 4f3ec26017d936294b88cd03144fe903ecd34bdca5847c28d8375affeaa46d83). The beat-matched
- * styles therefore already carry the target `ts_rate` ramps; no ramp table is invented
- * or duplicated here.
+ * target `stage2/android/resources/transition_styles_27.json`.
  *
- * Deliberate soft edge: when the catalog has no definition for a style (for example
- * `StyleCatalog.EMPTY` in unit fixtures) or the candidate cannot be mapped back to
- * full event ordinals, the ramp/schedule part is *not decidable* from the data at
- * hand. In that case [scheduleRecipe] returns [ScheduleAdmissionOutcome.UNDECIDED],
- * which the planner treats like the old numeric-only admission. A style definition
- * that is present but has no compatible ramp is a real target rejection.
+ * Deliberate local soft edge: when the catalog has no definition for a style (for example
+ * `StyleCatalog.EMPTY` in unit fixtures) or the candidate cannot be mapped to full event
+ * ordinals, [scheduleRecipe] returns [Outcome.UNDECIDED] after the numeric gate so the planner
+ * keeps its numeric-only admission. A style definition that is present but has no compatible
+ * ramp or schedule is a real target rejection ([Outcome.REJECTED]).
  */
 object ScheduleAdmission {
     private const val DEFAULT_STEP_SECONDS = 0.2
     private const val SCHEDULE_CAPACITY = 1024
     private const val EPSILON = 1e-9
+    private const val WINDOW_EPSILON = 1e-6
 
     /** Why a schedule admission stopped; usable as planner/test evidence. */
     enum class Failure {
@@ -75,11 +75,15 @@ object ScheduleAdmission {
         val eventOrdinals: List<Long>
     ) {
         /**
-         * Target `Candidate.lastBeat() - Candidate.firstBeat()`: full event ordinal span
-         * between the candidate's first and last downbeats. Null when the candidate's
-         * downbeat indices are outside this view.
+         * Target `Candidate.lastBeat() - Candidate.firstBeat()`: exact full flex-event ordinal
+         * span when [Candidate.firstBeat]/[Candidate.lastBeat] are present (even off a downbeat);
+         * otherwise falls back to the downbeat-indexed [eventOrdinals] diff. Null when neither
+         * is available for this view.
          */
         fun beatSpan(candidate: Candidate): Long? {
+            if (candidate.firstBeat >= 0 && candidate.lastBeat >= candidate.firstBeat) {
+                return (candidate.lastBeat - candidate.firstBeat).toLong()
+            }
             val first = eventOrdinals.getOrNull(candidate.firstIndex) ?: return null
             val last = eventOrdinals.getOrNull(candidate.lastIndex) ?: return null
             return last - first
@@ -145,47 +149,69 @@ object ScheduleAdmission {
     }
 
     /**
-     * TahoePlanner27.scheduleRecipe's numeric admission plus the beta34 equality delta:
-     * non-HipHop/Pop families require scaledInBars == outBars; HipHop/Pop only require
-     * scaledInBars <= outBars and scaledInBars / outBars >= 1e-4.
+     * Bar-domain numeric admission aligned with TahoePlanner27's beat scaleRatio rules and
+     * candidate bar-ratio gate:
+     *  - relationshipIndex in 0..2 and outgoingBars > 0;
+     *  - scaleRatio = mult * incomingBars / outgoingBars finite in (0, 1 + 1e-9];
+     *  - non-HipHop/Pop families other than styleId 8 require abs(scaleRatio - 1) <= 1e-9;
+     *  - HipHop/Pop require scaledInBars / outgoingBars >= 0.75 (scoreStyle27 lines 639/665),
+     *    and Pop additionally requires outgoingBars == recipeBars when recipeBars > 0.
      */
     fun numericAdmits(
         family: StrategyFamily,
         outgoingBars: Int,
         incomingBars: Int,
-        relationshipIndex: Int
+        relationshipIndex: Int,
+        styleId: Int = -1,
+        recipeBars: Int = 0
     ): Boolean {
-        if (relationshipIndex !in 0..2) return false
-        val scaledInBars = scaledIncomingBars(incomingBars, relationshipIndex)
-        if (outgoingBars <= 0) return false
-        if (scaledInBars.toDouble() / outgoingBars < 1e-4) return false
-        if (scaledInBars > outgoingBars) return false
+        if (relationshipIndex !in 0..2 || outgoingBars <= 0 || incomingBars <= 0) return false
+        val mult = when (relationshipIndex) {
+            0 -> 0.5
+            2 -> 2.0
+            else -> 1.0
+        }
+        val scaleRatio = mult * incomingBars.toDouble() / outgoingBars.toDouble()
+        if (!scaleRatio.isFinite() || scaleRatio <= 0.0 || scaleRatio > 1.0 + EPSILON) return false
         val looseFamily = family == StrategyFamily.BEAT_MATCHED_HIPHOP ||
             family == StrategyFamily.BEAT_MATCHED_POP
-        return looseFamily || scaledInBars == outgoingBars
+        if (!looseFamily && styleId != 8 && abs(scaleRatio - 1.0) > EPSILON) return false
+        if (looseFamily) {
+            val scaledInBars = scaledIncomingBars(incomingBars, relationshipIndex)
+            if (scaledInBars <= 0 || scaledInBars.toDouble() / outgoingBars < 0.75) return false
+            if (family == StrategyFamily.BEAT_MATCHED_POP && recipeBars > 0 && outgoingBars != recipeBars) {
+                return false
+            }
+        }
+        return true
     }
 
     /**
      * TahoePlanner27.resolveLane: region tempo rounded to a half BPM, then the
      * half-tempo delay-beat rule above 120 BPM, then
      * TahoeStyleCatalog27.resolveLaneRamps (LaneExpander.resolveRamps).
+     * When [bpmOverride] / [delayBeatOverride] are supplied (scheduleRecipe shares the outgoing
+     * tempo across both lanes), they take precedence over the per-lane computation.
      */
     fun resolveLaneRamps(
         style: StyleDef,
         outgoing: Boolean,
         regionStartSec: Double,
         regionEndSec: Double,
-        beatSpan: Long
+        beatSpan: Long,
+        bpmOverride: Double? = null,
+        delayBeatOverride: Double? = null
     ): List<ResolvedRamp> {
-        val beatCount = beatSpan.toDouble()
-        val bpm = Math.rint(120.0 * beatCount / (regionEndSec - regionStartSec)) * 0.5
-        val delayBeat = 60.0 / (if (bpm > 120.0) bpm * 0.5 else bpm)
+        val computedBpm = Math.rint(120.0 * beatSpan.toDouble() / (regionEndSec - regionStartSec)) * 0.5
+        val bpm = bpmOverride ?: computedBpm
+        val delayBeat = delayBeatOverride ?: (60.0 / (if (bpm > 120.0) bpm * 0.5 else bpm))
         return LaneExpander.resolveRamps(style, outgoing, regionStartSec, regionEndSec, bpm, delayBeat)
     }
 
     /**
      * TahoeStepSchedule.alignedBeatSchedule27, or null when the target would fail to
-     * build the shared schedule.
+     * build the shared schedule. [relationshipIndex] defaults to the index derived from
+     * [Candidate.relationship] on [incoming] so existing callers compile unchanged.
      */
     fun alignedBeatSchedule27(
         outgoing: Candidate,
@@ -195,16 +221,23 @@ object ScheduleAdmission {
         outgoingDownbeats: List<Double>,
         incomingDownbeats: List<Double>,
         outgoingPrevious: PlaybackEndState? = null,
-        incomingPrevious: PlaybackEndState? = null
+        incomingPrevious: PlaybackEndState? = null,
+        relationshipIndex: Int = when {
+            incoming.relationship < 1.0 -> 0
+            incoming.relationship > 1.0 -> 2
+            else -> 1
+        },
+        @Suppress("UNUSED_PARAMETER") maxIncomingCap: Double = 60.0
     ): AlignedSchedule? = aligned(
         outgoing, incoming, outgoingRamps, incomingRamps,
-        outgoingDownbeats, incomingDownbeats, outgoingPrevious, incomingPrevious
+        outgoingDownbeats, incomingDownbeats, outgoingPrevious, incomingPrevious,
+        relationshipIndex, candidateBeatCount(outgoing), candidateBeatCount(incoming)
     ).schedule
 
     /**
      * Full target admission for one candidate pair. Mirrors
-     * TahoePlanner27.scheduleRecipe: numeric gate, lane ramp resolution, ramp
-     * compatibility, then aligned schedule construction.
+     * TahoePlanner27.scheduleRecipe: numeric gate on beat spans, shared outgoing-bpm
+     * lane ramp resolution, ramp compatibility, then aligned schedule construction.
      */
     fun scheduleRecipe(
         family: StrategyFamily,
@@ -215,57 +248,80 @@ object ScheduleAdmission {
         outgoingSong: SongView,
         incomingSong: SongView,
         outgoingPrevious: PlaybackEndState? = null,
-        incomingPrevious: PlaybackEndState? = null
+        incomingPrevious: PlaybackEndState? = null,
+        recipeBars: Int = 0,
+        @Suppress("UNUSED_PARAMETER") maxIncomingCap: Double = 60.0
     ): Result {
         val outgoingDownbeats = downbeatSongTimes(outgoing, outgoingSong.downbeatTimes)
         val incomingDownbeats = downbeatSongTimes(incoming, incomingSong.downbeatTimes)
-        val outgoingBars = outgoingDownbeats.size - 1
-        val incomingBars = incomingDownbeats.size - 1
-        val scaledInBars = scaledIncomingBars(incomingBars, relationshipIndex)
-        val numericOk = relationshipIndex in 0..2 &&
-            numericAdmits(family, outgoingBars, incomingBars, relationshipIndex)
+        val outgoingBars = if (outgoing.firstNonShort >= 0 && outgoing.lastNonShort >= outgoing.firstNonShort) {
+            outgoing.lastNonShort - outgoing.firstNonShort
+        } else {
+            (outgoingDownbeats.size - 1).coerceAtLeast(0)
+        }
+        val incomingBars = if (incoming.firstNonShort >= 0 && incoming.lastNonShort >= incoming.firstNonShort) {
+            incoming.lastNonShort - incoming.firstNonShort
+        } else {
+            (incomingDownbeats.size - 1).coerceAtLeast(0)
+        }
+        val scaledInBars = if (relationshipIndex in 0..2) {
+            scaledIncomingBars(incomingBars, relationshipIndex)
+        } else {
+            0
+        }
+        fun numericResult(outcome: Outcome, failure: Failure) = Result(
+            outcome = outcome,
+            failure = failure,
+            outgoingBars = outgoingBars,
+            incomingBars = incomingBars,
+            scaledIncomingBars = scaledInBars
+        )
+
+        if (relationshipIndex !in 0..2) {
+            return numericResult(Outcome.REJECTED, Failure.NUMERIC_BARS)
+        }
+        val outBeats = outgoingSong.beatSpan(outgoing)
+        val inBeats = incomingSong.beatSpan(incoming)
+        if (outBeats == null || inBeats == null) {
+            return numericResult(Outcome.UNDECIDED, Failure.EVENT_SPAN_MISSING)
+        }
+        val mult = when (relationshipIndex) {
+            0 -> 0.5
+            2 -> 2.0
+            else -> 1.0
+        }
+        val scaleRatio = mult * inBeats.toDouble() / outBeats.toDouble()
+        val looseFamily = family == StrategyFamily.BEAT_MATCHED_HIPHOP ||
+            family == StrategyFamily.BEAT_MATCHED_POP
+        val numericOk = outBeats > 0L && inBeats > 0L &&
+            scaleRatio.isFinite() && scaleRatio > 0.0 && scaleRatio <= 1.0 + EPSILON &&
+            (looseFamily || style?.id == 8 || abs(scaleRatio - 1.0) <= EPSILON) &&
+            !(family == StrategyFamily.BEAT_MATCHED_POP && recipeBars > 0 && outgoingBars != recipeBars)
         if (!numericOk) {
-            return Result(
-                outcome = Outcome.REJECTED,
-                failure = Failure.NUMERIC_BARS,
-                outgoingBars = outgoingBars,
-                incomingBars = incomingBars,
-                scaledIncomingBars = scaledInBars
-            )
+            return numericResult(Outcome.REJECTED, Failure.NUMERIC_BARS)
         }
-        // TahoePlanner27.scheduleRecipe returns null for a missing style. We treat a
-        // missing catalog definition as missing input instead, because the app's
-        // synthetic StyleCatalog.EMPTY fixtures have no ramp data at all; keeping the
-        // numeric-only result preserves the previous planner behaviour there.
+        // Local soft edge: StyleCatalog.EMPTY fixtures keep numeric-only admission.
         if (style == null) {
-            return Result(
-                outcome = Outcome.UNDECIDED,
-                failure = Failure.STYLE_DATA_MISSING,
-                outgoingBars = outgoingBars,
-                incomingBars = incomingBars,
-                scaledIncomingBars = scaledInBars
-            )
+            return numericResult(Outcome.UNDECIDED, Failure.STYLE_DATA_MISSING)
         }
-        val outgoingSpan = outgoingSong.beatSpan(outgoing)
-        val incomingSpan = incomingSong.beatSpan(incoming)
-        if (outgoingSpan == null || incomingSpan == null) {
-            return Result(
-                outcome = Outcome.UNDECIDED,
-                failure = Failure.EVENT_SPAN_MISSING,
-                outgoingBars = outgoingBars,
-                incomingBars = incomingBars,
-                scaledIncomingBars = scaledInBars
-            )
+        val outSpan = outgoing.endSec - outgoing.startSec
+        if (!(outSpan > 0.0) || !outSpan.isFinite()) {
+            return numericResult(Outcome.REJECTED, Failure.INVALID_LANE_SPAN)
         }
+        // 26B131 0x2b5e7d5ac.c:117-120: compute bpm/delayBeat once from OUTGOING for both lanes.
+        val computedBpm = Math.rint(120.0 * outBeats.toDouble() / outSpan) * 0.5
+        val sharedBpm = if (computedBpm.isFinite() && computedBpm > 0.0) computedBpm else 120.0
+        val sharedDelayBeat = 60.0 / (if (sharedBpm > 120.0) sharedBpm * 0.5 else sharedBpm)
         val outgoingRamps = resolveLaneRamps(
-            style, true, outgoing.startSec, outgoing.endSec, outgoingSpan
+            style, true, outgoing.startSec, outgoing.endSec, outBeats, sharedBpm, sharedDelayBeat
         )
         val incomingRamps = resolveLaneRamps(
-            style, false, incoming.startSec, incoming.endSec, incomingSpan
+            style, false, incoming.startSec, incoming.endSec, inBeats, sharedBpm, sharedDelayBeat
         )
         val alignment = aligned(
             outgoing, incoming, outgoingRamps, incomingRamps,
-            outgoingDownbeats, incomingDownbeats, outgoingPrevious, incomingPrevious
+            outgoingDownbeats, incomingDownbeats, outgoingPrevious, incomingPrevious,
+            relationshipIndex, outBeats, inBeats
         )
         val schedule = alignment.schedule
         if (schedule == null) {
@@ -291,6 +347,13 @@ object ScheduleAdmission {
         )
     }
 
+    private fun candidateBeatCount(candidate: Candidate): Long =
+        if (candidate.firstBeat >= 0 && candidate.lastBeat >= candidate.firstBeat) {
+            (candidate.lastBeat - candidate.firstBeat).toLong()
+        } else {
+            (candidate.lastIndex - candidate.firstIndex).toLong() * 4L
+        }
+
     private fun scaledIncomingBars(incomingBars: Int, relationshipIndex: Int): Int = when (relationshipIndex) {
         0 -> incomingBars / 2
         2 -> incomingBars * 2
@@ -299,7 +362,7 @@ object ScheduleAdmission {
 
     private data class AlignResult(val schedule: AlignedSchedule?, val failure: Failure)
 
-    /** Port of TahoeStepSchedule.alignedBeatSchedule27 with an explicit failure reason. */
+    /** Port of TahoeStepSchedule.alignedBeatSchedule27 (lines 188-337) with an explicit failure reason. */
     private fun aligned(
         outgoing: Candidate,
         incoming: Candidate,
@@ -308,7 +371,10 @@ object ScheduleAdmission {
         outgoingDownbeats: List<Double>,
         incomingDownbeats: List<Double>,
         outgoingPrevious: PlaybackEndState?,
-        incomingPrevious: PlaybackEndState?
+        incomingPrevious: PlaybackEndState?,
+        relationshipIndex: Int,
+        outBeats: Long,
+        inBeats: Long
     ): AlignResult {
         val outSpan = outgoing.endSec - outgoing.startSec
         val inSpan = incoming.endSec - incoming.startSec
@@ -317,58 +383,124 @@ object ScheduleAdmission {
         ) {
             return AlignResult(null, Failure.INVALID_LANE_SPAN)
         }
+        if (relationshipIndex !in 0..2 || outBeats <= 0L || inBeats <= 0L) {
+            return AlignResult(null, Failure.NUMERIC_BARS)
+        }
         val outRate = LaneExpander.timeStretchRamp(outgoingRamps)
         val inRate = LaneExpander.timeStretchRamp(incomingRamps)
         if (outRate == null || inRate == null) {
             return AlignResult(null, Failure.MISSING_TIME_STRETCH_RAMP)
         }
-        if (outRate.startValue != 1.0 || outRate.endValue != 2.0 ||
-            inRate.startValue != 2.0 || inRate.endValue != 1.0
-        ) {
-            return AlignResult(null, Failure.RATE_ENDPOINT_MISMATCH)
-        }
         if (outRate.curve != Curve.LINEAR || inRate.curve != Curve.LINEAR) {
             return AlignResult(null, Failure.RATE_CURVE_NOT_LINEAR)
         }
+        val unityRate = outRate.startValue == 1.0 && outRate.endValue == 1.0 &&
+            inRate.startValue == 1.0 && inRate.endValue == 1.0
+        val standardRamp = outRate.startValue == 1.0 && outRate.endValue == 2.0 &&
+            inRate.startValue == 2.0 && inRate.endValue == 1.0
+        if (!unityRate && !standardRamp) {
+            return AlignResult(null, Failure.RATE_ENDPOINT_MISMATCH)
+        }
         val from = outRate.startSec
         val to = outRate.endSec
-        val outExitRate = outSpan / inSpan
+        val inFrom = inRate.startSec
+        val inTo = inRate.endSec
         if (!(from >= outgoing.startSec && to > from && to <= outgoing.endSec) ||
-            abs((from - outgoing.startSec) / outSpan - (inRate.startSec - incoming.startSec) / inSpan) > EPSILON ||
-            abs((to - outgoing.startSec) / outSpan - (inRate.endSec - incoming.startSec) / inSpan) > EPSILON
+            !(inFrom >= incoming.startSec && inTo > inFrom && inTo <= incoming.endSec) ||
+            abs((from - outgoing.startSec) / outSpan - (inFrom - incoming.startSec) / inSpan) > WINDOW_EPSILON ||
+            abs((to - outgoing.startSec) / outSpan - (inTo - incoming.startSec) / inSpan) > WINDOW_EPSILON
         ) {
             return AlignResult(null, Failure.RATE_WINDOW_MISALIGNED)
         }
-        val clock = BeatRatePlan.of(
-            listOf(
-                ScheduleRateRamp(from, to, 1.0, outExitRate),
-                ScheduleRateRamp(to, outgoing.endSec, outExitRate, outExitRate)
+
+        val mult = when (relationshipIndex) {
+            0 -> 0.5
+            2 -> 2.0
+            else -> 1.0
+        }
+        val scaleRatio = mult * inBeats.toDouble() / outBeats.toDouble()
+        if (!(scaleRatio > 0.0) || !scaleRatio.isFinite()) {
+            return AlignResult(null, Failure.NUMERIC_BARS)
+        }
+        val scaledInSpan = inSpan / scaleRatio
+        val outExitRate = if (unityRate) 1.0 else outSpan / scaledInSpan
+        val inStartRate = if (unityRate) 1.0 else scaledInSpan / outSpan
+        if (!(outExitRate > 0.0) || !(inStartRate > 0.0) ||
+            !outExitRate.isFinite() || !inStartRate.isFinite()
+        ) {
+            return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
+        }
+
+        val outClock = if (unityRate) {
+            BeatRatePlan.of(listOf(ScheduleRateRamp(outgoing.startSec, outgoing.endSec, 1.0, 1.0)))
+        } else {
+            BeatRatePlan.of(
+                listOf(
+                    ScheduleRateRamp(from, to, 1.0, outExitRate),
+                    ScheduleRateRamp(to, outgoing.endSec, outExitRate, outExitRate)
+                )
             )
-        )
-        val duration = clock.durationFor(outgoing.startSec, outgoing.endSec)
-        if (!duration.isFinite() || duration < DEFAULT_STEP_SECONDS ||
-            duration / DEFAULT_STEP_SECONDS >= SCHEDULE_CAPACITY.toDouble()
+        }
+        val inClock = if (unityRate) {
+            BeatRatePlan.of(listOf(ScheduleRateRamp(incoming.startSec, incoming.endSec, 1.0, 1.0)))
+        } else {
+            BeatRatePlan.of(
+                listOf(
+                    ScheduleRateRamp(inFrom, inTo, inStartRate, 1.0),
+                    ScheduleRateRamp(inTo, incoming.endSec, 1.0, 1.0)
+                )
+            )
+        }
+
+        val outDuration = outClock.durationFor(outgoing.startSec, outgoing.endSec)
+        val inDuration = inClock.durationFor(incoming.startSec, incoming.endSec)
+        if (!outDuration.isFinite() || !inDuration.isFinite() ||
+            outDuration < DEFAULT_STEP_SECONDS || inDuration < DEFAULT_STEP_SECONDS ||
+            outDuration / DEFAULT_STEP_SECONDS >= SCHEDULE_CAPACITY.toDouble()
         ) {
             return AlignResult(null, Failure.SCHEDULE_DURATION_OUT_OF_RANGE)
         }
+        var inTransitionStart = maxOf(0.0, outDuration - inDuration)
+        if (inTransitionStart <= EPSILON) inTransitionStart = 0.0
 
-        val anchors = TreeSet<Double>()
-        anchors.add(0.0)
-        anchors.add(duration)
+        val outAnchors = TreeSet<Double>()
+        outAnchors.add(0.0)
+        outAnchors.add(outDuration)
+        outAnchors.add(outClock.durationFor(outgoing.startSec, from))
+        outAnchors.add(outClock.durationFor(outgoing.startSec, to))
+        if (inTransitionStart > 0.0) outAnchors.add(inTransitionStart)
         for (time in outgoingDownbeats) {
-            anchors.add(clock.durationFor(outgoing.startSec, time))
-        }
-        for (time in incomingDownbeats) {
-            if (time > incoming.startSec && time < incoming.endSec) {
-                val song = outgoing.startSec + (time - incoming.startSec) * outExitRate
-                anchors.add(clock.durationFor(outgoing.startSec, song))
+            if (time > outgoing.startSec && time < outgoing.endSec) {
+                outAnchors.add(outClock.durationFor(outgoing.startSec, time))
             }
         }
-        val steps = TreeSet<Double>(StepSchedule.boundaries(ArrayList(anchors), DEFAULT_STEP_SECONDS))
-        // A catalog rate endpoint must remain a step boundary even when it lies
-        // within one preferred step of a bar anchor.
-        steps.add(clock.durationFor(outgoing.startSec, from))
-        steps.add(clock.durationFor(outgoing.startSec, to))
+
+        val inAnchors = TreeSet<Double>()
+        inAnchors.add(inTransitionStart)
+        inAnchors.add(outDuration)
+        val inFromT = inTransitionStart + inClock.durationFor(incoming.startSec, inFrom)
+        val inToT = inTransitionStart + inClock.durationFor(incoming.startSec, inTo)
+        inAnchors.add(inFromT)
+        inAnchors.add(inToT)
+        for (time in incomingDownbeats) {
+            if (time > incoming.startSec && time < incoming.endSec) {
+                val t = inTransitionStart + inClock.durationFor(incoming.startSec, time)
+                if (t > inTransitionStart && t < outDuration) {
+                    inAnchors.add(t)
+                    outAnchors.add(t)
+                }
+            }
+        }
+
+        val outStepsGrid = TreeSet<Double>(StepSchedule.boundaries(ArrayList(outAnchors), DEFAULT_STEP_SECONDS))
+        outStepsGrid.add(outClock.durationFor(outgoing.startSec, from))
+        outStepsGrid.add(outClock.durationFor(outgoing.startSec, to))
+        if (inTransitionStart > 0.0) outStepsGrid.add(inTransitionStart)
+
+        val inStepsGrid = TreeSet<Double>(StepSchedule.boundaries(ArrayList(inAnchors), DEFAULT_STEP_SECONDS))
+        inStepsGrid.add(inFromT)
+        inStepsGrid.add(inToT)
+
         val outStretched = stretchedOrigin(outgoing.startSec, outgoingPrevious)
         val inStretched = stretchedOrigin(incoming.startSec, incomingPrevious)
         if (!outStretched.isFinite() || !inStretched.isFinite()) {
@@ -376,56 +508,69 @@ object ScheduleAdmission {
         }
 
         val outgoingSteps = ArrayList<Step>()
-        val incomingSteps = ArrayList<Step>()
-        var previousTime = 0.0
-        var previousOut = outgoing.startSec
-        var previousIn = incoming.startSec
-        for (time in steps) {
-            if (time - previousTime <= EPSILON) continue
-            val songOut = if (time == duration) outgoing.endSec else clock.songAtOutput(outgoing.startSec, time)
-            val songIn = if (time == duration) {
-                incoming.endSec
+        var prevOutTime = 0.0
+        var prevOut = outgoing.startSec
+        for (time in outStepsGrid) {
+            if (time - prevOutTime <= EPSILON) continue
+            val songOut = if (abs(time - outDuration) <= EPSILON) {
+                outgoing.endSec
             } else {
-                incoming.startSec + (songOut - outgoing.startSec) / outExitRate
+                outClock.songAtOutput(outgoing.startSec, time)
             }
-            if (!(songOut > previousOut && songIn > previousIn)) {
-                return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
-            }
+            if (!(songOut > prevOut)) return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
             val outStep = Step(
-                songStart = previousOut,
+                songStart = prevOut,
                 songEnd = songOut,
-                stretchedStart = outStretched + previousTime,
+                stretchedStart = outStretched + prevOutTime,
                 stretchedEnd = outStretched + time,
-                transitionStart = previousTime,
+                transitionStart = prevOutTime,
                 transitionEnd = time
             )
-            val inStep = Step(
-                songStart = previousIn,
-                songEnd = songIn,
-                stretchedStart = inStretched + previousTime,
-                stretchedEnd = inStretched + time,
-                transitionStart = previousTime,
-                transitionEnd = time
-            )
-            if (!(outStep.rate > 0.0 && inStep.rate > 0.0) ||
-                !outStep.rate.isFinite() || !inStep.rate.isFinite()
-            ) {
+            if (!(outStep.rate > 0.0) || !outStep.rate.isFinite()) {
                 return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
             }
             outgoingSteps.add(outStep)
-            incomingSteps.add(inStep)
-            previousTime = time
-            previousOut = songOut
-            previousIn = songIn
+            prevOutTime = time
+            prevOut = songOut
         }
-        if (previousTime != duration || outgoingSteps.size > SCHEDULE_CAPACITY) {
+        if (abs(prevOutTime - outDuration) > EPSILON || outgoingSteps.size > SCHEDULE_CAPACITY) {
+            return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
+        }
+
+        val incomingSteps = ArrayList<Step>()
+        var prevInTime = inTransitionStart
+        var prevIn = incoming.startSec
+        for (time in inStepsGrid) {
+            if (time - prevInTime <= EPSILON) continue
+            val songIn = if (abs(time - outDuration) <= EPSILON) {
+                incoming.endSec
+            } else {
+                inClock.songAtOutput(incoming.startSec, time - inTransitionStart)
+            }
+            if (!(songIn > prevIn)) return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
+            val inStep = Step(
+                songStart = prevIn,
+                songEnd = songIn,
+                stretchedStart = inStretched + (prevInTime - inTransitionStart),
+                stretchedEnd = inStretched + (time - inTransitionStart),
+                transitionStart = prevInTime,
+                transitionEnd = time
+            )
+            if (!(inStep.rate > 0.0) || !inStep.rate.isFinite()) {
+                return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
+            }
+            incomingSteps.add(inStep)
+            prevInTime = time
+            prevIn = songIn
+        }
+        if (abs(prevInTime - outDuration) > EPSILON || incomingSteps.size > SCHEDULE_CAPACITY) {
             return AlignResult(null, Failure.INVALID_STEP_SCHEDULE)
         }
         return AlignResult(
             AlignedSchedule(
                 outgoing = outgoingSteps,
                 incoming = incomingSteps,
-                durationSeconds = duration
+                durationSeconds = outDuration
             ),
             Failure.NONE
         )

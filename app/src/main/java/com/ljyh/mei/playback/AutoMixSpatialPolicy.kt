@@ -7,6 +7,7 @@ import com.ljyh.mei.playback.automix.CupertinoTrack
 import com.ljyh.mei.source.apple.web.AppleSongSpatialInfo
 import dev.amautomix.automix.catalog.StyleCatalog
 import dev.amautomix.automix.planner.PlannerCore
+import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
@@ -14,9 +15,34 @@ import kotlin.math.roundToLong
  * spatial mapping policy. No Android types so the decision rules can be unit-tested on the JVM.
  */
 
-/** Atmos asset check on the actually selected ExoPlayer audio track MIME. */
+/**
+ * Atmos / spatial format check combining selected track MIME, codecs and channelCount (after
+ * Apple's isSpatialAudioFormat, 25G83):
+ * - channelCount > 2 is multichannel spatial regardless of MIME.
+ * - codecs containing "ec+3" (E-AC-3 JOC / Atmos) or "ac-4" (AC-4), or MIME audio/eac3-joc /
+ *   audio/ac4, are spatial even when channelCount has not expanded past 2 yet.
+ * - Plain "audio/eac3" stays conservative TRUE even when codecs is "ec-3" (including 2ch):
+ *   LocalAudioDecoder documents Apple's atmos:768 streams being handed to the extractor as
+ *   audio/eac3 on an ec-3 track, so rejecting 2ch ec-3 here could misclassify real Atmos streams
+ *   and skip spatial mapping.
+ * - Other audio formats (e.g. audio/ac3, audio/mp4a-latm), null and non-audio MIME -> false.
+ */
+internal fun isAtmosSpatialFormat(
+    mimeType: String?,
+    codecs: String? = null,
+    channelCount: Int = 0,
+): Boolean {
+    if (channelCount > 2) return true
+    val lowerCodecs = codecs?.lowercase(Locale.ROOT)
+    if (lowerCodecs != null && (lowerCodecs.contains("ec+3") || lowerCodecs.contains("ac-4"))) return true
+    if (mimeType == "audio/eac3-joc" || mimeType == "audio/ac4") return true
+    if (mimeType == "audio/eac3") return true
+    return false
+}
+
+/** Atmos asset check on the actually selected ExoPlayer audio track MIME (codecs/ch unknown). */
 internal fun isAtmosSpatialMime(mimeType: String?): Boolean =
-    mimeType == "audio/eac3-joc" || mimeType == "audio/eac3"
+    isAtmosSpatialFormat(mimeType, null, 0)
 
 /**
  * Builds a [SpatialTimingInput] even when `spatialOffsets` itself was null: a song can publish
@@ -172,9 +198,16 @@ internal fun planSpatialAwareDecision(
     incomingActualMs: Long,
     allowLegacyTailFallback: Boolean = true,
 ): SpatialPlannedOutcome? {
-    val pairComplexity = spatialComplexityForPair(outgoingPolicy, incomingPolicy)
-    if (pairComplexity == SpatialTransitionComplexity.NO_TRANSITION) return null
+    val rawPairComplexity = spatialComplexityForPair(outgoingPolicy, incomingPolicy)
+    if (rawPairComplexity == SpatialTransitionComplexity.NO_TRANSITION) return null
     val forceCrossfade = outgoingPolicy.forceCrossfadeFallback || incomingPolicy.forceCrossfadeFallback
+    // >2ch PCM passthrough cannot execute TimePitch rate lanes: restrict to fallback tiers
+    // (DeadAir when allowed, else style 1 crossfade; both play at 1.0x with no rate lanes).
+    val pairComplexity = if (!outgoingPolicy.pcmRateStretchSupported || !incomingPolicy.pcmRateStretchSupported) {
+        SpatialTransitionComplexity.FALLBACK_ONLY
+    } else {
+        rawPairComplexity
+    }
     val rawDecision = selectSpatialAwareCupertinoDecision(
         outgoing = outgoing,
         incoming = incoming,
@@ -233,6 +266,80 @@ internal fun planSpatialAwareDecision(
     ) ?: return null
     val mappedFallback = convert(crossfade.plan) ?: return null
     return SpatialPlannedOutcome(crossfade, mappedFallback.plan, outgoingPolicy.isSpatialized, incomingPolicy.isSpatialized)
+}
+
+/**
+ * Pure cache-only re-projection of an already frozen stereo decision when spatial metadata or
+ * selected spatial formats refresh before a transition is armed (local counterpart of And-Mix
+ * reevaluateSpatialOnMetaArrival). When the previous stereo candidate is still admitted under the
+ * refreshed pair policy it is re-mapped directly onto the playback asset timelines (pure stereo
+ * pairs keep the unmodified plan); otherwise it falls back to a full spatial-aware selection.
+ * Returns null on NO_TRANSITION or when no mapped fallback survives validation.
+ */
+internal fun reprojectSpatialDecisionForTiming(
+    outgoing: CupertinoTrack,
+    incoming: CupertinoTrack,
+    catalog: StyleCatalog,
+    core: PlannerCore,
+    currentOutgoingPositionMs: Long?,
+    previousStereoDecision: CupertinoAutoMixDecision,
+    outgoingTiming: SpatialTimingInput?,
+    incomingTiming: SpatialTimingInput?,
+    outgoingIsSpatial: Boolean,
+    incomingIsSpatial: Boolean,
+    outgoingExpectedStereoMs: Long,
+    outgoingActualMs: Long,
+    incomingExpectedStereoMs: Long,
+    incomingActualMs: Long,
+    allowLegacyTailFallback: Boolean = true,
+    outgoingPcmRateStretchSupported: Boolean = true,
+    incomingPcmRateStretchSupported: Boolean = true,
+): SpatialPlannedOutcome? {
+    val outPolicy = spatialSidePolicy(outgoingIsSpatial, outgoingExpectedStereoMs, outgoingTiming)
+        .copy(pcmRateStretchSupported = outgoingPcmRateStretchSupported)
+    val inPolicy = spatialSidePolicy(incomingIsSpatial, incomingExpectedStereoMs, incomingTiming)
+        .copy(pcmRateStretchSupported = incomingPcmRateStretchSupported)
+    val pairComplexity = spatialComplexityForPair(outPolicy, inPolicy)
+    if (pairComplexity == SpatialTransitionComplexity.NO_TRANSITION) return null
+    val forceCrossfade = outPolicy.forceCrossfadeFallback || inPolicy.forceCrossfadeFallback
+    val effectiveComplexity = if (!outPolicy.pcmRateStretchSupported || !inPolicy.pcmRateStretchSupported) {
+        SpatialTransitionComplexity.FALLBACK_ONLY
+    } else {
+        pairComplexity
+    }
+
+    if (spatialCandidateAllowedForPair(spatialCandidateKind(previousStereoDecision.source), effectiveComplexity, forceCrossfade)) {
+        if (!outgoingIsSpatial && !incomingIsSpatial) {
+            return SpatialPlannedOutcome(previousStereoDecision, previousStereoDecision.plan, false, false)
+        }
+        val mapped = convertStereoPlanToPlaybackTimeline(
+            plan = previousStereoDecision.plan,
+            outgoingPolicy = outPolicy,
+            incomingPolicy = inPolicy,
+            outgoingExpectedStereoMs = outgoingExpectedStereoMs,
+            outgoingActualMs = outgoingActualMs,
+            incomingExpectedStereoMs = incomingExpectedStereoMs,
+            incomingActualMs = incomingActualMs,
+        )
+        if (mapped != null) {
+            return SpatialPlannedOutcome(previousStereoDecision, mapped.plan, outgoingIsSpatial, incomingIsSpatial)
+        }
+    }
+
+    return planSpatialAwareDecision(
+        outgoing = outgoing,
+        incoming = incoming,
+        catalog = catalog,
+        core = core,
+        currentOutgoingPositionMs = currentOutgoingPositionMs,
+        outgoingPolicy = outPolicy,
+        incomingPolicy = inPolicy,
+        outgoingExpectedStereoMs = outgoingExpectedStereoMs,
+        outgoingActualMs = outgoingActualMs,
+        incomingExpectedStereoMs = incomingExpectedStereoMs,
+        incomingActualMs = incomingActualMs,
+        allowLegacyTailFallback = allowLegacyTailFallback,
+    )
 }
 
 /**

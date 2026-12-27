@@ -79,6 +79,43 @@ object TempoMap {
     }
 
     /**
+     * Strict 26B131 candidateMeanBpms value with NO firstBpm/global fallback.
+     *
+     * Only tempo spans fully contained in [startSec, endSec] are included (for flex events,
+     * TahoeFlexEvent.tempoSpans pairs of consecutive non-short events with full event ordinal
+     * intervals). Returns null when there is no contained positive span or the native mean
+     * fails; otherwise the unweighted native mean BPM (positive and finite).
+     */
+    fun candidateMeanBpmStrict(info: TransitionInfo, startSec: Double, endSec: Double): Double? {
+        if (!startSec.isFinite() || !endSec.isFinite() || endSec <= startSec) return null
+        if (info.flexEvents.isNotEmpty()) {
+            val nativeSpans = containedFlexSpans(info, startSec, endSec).map { it.toNativeBeatSpan() }
+            val mean = nativeCandidateMeanBpm(nativeSpans)
+            return if (mean != null && mean > 0.0 && mean.isFinite()) mean else null
+        }
+        var sum = 0.0
+        var count = 0
+        val spans = barTempoSpans(info)
+        if (spans.isNotEmpty()) {
+            for (span in spans) {
+                if (span.start < startSec - EPS || span.end > endSec + EPS) continue
+                sum += span.bpm
+                count++
+            }
+        } else {
+            for (segment in info.tempoSegments) {
+                if (!(segment.bpm > 0.0) || !segment.bpm.isFinite()) continue
+                if (segment.startTime < startSec - EPS || segment.endTime > endSec + EPS) continue
+                sum += segment.bpm
+                count++
+            }
+        }
+        if (count == 0) return null
+        val mean = sum / count.toDouble()
+        return if (mean > 0.0 && mean.isFinite()) mean else null
+    }
+
+    /**
      * Target leadBpm: the first stable range's tempo segment BPM, or the analysis average when
      * absent. With real flex events and no stable-range map, the first valid event tempo span
      * (TahoeFlexEvent.tempoSpans) supplies the BPM before falling back to tempo segments.

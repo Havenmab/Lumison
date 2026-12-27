@@ -118,76 +118,77 @@ class ScorerTest {
 
     @Test
     fun core27BaseTableFollows26B131() {
-        // TahoePlanner27.scoreStyle27: 8/12 -> 20, 9 -> 50, else 100 (15/16/18/20).
         assertEquals(20.0, scorer27.baseOf(8), tolerance)
         assertEquals(50.0, scorer27.baseOf(9), tolerance)
         assertEquals(20.0, scorer27.baseOf(12), tolerance)
         assertEquals(100.0, scorer27.baseOf(15), tolerance)
         assertEquals(100.0, scorer27.baseOf(18), tolerance)
-        assertEquals(100.0, scorer27.baseOf(16), tolerance)
-        assertEquals(100.0, scorer27.baseOf(20), tolerance)
+        assertEquals(50.0, scorer27.baseOf(16), tolerance)
+        assertEquals(50.0, scorer27.baseOf(20), tolerance)
         assertEquals(75.0, scorer27.baseOf(17), tolerance)
         assertEquals(17.0, scorer27.baseOf(19), tolerance)
         assertEquals(0.0, scorer27.baseOf(1), tolerance)
     }
 
     @Test
-    fun core27ScoreIsBaseVocalsLoudnessPlusEndpoint() {
-        // 26B131 combineScore: base * vocals * loudness + 0.001 * endpoint when positive.
+    fun core27ScoreStyle27BranchFormulas() {
+        // Defaults outBars=8, scaledInBars=8, reqBars=8 -> barFactor 1, ratio>=0.75.
         assertEquals(20.0, scorer27.score(8, false, 1.0, 0.0, 1), tolerance)
         assertEquals(16.002, scorer27.score(8, false, 0.8, 2.0, 1), tolerance)
+        // style 8 base = 20 * (scaledInBars / reqBars)
+        assertEquals(15.0, scorer27.score(8, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 6, reqBars = 8), tolerance)
+        assertEquals(0.0, scorer27.score(8, false, 1.0, 0.0, 1, scaledInBars = 0, reqBars = 8), tolerance)
+
         assertEquals(30.002, scorer27.score(9, true, 0.8, 2.0, 1), tolerance) // 50 * 0.75 * 0.8 + 0.002
         assertEquals(20.0, scorer27.score(12, false, null, 0.0, 1), tolerance)
         assertEquals(100.0, scorer27.score(15, false, 1.0, 0.0, 1), tolerance)
         assertEquals(75.0, scorer27.score(18, true, 1.0, 0.0, 1), tolerance)
-        assertEquals(50.0, scorer27.score(16, false, 0.5, 0.0, 1), tolerance)
-        assertEquals(100.0, scorer27.score(20, false, 1.0, 0.0, 1), tolerance)
-        // the endpoint term is added only while the product is positive
+
+        // Pop 16/20 base = 50, ratio from shifted window parameter; scaledIn/out >= 0.75, outBars==reqBars.
+        assertEquals(25.0, scorer27.score(16, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 3, reqBars = 4,
+            offsetTrailingLoudnessRatio = 0.5), tolerance)
+        assertEquals(50.0, scorer27.score(20, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 4, reqBars = 4), tolerance)
+
+        // The endpoint term is added only while the product is positive.
         assertEquals(0.0, scorer27.score(8, false, 0.0, 5.0, 1), tolerance)
         assertEquals(-20.0, scorer27.score(8, false, -1.0, 5.0, 1), tolerance)
-        // styles outside the beat-matched scorer stay unscored
         assertEquals(0.0, scorer27.score(1, false, 1.0, 0.0, 1), tolerance)
     }
 
     @Test
-    fun core27IgnoresGateFactorsInTheScore() {
-        // Matched bars, vocal crossing, bar count and tempo are gates in 26B131, not score factors.
-        assertEquals(
-            20.0,
-            scorer27.score(
-                8, false, 1.0, 0.0, 1,
-                tempoCompatible = false, matchedBars = 1, crossing = true, barCount = 16
-            ),
-            tolerance
-        )
-        assertEquals(
-            50.0,
-            scorer27.score(
-                9, false, 1.0, 0.0, 1,
-                tempoCompatible = false, matchedBars = 7, crossing = true, barCount = 16
-            ),
-            tolerance
-        )
-        assertEquals(
-            20.0,
-            scorer27.score(
-                12, false, 1.0, 0.0, 1,
-                tempoCompatible = false, matchedBars = 7, crossing = true, barCount = 16
-            ),
-            tolerance
-        )
-        // contrast: the CORE26 scorer zeroes style 9 on crossing / matched_bars <= 7
-        assertEquals(0.0, scorer.score(9, false, 1.0, 0.0, 1, crossing = true), tolerance)
-        assertEquals(0.0, scorer.score(9, false, 1.0, 0.0, 1, matchedBars = 7), tolerance)
+    fun core27ScoreEnforcesCrossingMatchedBarsAndMinus15DbGate() {
+        // Style 9 crossing or matchedBars < 8 or unresolved vocal map -> 0.
+        assertEquals(50.0, scorer27.score(9, false, 1.0, 0.0, 1, matchedBars = 8, crossing = false), tolerance)
+        assertEquals(0.0, scorer27.score(9, false, 1.0, 0.0, 1, matchedBars = 8, crossing = true), tolerance)
+        assertEquals(0.0, scorer27.score(9, false, 1.0, 0.0, 1, matchedBars = 7, crossing = false), tolerance)
+        assertEquals(0.0, scorer27.score(9, false, 1.0, 0.0, 1, vocalMapsResolved = false), tolerance)
+
+        assertEquals(0.0, scorer27.score(12, false, 1.0, 0.0, 1, matchedBars = 7), tolerance)
+
+        // Pop -15 dB gate is strict and requires finite mean when lead map is present.
+        assertEquals(0.0, scorer27.score(16, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 4, reqBars = 4,
+            hasLeadLoudnessMap = true, outgoingMeanLoudness = -15.0), tolerance)
+        assertEquals(0.0, scorer27.score(20, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 4, reqBars = 4,
+            hasLeadLoudnessMap = true, outgoingMeanLoudness = Double.NaN), tolerance)
+        assertEquals(50.0, scorer27.score(16, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 4, reqBars = 4,
+            hasLeadLoudnessMap = true, outgoingMeanLoudness = -14.99), tolerance)
+        // Ratio 0.75 boundary for Pop and HH bar ratios.
+        assertEquals(50.0, scorer27.score(16, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 3, reqBars = 4), tolerance)
+        assertEquals(0.0, scorer27.score(16, false, 1.0, 0.0, 1, outBars = 4, scaledInBars = 2, reqBars = 4), tolerance)
+        assertEquals(0.0, scorer27.score(16, false, 1.0, 0.0, 1, outBars = 8, scaledInBars = 8, reqBars = 4), tolerance)
     }
 
     @Test
-    fun core27TonalityGatesStylesNineAndSeventeen() {
+    fun core27TonalityBitmaskGatesStylesNineAndSeventeen() {
+        // Bit 0 (1) = Style 9 compatible; bit 1 (2) = Style 17 identical.
         assertEquals(0.0, scorer27.score(9, false, 1.0, 0.0, 0), tolerance)
         assertEquals(50.0, scorer27.score(9, false, 1.0, 0.0, 1), tolerance)
+        assertEquals(0.0, scorer27.score(9, false, 1.0, 0.0, 2), tolerance)
         assertEquals(0.0, scorer27.score(17, false, 0.8, 2.0, 0), tolerance)
-        assertEquals(60.002, scorer27.score(17, false, 0.8, 2.0, 1), tolerance)
-        // 8 / 12 / 19 carry no tonality constraint
+        assertEquals(0.0, scorer27.score(17, false, 0.8, 2.0, 1), tolerance)
+        assertEquals(60.002, scorer27.score(17, false, 0.8, 2.0, 2), tolerance)
+        assertEquals(60.002, scorer27.score(17, false, 0.8, 2.0, 3), tolerance)
+        // 8 / 12 / 19 carry no tonality constraint.
         assertEquals(20.0, scorer27.score(8, false, 1.0, 0.0, 0), tolerance)
         assertEquals(20.0, scorer27.score(12, false, 1.0, 0.0, 0), tolerance)
         assertEquals(17.0, scorer27.score(19, false, 1.0, 0.0, 0), tolerance)
@@ -195,23 +196,16 @@ class ScorerTest {
 
     @Test
     fun core27StyleSeventeenUsesLoudnessOnlyAndStyleNineteenUsesVocalsOnly() {
-        // style 17: 75 * loudness + endpoint, leading vocals ignored
-        assertEquals(60.002, scorer27.score(17, true, 0.8, 2.0, 1), tolerance)
-        assertEquals(75.0, scorer27.score(17, false, null, 0.0, 1), tolerance)
-        // contrast: CORE26 style 17 multiplies the 0.75 vocal factor
+        assertEquals(60.002, scorer27.score(17, true, 0.8, 2.0, 2), tolerance)
+        assertEquals(75.0, scorer27.score(17, false, null, 0.0, 2), tolerance)
         assertEquals(45.002, scorer.score(17, true, 0.8, 2.0, 1), tolerance)
-        // style 19: 17 * (leadingVocals ? 0.75 : 1.0) + endpoint, loudness and tempo ignored
         assertEquals(12.748, scorer27.score(19, true, 0.1, -2.0, 0), tolerance)
         assertEquals(17.0, scorer27.score(19, false, 0.1, 0.0, 0), tolerance)
-        assertEquals(17.0, scorer27.score(19, false, 0.1, 0.0, 1, tempoCompatible = false), tolerance)
-        // contrast: CORE26 style 19 still applies the tempo factor in the score
         assertEquals(0.0, scorer.score(19, false, 0.1, 0.0, 1, tempoCompatible = false), tolerance)
     }
 
     @Test
     fun styleNineAcceptsMelodicnessEligibilityWhenTheKeyGateFails() {
-        // 25G83 TahoeMusicalInput.eligibleWith: compatible key OR melodicness outside [0.25,1].
-        // The raw tag is 0 (incompatible/missing), but the planner supplied musicEligible=true.
         assertEquals(15.0, scorer.score(9, false, 1.0, 0.0, 0, musicEligible = true), tolerance)
         assertEquals(0.0, scorer.score(9, false, 1.0, 0.0, 0, musicEligible = false), tolerance)
     }
@@ -220,7 +214,8 @@ class ScorerTest {
     fun core27IgnoresTheInjectableTonalityGateAndUsesTheRawTag() {
         val permissive = Scorer(TonalityGate { true }, core = PlannerCore.CORE27)
         assertEquals(0.0, permissive.score(9, false, 1.0, 0.0, 0), tolerance)
-        assertEquals(0.0, permissive.score(17, false, 1.0, 0.0, 0), tolerance)
+        assertEquals(0.0, permissive.score(17, false, 1.0, 0.0, 1), tolerance)
         assertEquals(50.0, permissive.score(9, false, 1.0, 0.0, 1), tolerance)
+        assertEquals(75.0, permissive.score(17, false, 1.0, 0.0, 2), tolerance)
     }
 }

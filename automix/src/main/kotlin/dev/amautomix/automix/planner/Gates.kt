@@ -156,6 +156,19 @@ interface LoudnessProvider {
      */
     fun outgoingLoudnessPasses(info: TransitionInfo, startSec: Double, endSec: Double): Boolean = true
 
+    /**
+     * Whether an outgoing loudness map is published for this track (26B131 Pop Style 16/20
+     * additionally checks the outgoing region mean > -15 dB only when the map is present).
+     */
+    fun hasOutgoingLoudness(info: TransitionInfo): Boolean = false
+
+    /** Closed-interval arithmetic mean loudness of the outgoing map over [startSec, endSec]. */
+    fun outgoingRegionMeanLoudness(
+        info: TransitionInfo,
+        startSec: Double,
+        endSec: Double
+    ): Double? = null
+
     companion object {
         val NONE: LoudnessProvider = object : LoudnessProvider {
             override fun trailingLoudnessRatio(

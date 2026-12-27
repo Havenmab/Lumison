@@ -10,17 +10,13 @@ package dev.amautomix.automix.scheduler
  *
  * Therefore anchors [0.0, 0.5] with step 0.2 expand to
  *   0.0, 0.2, 0.5
- * and [0.0, 1.0] expands to 0.0, 0.2, 0.4, 0.6, 0.8, 1.0.
+ * while [0.0, 1.0] accumulates exact binary64 steps and expands to
+ *   0.0, 0.2, 0.4, 0.6000000000000001, 1.0
+ * (after three steps the remainder 1.0 - 0.6000000000000001 is 0.3999999999999999 < twoSteps,
+ * so the 0.8 grid point is skipped and the final anchor closes directly).
  */
 object StepSchedule {
     const val DEFAULT_STEP_SECONDS: Double = 0.2
-
-    /**
-     * Guard against binary floating-point drift while accumulating 0.2 s
-     * steps. The reference host model compares exactly; the native loop works
-     * on whole step counts, so the intended grid keeps 0.8 for a 1.0 anchor.
-     */
-    private const val EPSILON: Double = 1e-9
 
     fun boundaries(
         anchors: List<Double>,
@@ -43,7 +39,7 @@ object StepSchedule {
         for (index in anchors.indices) {
             val anchor = anchors[index]
             var remaining = anchor - previous
-            while (twoSteps <= remaining + EPSILON) {
+            while (twoSteps <= remaining) {
                 previous += step
                 result.add(previous)
                 remaining = anchor - previous
@@ -53,7 +49,7 @@ object StepSchedule {
                     previous = anchor
                     result.add(previous)
                 }
-            } else if (remaining >= step - EPSILON) {
+            } else if (remaining >= step) {
                 previous = anchor
                 result.add(previous)
             }

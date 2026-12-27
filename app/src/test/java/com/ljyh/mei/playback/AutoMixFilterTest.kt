@@ -304,9 +304,15 @@ class AutoMixFilterTest {
         val hp = AutoMixBiquadCoefficients.highPass(100.0, 0.0, sampleRate)
         val lp = AutoMixBiquadCoefficients.lowPass(6_000.0, 0.0, sampleRate)
         val remixLp = AutoMixBiquadCoefficients.remix(false, 1_000.0, 0.0, sampleRate)
+        val fxFadeAlpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.010))).toFloat()
+        var mixA = 0f
         for (index in 0 until 1_000) {
             val input = if (index == 0) 1f else 0f
-            val expected = remix.process(mainLowPass.process(mainHighPass.process(input, hp), lp), remixLp)
+            mixA += (1f - mixA) * fxFadeAlpha
+            if (mixA <= 1e-5f) mixA = 0f
+            val mainOut = mainLowPass.process(mainHighPass.process(input, hp), lp)
+            val filtered = remix.process(mainOut, remixLp)
+            val expected = mainOut + (filtered - mainOut) * mixA
             assertEquals("frame $index", expected, dsp.process(input, 0), 1e-6f)
         }
         // the defaults bypass every filter
@@ -315,4 +321,220 @@ class AutoMixFilterTest {
         idle.apply(AutoMixFilterSettings())
         assertTrue(idle.isBypassed)
     }
+
+    @Test
+    fun remixFilterActivationMatchesExactTenMillisecondCurveOncePerStereoFrame() {
+        val dsp = AutoMixFilterDsp()
+        dsp.configure(sampleRate, 2)
+        dsp.apply(AutoMixFilterSettings(remixFilterAHz = 1_000f, remixFilterAType = 0))
+        val expectedAlpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.010))).toFloat()
+        assertEquals(expectedAlpha, dsp.fxFadeAlpha, 1e-9f)
+
+        val coeff = AutoMixBiquadCoefficients.remix(false, 1_000.0, 0.0, sampleRate)
+        val refL = AutoMixBiquadState()
+        val refR = AutoMixBiquadState()
+        var refMix = 0f
+        for (frame in 0 until 4_800) {
+            val inputL = sin(2.0 * PI * 5_000.0 * frame / sampleRate).toFloat()
+            val inputR = (0.5 * kotlin.math.cos(2.0 * PI * 3_000.0 * frame / sampleRate)).toFloat()
+            refMix += (1f - refMix) * expectedAlpha
+            if (refMix <= 1e-5f) refMix = 0f
+            val fl = refL.process(inputL, coeff)
+            val fr = refR.process(inputR, coeff)
+            val expectedL = inputL + (fl - inputL) * refMix
+            val expectedR = inputR + (fr - inputR) * refMix
+            val outL = dsp.processRemix(inputL, 0)
+            val outR = dsp.processRemix(inputR, 1)
+            assertEquals("left crossfade frame $frame", expectedL, outL, 1e-5f)
+            assertEquals("right crossfade shares frame mix frame $frame", expectedR, outR, 1e-5f)
+            assertEquals("smoother advances once per stereo frame $frame", refMix, dsp.faMixSmoothed, 1e-6f)
+            when (frame + 1) {
+                1 -> {
+                    // First frame mix ~ 0.00208 (not 1.0): nearly dry output.
+                    assertEquals(expectedAlpha.toDouble(), dsp.faMixSmoothed.toDouble(), 1e-7)
+                    assertTrue(dsp.faMixSmoothed in 0.002f..0.0022f)
+                }
+                480 -> {
+                    // 10 ms: one-pole reaches 1 - exp(-0.01/0.01) ~ 0.6321, not 1.0.
+                    val expected10ms = 1.0 - kotlin.math.exp(-1.0)
+                    assertEquals(expected10ms, dsp.faMixSmoothed.toDouble(), 1e-4)
+                    assertEquals(0.6321205588285577, dsp.faMixSmoothed.toDouble(), 1e-4)
+                }
+            }
+        }
+        assertTrue("100 ms mix > 0.9999, got " + dsp.faMixSmoothed, dsp.faMixSmoothed > 0.9999f)
+    }
+
+    @Test
+    fun remixFilterFadeOutIsSmoothAndUsesLastCoefficientsBeforeBitExactDry() {
+        val dsp = AutoMixFilterDsp()
+        dsp.configure(sampleRate, 1)
+        dsp.apply(AutoMixFilterSettings(remixFilterAHz = 300f, remixFilterAType = 0))
+        val alpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.010))).toFloat()
+        val coeff = AutoMixBiquadCoefficients.remix(false, 300.0, 0.0, sampleRate)
+        val refFilter = AutoMixBiquadState()
+
+        // Step helper matching TahoeDsp27 G2 (advance mix, snap <=1e-5 to 0, run filter iff mix>1e-5).
+        fun step(input: Float, targetOn: Boolean, state: AutoMixBiquadState, mixBox: FloatArray): Float {
+            mixBox[0] += ((if (targetOn) 1f else 0f) - mixBox[0]) * alpha
+            if (mixBox[0] <= 1e-5f) mixBox[0] = 0f
+            return if (mixBox[0] > 1e-5f) {
+                val f = state.process(input, coeff)
+                input + (f - input) * mixBox[0]
+            } else {
+                input
+            }
+        }
+        val mixBox = floatArrayOf(0f)
+        for (i in 0 until 9_600) {
+            val input = sin(2.0 * PI * 5_000.0 * i / sampleRate).toFloat()
+            step(input, true, refFilter, mixBox)
+            dsp.processRemix(input, 0)
+        }
+        assertTrue(dsp.faMixSmoothed > 0.9999f)
+
+        dsp.configureForSubBlock(AutoMixFilterSettings(), 64)
+        var sawNonDry = false
+        var outAtFadeStart = 0f
+        for (i in 0 until 6_000) {
+            val input = sin(2.0 * PI * 5_000.0 * (9_600 + i) / sampleRate).toFloat()
+            val expected = step(input, false, refFilter, mixBox)
+            val actual = dsp.processRemix(input, 0)
+            assertEquals("fade-out crossfade frame $i", expected, actual, 1e-5f)
+            if (i == 0) {
+                outAtFadeStart = actual
+                assertTrue("first off frame must still have mix > 0.99: " + dsp.faMixSmoothed, dsp.faMixSmoothed > 0.99f)
+            }
+            if (kotlin.math.abs(actual - input) > 0.05f) sawNonDry = true
+        }
+        assertTrue("fade-out must not jump straight to dry on frame 0 (out=$outAtFadeStart)", sawNonDry)
+        assertEquals(0f, dsp.faMixSmoothed, 0f)
+        assertTrue("fully faded out filter reports bypassed", dsp.isBypassed)
+        val dryInput = 0.37f
+        assertEquals(dryInput, dsp.processRemix(dryInput, 0), 0f)
+    }
+
+    @Test
+    fun remixFilterBiquadMemoryIsRetainedAcrossOffOnAndFreezeThaw() {
+        val dsp = AutoMixFilterDsp()
+        dsp.configure(sampleRate, 1)
+        val onSettings = AutoMixFilterSettings(remixFilterAHz = 1_200f, remixFilterAType = 0)
+        val alpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.010))).toFloat()
+        val coeff = AutoMixBiquadCoefficients.remix(false, 1_200.0, 0.0, sampleRate)
+        val neverResetRef = AutoMixBiquadState()
+        val mixBox = floatArrayOf(0f)
+
+        fun referenceStep(input: Float, targetOn: Boolean): Float {
+            mixBox[0] += ((if (targetOn) 1f else 0f) - mixBox[0]) * alpha
+            if (mixBox[0] <= 1e-5f) mixBox[0] = 0f
+            return if (mixBox[0] > 1e-5f) {
+                val f = neverResetRef.process(input, coeff)
+                input + (f - input) * mixBox[0]
+            } else {
+                input
+            }
+        }
+
+        var time = 0
+        fun runChunk(frames: Int, on: Boolean, settings: AutoMixFilterSettings) {
+            dsp.configureForSubBlock(settings, 64)
+            repeat(frames) {
+                val input = (0.4 * sin(2.0 * PI * 700.0 * time / sampleRate) + 0.2 * sin(0.37 * time)).toFloat()
+                val expected = referenceStep(input, on)
+                assertEquals("memory continuity t=$time on=$on", expected, dsp.processRemix(input, 0), 1e-5f)
+                time++
+            }
+        }
+
+        runChunk(500, true, onSettings)
+        // Brief off (< mix reaching 1e-5): filter keeps running from existing x/y state.
+        runChunk(100, false, AutoMixFilterSettings())
+        assertTrue(mixBox[0] > 0.4f)
+        runChunk(200, true, onSettings)
+        // Long off until mix reaches 0 and biquad freezes, then re-open from frozen memory.
+        runChunk(20_000, false, AutoMixFilterSettings())
+        assertEquals(0f, dsp.faMixSmoothed, 0f)
+        assertEquals(0f, mixBox[0], 0f)
+        runChunk(500, true, onSettings)
+    }
+
+    @Test
+    fun remixCutoffSmoothingAdvancesEverySubBlockEvenWithUnchangedSettings() {
+        val dsp = AutoMixFilterDsp()
+        dsp.configure(sampleRate, 2)
+        val alphaCut = 1.0 - kotlin.math.exp(-(64.0 / sampleRate) / 0.050)
+
+        dsp.configureForSubBlock(AutoMixFilterSettings(remixFilterAHz = 1_000f), 64)
+        assertEquals(1_000.0, dsp.smoothedCutoffA, 0.0) // first on sub-block snaps
+
+        val moving = AutoMixFilterSettings(remixFilterAHz = 6_000f)
+        var expected = 1_000.0
+        dsp.configureForSubBlock(moving, 64)
+        expected += (6_000.0 - expected) * alphaCut
+        assertEquals(expected, dsp.smoothedCutoffA, 1e-9)
+
+        // Identical settings on the next sub-block MUST still advance the 50 ms smoother.
+        dsp.configureForSubBlock(moving, 64)
+        expected += (6_000.0 - expected) * alphaCut
+        assertEquals(expected, dsp.smoothedCutoffA, 1e-9)
+        repeat(10) {
+            dsp.configureForSubBlock(moving, 64)
+            expected += (6_000.0 - expected) * alphaCut
+            assertEquals(expected, dsp.smoothedCutoffA, 1e-9)
+        }
+
+        // Off resets the cutoff smoother to -1; next on snaps directly to its target.
+        dsp.configureForSubBlock(AutoMixFilterSettings(), 64)
+        assertEquals(-1.0, dsp.smoothedCutoffA, 0.0)
+        dsp.configureForSubBlock(AutoMixFilterSettings(remixFilterAHz = 4_000f), 64)
+        assertEquals(4_000.0, dsp.smoothedCutoffA, 0.0)
+    }
+
+    @Test
+    fun remixCutoffSweepIntoInactiveLpRegionResetsSmootherAndFadesOutInsteadOfHardCut() {
+        val dsp = AutoMixFilterDsp()
+        dsp.configure(sampleRate, 1)
+        dsp.apply(AutoMixFilterSettings(remixFilterAHz = 18_000f, remixFilterAType = 0))
+        // Bring mix near full on so the subsequent fade-out is observable.
+        repeat(9_600) { dsp.processRemix(0.3f, 0) }
+        assertTrue(dsp.faMixSmoothed > 0.99f)
+
+        val sweeping = AutoMixFilterSettings(remixFilterAHz = 25_000f, remixFilterAType = 0)
+        var crossed = false
+        var mixBeforeCrossing = 0f
+        for (block in 0 until 2_000) {
+            mixBeforeCrossing = dsp.faMixSmoothed
+            dsp.configureForSubBlock(sweeping, 64)
+            if (dsp.smoothedCutoffA < 0.0) {
+                crossed = true
+                break
+            }
+        }
+        assertTrue("LP cutoff 25 kHz target must sweep across 19.5 kHz active boundary", crossed)
+        assertEquals(-1.0, dsp.smoothedCutoffA, 0.0)
+
+        // Over the next 64 samples the mix must decay from mixBeforeCrossing by (1-alpha)^64,
+        // not drop instantly to 0.
+        val alpha = (1.0 - kotlin.math.exp(-1.0 / (sampleRate * 0.010))).toFloat()
+        var expectedMix = mixBeforeCrossing
+        for (i in 0 until 64) {
+            expectedMix += (0f - expectedMix) * alpha
+            if (expectedMix <= 1e-5f) expectedMix = 0f
+            dsp.processRemix(0.5f, 0)
+        }
+        assertTrue(expectedMix > 0.5f)
+        assertEquals(expectedMix, dsp.faMixSmoothed, 1e-4f)
+    }
+
+    @Test
+    fun remixCutoffDefaultAtSongTimeWhenOnWithoutCutoffRampIs1000Hz() {
+        // Lead updates autoMixFilterSettingsAtSongTime's cutoff fallback to 1000 Hz (G1).
+        val onOnly = listOf(
+            ResolvedRamp("REMIX_FX", "remixfx_filter_a_on", 0.0, 8.0, 1.0, 1.0, Curve.LINEAR),
+        )
+        val sampled = autoMixFilterSettingsAtSongTime(onOnly, 1.0)
+        assertEquals(1_000f, sampled.remixFilterAHz, 0f)
+        assertEquals(0f, sampled.remixFilterBHz, 0f)
+    }
+
 }
