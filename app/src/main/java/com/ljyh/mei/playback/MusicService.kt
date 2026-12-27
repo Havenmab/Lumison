@@ -412,6 +412,13 @@ class MusicService : MediaLibraryService(),
             .setSeekForwardIncrementMs(5000)
             .build()
         player = StableDeckPlayer(firstDeck, secondDeck, playbackAudioAttributes)
+        // Explicitly close the outgoing AudioEffect session and re-open on the newly promoted
+        // deck before its spatial/stereo transition settles (prevents third-party/Dolby effect
+        // apps keeping spatial settings attached to the wrong session).
+        player.onActiveDeckPromoted = {
+            closeAudioEffectSession()
+            updateAudioEffectSession()
+        }
         outputDevices = PlaybackOutputDevices(this, player, scope) { audioOutputMode }
         listOf(firstDeck, secondDeck).forEachIndexed { index, deck ->
             deck.addAnalyticsListener(object : AnalyticsListener {
@@ -433,6 +440,9 @@ class MusicService : MediaLibraryService(),
                         "deck=%s mime=%s sampleRate=%s channels=%s pcm=%s",
                         index, format.sampleMimeType, format.sampleRate, format.channelCount, format.pcmEncoding,
                     )
+                    // Spatial effect (system Spatializer/Dolby) only for actual Atmos formats:
+                    // E-AC-3 JOC (or E-AC-3) is spatialized, stereo AAC/lossless gets NEVER.
+                    player.setDeckSpatialized(index, isAtmosSpatialMime(format.sampleMimeType))
                 }
 
                 override fun onAudioTrackInitialized(

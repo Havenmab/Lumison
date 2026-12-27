@@ -469,6 +469,7 @@ class AutoMixController internal constructor(
         if (released) return
         released = true
         endPauseRecovery.cancel()
+        stopSmartTailDeck()
         preparationGeneration++
         stopRecovery()
         transitionJob?.cancel()
@@ -1895,7 +1896,8 @@ class AutoMixController internal constructor(
         transitionJob?.cancel()
         transitionJob = null
         activeTransition = null
-        transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
+        // Keep pauseAtEndOfMediaItems=true until we know whether this is a tail hold; never let
+        // oldActive auto-advance in the gap between promotion and tail guarding.
         transition.incomingDeck.volume = 1f
         if (transition.incomingDeck.playbackParameters != PlaybackParameters.DEFAULT) {
             transition.incomingDeck.playbackParameters = PlaybackParameters.DEFAULT
@@ -1910,14 +1912,28 @@ class AutoMixController internal constructor(
         }
         _status.value = _status.value.copy(active = false, progress = 1f, styleName = null)
         _mixTracks.value = _mixTracks.value?.copy(completed = true)
-        val smartTail = transition.styleId != null &&
-            (transition.styleId == 33 || transition.styleId == 44) &&
-            autoMixSmart?.getOrNull(transition.outgoingSlot)?.active == true &&
-            wantsPlayback
+        val smartState = autoMixSmart?.getOrNull(transition.outgoingSlot)
+        val smartTail = smartTailShouldKeepDeck(
+            styleId = transition.styleId,
+            smartStateActive = smartState?.active == true,
+            pcmSupported = smartState?.pcmSupported == true,
+            oldActiveMediaId = oldActive.currentMediaItem?.mediaId,
+            outgoingMediaId = transition.outgoingMediaId,
+        )
+        transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
         if (smartTail) {
             // SmartPcm (KotlinSmartPcm) emits its 5-6 s reverb tail after the outgoing PCM ends.
-            // Keep the old deck (now standby) playing until the processor reports tailFinished,
-            // and do not prepare the next song on that deck until then.
+            // Critical: trim all queue items after the outgoing item AND set repeatMode OFF so
+            // the moment Fortnight finishes, oldActive reaches STATE_ENDED (queueEndOfStream ->
+            // SmartPcm synthesizes its tail) instead of auto-advancing to Sensitive Dance at 0 s
+            // on top of the promoted deck. Also pauseAtEndOfMediaItems(true) stays off only on
+            // this single-item list, which ends playback on its last item.
+            tailGuardQueueTrim(
+                curIndex = oldActive.currentMediaItemIndex,
+                mediaItemCount = oldActive.mediaItemCount,
+                currentItemMatchesOutgoing = oldActive.currentMediaItem?.mediaId == transition.outgoingMediaId,
+            )?.let { (from, to) -> oldActive.removeMediaItems(from, to) }
+            oldActive.repeatMode = Player.REPEAT_MODE_OFF
             oldActive.setPauseAtEndOfMediaItems(false)
             oldActive.playWhenReady = wantsPlayback
             oldActive.volume = 1f
@@ -1928,22 +1944,14 @@ class AutoMixController internal constructor(
                 val deadline = SystemClock.elapsedRealtime() + SMART_TAIL_HOLD_MS
                 while (isActive && smartTailDeck === oldActive) {
                     val state = autoMixSmart?.getOrNull(transition.outgoingSlot)
-                    if (state == null || state.tailFinished ||
+                    val itemStillOutgoing = oldActive.currentMediaItem?.mediaId == transition.outgoingMediaId
+                    if (state == null || state.tailFinished || !itemStillOutgoing ||
                         SystemClock.elapsedRealtime() >= deadline
                     ) break
                     delay(50)
                 }
                 if (smartTailDeck === oldActive) {
-                    oldActive.stop()
-                    oldActive.clearMediaItems()
-                    oldActive.playWhenReady = false
-                    oldActive.volume = 0f
-                    oldActive.playbackParameters = PlaybackParameters.DEFAULT
-                    oldActive.setPauseAtEndOfMediaItems(false)
-                    autoMixSmart?.getOrNull(transition.outgoingSlot)?.clear()
-                    smartTailDeck = null
-                    smartTailSlot = -1
-                    smartTailJob = null
+                    stopSmartTailDeck()
                     clearPreparedState(resetRetry = true)
                     prepareNext(force = true)
                     prefetchAutoMixWindow()
@@ -1955,10 +1963,12 @@ class AutoMixController internal constructor(
             prefetchAutoMixWindow()
             return
         }
+        stopSmartTailDeck()
         autoMixSmart?.getOrNull(transition.outgoingSlot)?.clear()
         autoMixSmart?.getOrNull(transition.incomingSlot)?.clear()
         oldActive.stop()
         oldActive.clearMediaItems()
+        oldActive.playWhenReady = false
         oldActive.volume = 0f
         oldActive.playbackParameters = PlaybackParameters.DEFAULT
         oldActive.setPauseAtEndOfMediaItems(false)
@@ -1969,9 +1979,31 @@ class AutoMixController internal constructor(
         prefetchAutoMixWindow()
     }
 
+    /** Stops and clears any held Smart 33/44 tail deck immediately; idempotent. */
+    private fun stopSmartTailDeck() {
+        smartTailJob?.cancel()
+        smartTailJob = null
+        val tail = smartTailDeck
+        smartTailDeck = null
+        val slot = smartTailSlot
+        smartTailSlot = -1
+        if (slot in 0..1) autoMixSmart?.getOrNull(slot)?.clear()
+        if (tail != null) {
+            tail.playWhenReady = false
+            tail.stop()
+            tail.clearMediaItems()
+            tail.volume = 0f
+            if (tail.playbackParameters != PlaybackParameters.DEFAULT) {
+                tail.playbackParameters = PlaybackParameters.DEFAULT
+            }
+            tail.setPauseAtEndOfMediaItems(false)
+        }
+    }
+
     private fun cancelTransition(prepareAfterCancel: Boolean, smoothRecovery: Boolean = false) {
         endPauseRecovery.cancel()
         stopRecovery()
+        stopSmartTailDeck()
         preRollJob?.cancel()
         preRollJob = null
         incomingPreRollStarted = false
@@ -2066,6 +2098,7 @@ class AutoMixController internal constructor(
         if (isTransitioning) return
         preparationGeneration++
         val standby = player.standbyDeck
+        if (smartTailDeck === standby) stopSmartTailDeck()
         if (standby.mediaItemCount == 0 && standby.playbackState == Player.STATE_IDLE) {
             clearPreparedState(resetRetry)
             return
@@ -2246,6 +2279,37 @@ internal fun autoMixShouldUseLocalLoudness(apple: AppleAudioAnalysis?, knownDura
  * when the state was created for another outgoing item. The outgoing identity is what catches a
  * repeat-one loop where the target media id is the same as the current item.
  */
+/**
+ * Smart 33/44 reverb tail may hold the outgoing (now standby) deck ONLY while it is genuinely
+ * playing the same outgoing item through a stereo PCM pipeline that SmartPcm supports, and it
+ * must never auto-advance into the next queue item. Otherwise oldActive (carrying the whole
+ * playlist at nextIndex = incoming song, playWhenReady = true, volume = 1) auto-plays the
+ * incoming song from 0 s for up to SMART_TAIL_HOLD_MS (8 s) in parallel with the promoted deck.
+ */
+internal fun smartTailShouldKeepDeck(
+    styleId: Int?,
+    smartStateActive: Boolean,
+    pcmSupported: Boolean,
+    oldActiveMediaId: String?,
+    outgoingMediaId: String,
+): Boolean =
+    (styleId == 33 || styleId == 44) &&
+        smartStateActive &&
+        pcmSupported &&
+        oldActiveMediaId == outgoingMediaId
+
+/** Removes every queue entry after the current one so a held tail deck cannot advance into it. */
+internal fun tailGuardQueueTrim(
+    curIndex: Int,
+    mediaItemCount: Int,
+    currentItemMatchesOutgoing: Boolean,
+): Pair<Int, Int>? {
+    if (!currentItemMatchesOutgoing) return null
+    val safeIndex = curIndex.coerceAtLeast(0)
+    if (safeIndex + 1 < mediaItemCount) return (safeIndex + 1) to mediaItemCount
+    return null
+}
+
 internal fun autoMixPairChanged(
     analysisOutgoingId: String?,
     outgoingMediaId: String?,

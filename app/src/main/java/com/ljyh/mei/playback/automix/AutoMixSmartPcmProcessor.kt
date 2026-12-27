@@ -18,6 +18,8 @@ class AutoMixSmartState {
     @Volatile var incomingStartSec: Double = 0.0
     @Volatile var incomingEndSec: Double = 0.0
     @Volatile var tailFinished: Boolean = true
+    /** True only when the deck's PCM format is stereo 16-bit/float and SmartPcm can run. */
+    @Volatile var pcmSupported: Boolean = false
 
     val active: Boolean get() = style == 33 || style == 44
 
@@ -68,6 +70,7 @@ class AutoMixSmartPcmProcessor(
     private var smart: SmartPcmEffect? = null
     private var engineGeneration = -1L
     private var processedFrames = 0L
+    private var effectReachedStart = false
     private var streamContentOffsetUs = C.TIME_UNSET
     private var inputEnded = false
     private val output = ByteArrayOutputStream()
@@ -83,9 +86,11 @@ class AutoMixSmartPcmProcessor(
         }
         frameBytes = inputAudioFormat.bytesPerFrame
         supported = channelCount == 2 && sampleBytes != 0
+        state.pcmSupported = supported
         smart = null
         engineGeneration = -1L
         processedFrames = 0L
+        effectReachedStart = false
         inputEnded = false
         output.reset()
         streamContentOffsetUs = C.TIME_UNSET
@@ -103,6 +108,11 @@ class AutoMixSmartPcmProcessor(
             processedFrames += frames
             return
         }
+        if (inputEnded && state.active) {
+            // A brand-new stream resumed feeding after EOS without a state reset (e.g. playlist
+            // auto-advance on a held tail deck). Never feed it into the old reverb or hold it open.
+            state.tailFinished = true
+        }
         val effect = ensureEffect()
         if (effect == null) {
             appendRaw(inputBuffer)
@@ -110,6 +120,7 @@ class AutoMixSmartPcmProcessor(
             return
         }
         val songFrame = frameAt(processedFrames)
+        if (songFrame + frames > effect.startFrame()) effectReachedStart = true
         if (songFrame >= effect.tailEndFrame() && effect.tailFinished()) {
             // Tail already finished but the outgoing deck is still being held. Target suppresses
             // the outgoing dry path after the tail; emit silence until the controller stops it.
@@ -154,8 +165,14 @@ class AutoMixSmartPcmProcessor(
         val effect = smart
         if (inputEnded && effect != null && !effect.tailFinished()) {
             val next = effect.processedThroughFrame()
-            val remaining = effect.tailEndFrame() - next
-            if (next <= effect.startFrame() || remaining <= 0) {
+            val remaining = effect.tailEndFrame() - maxOf(next, effect.startFrame())
+            if (!effectReachedStart && effect.processedThroughFrame() < 0L) {
+                // Never reached the smart region at all: nothing to ring out.
+                state.tailFinished = true
+                smart = null
+                return AudioProcessor.EMPTY_BUFFER
+            }
+            if (remaining <= 0) {
                 state.tailFinished = true
                 smart = null
                 return AudioProcessor.EMPTY_BUFFER
@@ -197,6 +214,7 @@ class AutoMixSmartPcmProcessor(
         smart = null
         engineGeneration = -1L
         processedFrames = 0L
+        effectReachedStart = false
         inputEnded = false
         output.reset()
         streamContentOffsetUs = C.TIME_UNSET
@@ -210,6 +228,7 @@ class AutoMixSmartPcmProcessor(
         sampleBytes = 0
         frameBytes = 0
         supported = false
+        state.pcmSupported = false
     }
 
     private fun ensureEffect(): SmartPcmEffect? {

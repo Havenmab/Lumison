@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Looper
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.ForwardingSimpleBasePlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -87,12 +88,14 @@ class StableDeckPlayer(
     private var handlesAudioFocus: Boolean = true,
 ) : ForwardingSimpleBasePlayer(firstDeck) {
     private val decks = arrayOf(firstDeck, secondDeck)
+    private val spatialSlots = booleanArrayOf(false, false)
     private var activeDeckIndex = 0
     private var released = false
     private var internalQueueUpdateDepth = 0
     internal var onQueueEdited: ((replaced: Boolean) -> Unit)? = null
     internal var onQueueItemsAdded: ((List<MediaItem>) -> Unit)? = null
     internal var onSeekRequested: (() -> Unit)? = null
+    internal var onActiveDeckPromoted: (() -> Unit)? = null
     internal var restartOnPreviousAfterThreeSeconds = true
     internal var isExternalMediaRequest: (() -> Boolean)? = null
 
@@ -196,8 +199,33 @@ class StableDeckPlayer(
         require(firstDeck.applicationLooper === secondDeck.applicationLooper) {
             "Deck players must use the same application looper"
         }
-        firstDeck.setAudioAttributes(audioAttributes, handlesAudioFocus)
-        secondDeck.setAudioAttributes(audioAttributes, false)
+        applyDeckAudioAttributes(0, focus = handlesAudioFocus)
+        applyDeckAudioAttributes(1, focus = false)
+    }
+
+    /**
+     * Marks whether [slot]'s currently selected audio source is Dolby Atmos (E-AC-3 JOC).
+     * Non-Atmos tracks get SPATIALIZATION_BEHAVIOR_NEVER so the system Spatializer / Dolby
+     * renderer never spatializes stereo AAC/lossless or applies Atmos processing to them.
+     * Changing this attribute only reconfigures the AudioTrack when its value actually changes.
+     */
+    internal fun setDeckSpatialized(slot: Int, spatialized: Boolean) {
+        if (slot !in decks.indices || spatialSlots[slot] == spatialized) return
+        spatialSlots[slot] = spatialized
+        applyDeckAudioAttributes(slot, focus = slot == activeDeckIndex && handlesAudioFocus)
+    }
+
+    private fun applyDeckAudioAttributes(slot: Int, focus: Boolean) {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(audioAttributes.usage)
+            .setContentType(audioAttributes.contentType)
+            .setSpatializationBehavior(
+                if (spatialSlots[slot]) C.SPATIALIZATION_BEHAVIOR_AUTO
+                else C.SPATIALIZATION_BEHAVIOR_NEVER
+            )
+            .setIsContentSpatialized(false)
+            .build()
+        decks[slot].setAudioAttributes(attrs, focus)
     }
 
     val activeDeck: ExoPlayer
@@ -217,7 +245,7 @@ class StableDeckPlayer(
         checkOnApplicationLooper()
         if (released || handlesAudioFocus == enabled) return
         handlesAudioFocus = enabled
-        activeDeck.setAudioAttributes(audioAttributes, enabled)
+        applyDeckAudioAttributes(activeDeckIndex, focus = enabled)
     }
 
     /** Promotes the already-playing standby deck without pausing or seeking it. */
@@ -227,12 +255,13 @@ class StableDeckPlayer(
         val incomingDeck = standbyDeck
 
         outgoingDeck.setHandleAudioBecomingNoisy(false)
-        outgoingDeck.setAudioAttributes(audioAttributes, false)
-        incomingDeck.setAudioAttributes(audioAttributes, handlesAudioFocus)
+        applyDeckAudioAttributes(1 - activeDeckIndex, focus = false)
         incomingDeck.setHandleAudioBecomingNoisy(true)
 
         activeDeckIndex = 1 - activeDeckIndex
+        applyDeckAudioAttributes(activeDeckIndex, focus = handlesAudioFocus)
         setPlayer(incomingDeck)
+        onActiveDeckPromoted?.invoke()
         return outgoingDeck
     }
 
