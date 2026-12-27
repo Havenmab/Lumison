@@ -137,10 +137,18 @@ class AutoMixController internal constructor(
         val styleId: Int? = null,
         var wantsPlayback: Boolean,
         var lastProgress: Float = 0f,
+        val outgoingIndex: Int = -1,
+        val startedElapsedMs: Long = 0L,
+        val effectiveDurationMs: Long = durationMs,
+        var finishing: Boolean = false,
     )
 
     val isTransitioning: Boolean
         get() = activeTransition != null || recoveryJob != null
+
+    /** True while AutoMix, promotion or the Smart reverb tail owns deck volumes/transport. */
+    internal val isManagingPlayback: Boolean
+        get() = isTransitioning || smartTailDeck != null || isPromotingDeck
 
     private val _status = MutableStateFlow(AutoMixStatus())
     internal val status = _status.asStateFlow()
@@ -171,6 +179,7 @@ class AutoMixController internal constructor(
     private var preparedPreRollWallMs = 0L
     private var incomingPreRollStarted = false
     private var preRollStartedElapsedMs: Long = 0L
+    private var lastStandbyNotReadyLogMs: Long = 0L
     private var preRollJob: Job? = null
     /**
      * Signature of the incoming-start DSP state already written to the standby deck's slot. A
@@ -232,6 +241,7 @@ class AutoMixController internal constructor(
     private var retryTargetIndex = C.INDEX_UNSET
     private var retryAttempts = 0
     private var isPromotingDeck = false
+    private var externalDiscontinuityGeneration = 0L
     private var released = false
 
     private val appContext = context.applicationContext
@@ -247,6 +257,26 @@ class AutoMixController internal constructor(
         object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 handleDeckError(deck, error)
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                Timber.tag(TAG).i(
+                    "deck pwr: activeDeck=" + (deck === player.activeDeck) +
+                        " pwr=" + playWhenReady + " reason=" + reason +
+                        " state=" + deck.playbackState + " pos=" + deck.currentPosition +
+                        " dur=" + deck.duration + " vol=" + deck.volume,
+                )
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED || activeTransition != null) {
+                    Timber.tag(TAG).i(
+                        "deck state: activeDeck=" + (deck === player.activeDeck) +
+                            " state=" + playbackState + " pwr=" + deck.playWhenReady +
+                            " isPlaying=" + deck.isPlaying + " pos=" + deck.currentPosition +
+                            " dur=" + deck.duration,
+                    )
+                }
             }
         }.also(deck::addListener)
     }
@@ -296,10 +326,10 @@ class AutoMixController internal constructor(
         monitorJob = null
         if (!effectiveEnabled) {
             resetRetryState()
-            cancelTransition(prepareAfterCancel = false)
+            cancelTransition(prepareAfterCancel = false, reason = "disabled")
         } else if (configuration != previous) {
             if (isTransitioning) {
-                cancelTransition(prepareAfterCancel = true)
+                cancelTransition(prepareAfterCancel = true, reason = "configuration-changed")
             } else {
                 prepareNext(force = true)
             }
@@ -327,7 +357,7 @@ class AutoMixController internal constructor(
         prefetchAutoMixWindow()
         if (isTransitioning) {
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                cancelTransition(prepareAfterCancel = true)
+                cancelTransition(prepareAfterCancel = true, reason = "timeline-playlist-changed")
             }
             return
         }
@@ -337,13 +367,14 @@ class AutoMixController internal constructor(
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         endPauseRecovery.cancel()
         if (isPromotingDeck) return
+        if (smartTailDeck != null) stopSmartTailDeck()
         val transition = activeTransition
         if (transition == null) {
             val committedMix = _mixTracks.value?.takeIf { it.completed }
             if (committedMix != null && mediaItem?.metadata?.trackRef != committedMix.incoming.trackRef) {
                 _mixTracks.value = null
             }
-            if (recoveryJob != null) cancelTransition(prepareAfterCancel = false)
+            if (recoveryJob != null) cancelTransition(prepareAfterCancel = false, reason = "media-item-recovery")
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
                 // A repeat/loop starts a new playback cycle for the same item. The previous
                 // cycle's resolved-null/fallback state must not suppress analysis of the new
@@ -365,10 +396,14 @@ class AutoMixController internal constructor(
         when {
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
                 mediaItem?.mediaId == transition.incomingMediaId &&
-                mediaItem.queueEntryId == transition.incomingEntryId -> finishTransition(transition.wantsPlayback)
+                mediaItem.queueEntryId == transition.incomingEntryId ->
+                finishTransition(transition.wantsPlayback, finishReason = "media-item-auto")
+            reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ->
+                cancelTransition(prepareAfterCancel = true, smoothRecovery = true, reason = "outgoing-repeat")
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK ||
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
-                mediaItem?.mediaId != transition.outgoingMediaId -> cancelTransition(prepareAfterCancel = true)
+                mediaItem?.mediaId != transition.outgoingMediaId ->
+                cancelTransition(prepareAfterCancel = true, reason = "media-item-reason-" + reason)
         }
         // A seek/cancel during the overlap moves the current item without a null-transition
         // callback; keep the prefetch window on the new current/next pair.
@@ -380,7 +415,11 @@ class AutoMixController internal constructor(
         newPosition: Player.PositionInfo,
         reason: Int,
     ) {
-        if (reason != Player.DISCONTINUITY_REASON_INTERNAL) endPauseRecovery.cancel()
+        if (reason != Player.DISCONTINUITY_REASON_INTERNAL) {
+            endPauseRecovery.cancel()
+            externalDiscontinuityGeneration++
+            if (smartTailDeck != null && !isPromotingDeck) stopSmartTailDeck()
+        }
         if (isPromotingDeck) return
         if (reason == Player.DISCONTINUITY_REASON_SEEK && smartPlanResolved && smartPlan == null) {
             // A seek can give a pair that settled without a plan a fresh attempt (e.g. seeking
@@ -389,16 +428,21 @@ class AutoMixController internal constructor(
             fallbackAttempted = false
         }
         if (recoveryJob != null && reason != Player.DISCONTINUITY_REASON_INTERNAL) {
-            cancelTransition(prepareAfterCancel = true)
+            cancelTransition(prepareAfterCancel = true, reason = "recovery-discontinuity-" + reason)
         }
         val transition = activeTransition ?: return
         if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION &&
             newPosition.mediaItem?.mediaId == transition.incomingMediaId &&
             newPosition.mediaItem?.queueEntryId == transition.incomingEntryId
         ) {
-            finishTransition(transition.wantsPlayback)
+            finishTransition(transition.wantsPlayback, finishReason = "position-auto")
         } else if (reason != Player.DISCONTINUITY_REASON_INTERNAL) {
-            cancelTransition(prepareAfterCancel = true)
+            Timber.tag(TAG).i(
+                "transition discontinuity: reason=" + reason +
+                    " oldPos=" + oldPosition.positionMs + " newPos=" + newPosition.positionMs +
+                    " oldId=" + oldPosition.mediaItem?.mediaId + " newId=" + newPosition.mediaItem?.mediaId,
+            )
+            cancelTransition(prepareAfterCancel = true, reason = "discontinuity-" + reason)
         }
     }
 
@@ -411,14 +455,26 @@ class AutoMixController internal constructor(
             playWhenReady = playWhenReady,
             reason = reason,
         )
-        if (recoveryJob != null) cancelTransition(prepareAfterCancel = true)
+        if (recoveryJob != null) {
+            cancelTransition(prepareAfterCancel = true, reason = "recovery-pwr-changed")
+        }
         val transition = activeTransition
         if (transition == null) {
+            if (!playWhenReady && smartTailDeck != null && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                // User/system paused playback during a Smart tail hold: never leave the old
+                // outgoing reverb deck audible over a paused player.
+                stopSmartTailDeck()
+                prepareNext(force = true)
+            }
             if (resumeCancelledEndPause) player.activeDeck.playWhenReady = true
             return
         }
+        Timber.tag(TAG).i(
+            "transition pwr: pwr=" + playWhenReady + " reason=" + reason +
+                " pos=" + player.currentPosition + " state=" + player.playbackState,
+        )
         if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
-            finishTransition(transition.wantsPlayback)
+            finishTransition(transition.wantsPlayback, finishReason = "end-of-item-pwr")
             if (player.activeDeck === transition.outgoingDeck && transition.wantsPlayback) {
                 // If the incoming deck is not ready, let the normal playlist advance past
                 // our pause-at-end boundary. User pause/seek callbacks never resume playback.
@@ -428,6 +484,17 @@ class AutoMixController internal constructor(
         }
         transition.wantsPlayback = playWhenReady
         transition.incomingDeck.playWhenReady = playWhenReady
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        val transition = activeTransition ?: return
+        if (playbackState == Player.STATE_ENDED && !transition.finishing) {
+            Timber.tag(TAG).i(
+                "active player STATE_ENDED during transition: pos=" + player.currentPosition +
+                    " pwr=" + player.playWhenReady,
+            )
+            finishTransition(transition.wantsPlayback, finishReason = "state-ended-listener")
+        }
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -448,7 +515,7 @@ class AutoMixController internal constructor(
         endPauseRecovery.cancel()
         if (isPromotingDeck) return
         if (isTransitioning) {
-            cancelTransition(prepareAfterCancel = true)
+            cancelTransition(prepareAfterCancel = true, reason = "repeat-mode-changed")
         } else {
             prepareNext(force = true)
         }
@@ -459,7 +526,7 @@ class AutoMixController internal constructor(
         endPauseRecovery.cancel()
         if (isPromotingDeck) return
         if (isTransitioning) {
-            cancelTransition(prepareAfterCancel = true)
+            cancelTransition(prepareAfterCancel = true, reason = "shuffle-mode-changed")
         } else {
             prepareNext(force = true)
         }
@@ -509,7 +576,7 @@ class AutoMixController internal constructor(
         cancelPrefetchJobs()
         localLoudness?.clear()
         resetRetryState()
-        cancelTransition(prepareAfterCancel = false)
+        cancelTransition(prepareAfterCancel = false, reason = "reset-for-quality-change")
     }
 
     /** The loop-aware next AutoMix target index; see [autoMixTargetIndex]. */
@@ -707,6 +774,14 @@ class AutoMixController internal constructor(
             ?: 0L
         val (preRollSongMs, preRollWallMs) = incomingPreRoll(matchedPlan)
         val standby = player.standbyDeck
+        if (incomingPreRollStarted && preparedMediaId == nextItem.mediaId &&
+            preparedTargetIndex == nextIndex && standby.currentMediaItem?.mediaId == nextItem.mediaId &&
+            preparedIncomingStartMs == incomingStartMs && preparedPreRollWallMs == preRollWallMs
+        ) {
+            // Pre-roll already started on a valid standby; never tear down/re-prepare its sources
+            // for a late DSP/plan signature change right at the overlap boundary.
+            return
+        }
         // The paused standby deck already renders its PCM through the AutoMix processors, so the
         // DSP state written here is baked into that pre-buffer. Without the incoming lane's
         // progress-0 state (style 8: high-pass 20 kHz / low-pass 1.2 kHz) the pre-buffer stays
@@ -772,7 +847,17 @@ class AutoMixController internal constructor(
     }
 
     private fun monitorPosition() {
-        if (released || !effectiveEnabled || isTransitioning || !player.isPlaying) return
+        if (released || !effectiveEnabled || isTransitioning) return
+        if (!player.isPlaying) {
+            // Never leave a muted pre-rolled standby running on its own while outgoing is paused
+            // or buffering-stalled.
+            if (incomingPreRollStarted) {
+                preRollJob?.cancel()
+                preRollJob = null
+                resetIncomingPreRoll(smartPlan?.takeIf { preparedIncomingStartMs == it.incomingStartMs })
+            }
+            return
+        }
         val duration = player.duration
         if (duration <= 0L || duration == C.TIME_UNSET) return
         val remaining = duration - player.currentPosition
@@ -816,8 +901,21 @@ class AutoMixController internal constructor(
             durationMs = configuration.durationMs,
             shortFallbackDurationMs = SHORT_FALLBACK_DURATION_MS,
         )
-        if (shouldBegin && standbyReadyForTransition(plan)) {
-            beginTransition(plan)
+        if (shouldBegin) {
+            if (standbyReadyForTransition(plan)) {
+                beginTransition(plan)
+            } else if (player.currentPosition - (plan?.outgoingStartMs ?: 0L) > 500L) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastStandbyNotReadyLogMs < 1_000L) return
+                lastStandbyNotReadyLogMs = nowMs
+                Timber.tag(TAG).i(
+                    "beginTransition waiting: standby not ready pos=" + player.standbyDeck.currentPosition +
+                        " state=" + player.standbyDeck.playbackState +
+                        " idx=" + player.standbyDeck.currentMediaItemIndex + "/" + preparedTargetIndex +
+                        " preparedInStart=" + preparedIncomingStartMs + " planInStart=" + plan?.incomingStartMs +
+                        " preRoll=" + incomingPreRollStarted,
+                )
+            }
         }
     }
 
@@ -1589,12 +1687,12 @@ class AutoMixController internal constructor(
         val standby = player.standbyDeck
         incomingPreRollStarted = false
         preRollStartedElapsedMs = 0L
+        if (standby.playWhenReady) standby.playWhenReady = false
         if (plan != null && standby.playbackState == Player.STATE_READY &&
             standby.currentMediaItem?.mediaId == preparedMediaId &&
             preparedIncomingStartMs == plan.incomingStartMs
         ) {
             // Park standby back at its clean pre-roll start (still prepared and filtered).
-            standby.playWhenReady = false
             standby.volume = 0f
             standby.seekTo(preparedTargetIndex, (plan.incomingStartMs - preparedPreRollSongMs).coerceAtLeast(0L))
         }
@@ -1625,7 +1723,14 @@ class AutoMixController internal constructor(
         if (activeTransition != null || transitionJob != null) return
         val targetId = preparedMediaId ?: return
         val targetIndex = preparedTargetIndex
-        if (targetIndex != nextAutoMixTargetIndex() || !standbyReadyForTransition(plan)) return
+        if (targetIndex != nextAutoMixTargetIndex() || !standbyReadyForTransition(plan)) {
+            Timber.tag(TAG).i(
+                "beginTransition declined: idxMatch=" + (targetIndex == nextAutoMixTargetIndex()) +
+                    " standbyReady=" + standbyReadyForTransition(plan) +
+                    " pos=" + player.currentPosition + " planOutStart=" + plan?.outgoingStartMs,
+            )
+            return
+        }
         val outgoing = player.activeDeck
         val incoming = player.standbyDeck
         val outgoingSlot = player.activeDeckSlot
@@ -1634,6 +1739,13 @@ class AutoMixController internal constructor(
         armFilterSchedules(plan)
         val outGainInDsp = plan?.outGainInDsp == true
         val durationMs = autoMixTransitionDurationMs(plan?.durationMs, configuration.durationMs)
+        val observedOutDurationMs = outgoing.duration
+        val effectiveDurationMs = autoMixEffectiveOverlapDurationMs(
+            planDurationMs = plan?.durationMs,
+            fallbackDurationMs = configuration.durationMs,
+            outgoingPositionMs = outgoing.currentPosition.coerceAtLeast(0L),
+            outgoingDurationMs = if (observedOutDurationMs == C.TIME_UNSET) 0L else observedOutDurationMs,
+        )
         val outgoingSpanMs = plan?.outgoingSpanMs?.takeIf { it > 0L } ?: durationMs
         val wantsPlayback = player.playWhenReady
         endPauseRecovery.cancel()
@@ -1666,15 +1778,17 @@ class AutoMixController internal constructor(
             incomingRateLane = plan?.incomingRateLane,
             styleId = plan?.styleId,
             wantsPlayback = wantsPlayback,
+            outgoingIndex = outgoing.currentMediaItemIndex,
+            startedElapsedMs = SystemClock.elapsedRealtime(),
+            effectiveDurationMs = effectiveDurationMs,
         )
-        if (targetIndex == outgoing.currentMediaItemIndex) {
-            Timber.tag(TAG).d(
-                "loop transition: mediaId=" + targetId + " index=" + targetIndex +
-                    " outgoingStartMs=" + transition.outgoingStartPositionMs +
-                    " incomingStartMs=" + transition.incomingStartPositionMs +
-                    " durationMs=" + transition.durationMs,
-            )
-        }
+        Timber.tag(TAG).i(
+            "transition begin: mediaId=" + targetId + " outIdx=" + transition.outgoingIndex +
+                " inIdx=" + targetIndex + " outPos=" + transition.outgoingStartPositionMs +
+                " outDur=" + observedOutDurationMs + " inStartPos=" + transition.incomingStartPositionMs +
+                " durationMs=" + transition.durationMs + " effDurationMs=" + effectiveDurationMs +
+                " style=" + plan?.styleId + " pwr=" + wantsPlayback,
+        )
         preRollJob?.cancel()
         preRollJob = null
         activeTransition = transition
@@ -1824,8 +1938,20 @@ class AutoMixController internal constructor(
                     incomingLaneProgress,
                 )
                 applyStyleFilters(transition, outgoingDspProgress, incomingDspProgress)
-                if (progress >= 1f || transition.outgoingDeck.playbackState == Player.STATE_ENDED) {
-                    finishTransition(transition.wantsPlayback)
+                val finishReason = autoMixTransitionFinishReason(
+                    progress = progress,
+                    elapsedMs = SystemClock.elapsedRealtime() - transition.startedElapsedMs,
+                    effectiveDurationMs = transition.effectiveDurationMs,
+                    outgoingPositionMs = outgoingPositionMs,
+                    outgoingDurationMs = transition.outgoingDeck.duration,
+                    outgoingPlaybackState = transition.outgoingDeck.playbackState,
+                    outgoingItemChanged =
+                        transition.outgoingDeck.currentMediaItem?.mediaId != transition.outgoingMediaId ||
+                            (transition.outgoingEntryId != null &&
+                                transition.outgoingDeck.currentMediaItem?.queueEntryId != transition.outgoingEntryId),
+                )
+                if (finishReason != null) {
+                    finishTransition(transition.wantsPlayback, finishReason = finishReason)
                     return@launch
                 }
                 val status = _status.value
@@ -1905,45 +2031,88 @@ class AutoMixController internal constructor(
         incomingStartStateKey = null
     }
 
-    private fun finishTransition(wantsPlayback: Boolean) {
+    private fun finishTransition(wantsPlayback: Boolean, finishReason: String = "callback") {
         val transition = activeTransition ?: return
+        if (transition.finishing) return
+        transition.finishing = true
         preRollJob?.cancel()
         preRollJob = null
         incomingPreRollStarted = false
         clearPitchPlans()
         resetAutoMixFilters()
+        val incoming = transition.incomingDeck
         if (player.activeDeck !== transition.outgoingDeck ||
-            player.standbyDeck !== transition.incomingDeck ||
+            player.standbyDeck !== incoming ||
             !isAutoMixPromotionReady(
                 expectedMediaId = transition.incomingMediaId,
                 expectedEntryId = transition.incomingEntryId,
                 expectedIndex = transition.incomingTargetIndex,
-                currentMediaId = transition.incomingDeck.currentMediaItem?.mediaId,
-                currentEntryId = transition.incomingDeck.currentMediaItem?.queueEntryId,
-                currentIndex = transition.incomingDeck.currentMediaItemIndex,
-                playbackState = transition.incomingDeck.playbackState,
-                hasPlayerError = transition.incomingDeck.playerError != null,
+                currentMediaId = incoming.currentMediaItem?.mediaId,
+                currentEntryId = incoming.currentMediaItem?.queueEntryId,
+                currentIndex = incoming.currentMediaItemIndex,
+                playbackState = incoming.playbackState,
+                hasPlayerError = incoming.playerError != null,
+                allowBuffering = finishReason != "wall-deadline",
             )
         ) {
-            cancelTransition(prepareAfterCancel = true, smoothRecovery = true)
+            Timber.tag(TAG).i(
+                "finishTransition guard failed: finishReason=" + finishReason +
+                    " inState=" + incoming.playbackState + " inPos=" + incoming.currentPosition +
+                    " inIdx=" + incoming.currentMediaItemIndex + "/" + transition.incomingTargetIndex +
+                    " inId=" + incoming.currentMediaItem?.mediaId +
+                    " outState=" + transition.outgoingDeck.playbackState +
+                    " outPos=" + transition.outgoingDeck.currentPosition,
+            )
+            cancelTransition(prepareAfterCancel = true, smoothRecovery = true, reason = "finish-guard-failed")
             return
         }
+        Timber.tag(TAG).i(
+            "transition finish: reason=" + finishReason + " outPos=" + transition.outgoingDeck.currentPosition +
+                " inPos=" + incoming.currentPosition + " inState=" + incoming.playbackState,
+        )
         transitionJob?.cancel()
         transitionJob = null
-        activeTransition = null
-        // Keep pauseAtEndOfMediaItems=true until we know whether this is a tail hold; never let
-        // oldActive auto-advance in the gap between promotion and tail guarding.
-        transition.incomingDeck.volume = 1f
-        if (transition.incomingDeck.playbackParameters != PlaybackParameters.DEFAULT) {
-            transition.incomingDeck.playbackParameters = PlaybackParameters.DEFAULT
-        }
-        transition.incomingDeck.playWhenReady = wantsPlayback
-
         isPromotingDeck = true
-        val oldActive = try {
-            player.promoteStandby()
+        val oldActive: ExoPlayer = try {
+            // Keep activeTransition non-null (and isTransitioning true) through promotion so
+            // MusicService / AudioPlayer cannot start a volume fade in the promotion window.
+            incoming.volume = 1f
+            if (incoming.playbackParameters != PlaybackParameters.DEFAULT) {
+                incoming.playbackParameters = PlaybackParameters.DEFAULT
+            }
+            incoming.playWhenReady = wantsPlayback
+            val promotedOld = player.promoteStandby()
+            incoming.volume = 1f
+            promotedOld
         } finally {
+            activeTransition = null
             isPromotingDeck = false
+        }
+        // Belt-and-suspenders health check: a promoted deck must never stay ENDED/IDLE while the
+        // user wants playback (Media3's setPlayWhenReady(true) alone cannot restart STATE_ENDED).
+        val promotedEntryId = transition.incomingEntryId
+        val seekGenAtPromote = externalDiscontinuityGeneration
+        scope.launch {
+            delay(600L)
+            if (released || player.activeDeck !== incoming) return@launch
+            if (externalDiscontinuityGeneration != seekGenAtPromote) return@launch
+            if (incoming.currentMediaItem?.mediaId != transition.incomingMediaId ||
+                (promotedEntryId != null && incoming.currentMediaItem?.queueEntryId != promotedEntryId)
+            ) return@launch
+            if (wantsPlayback && player.playWhenReady && incoming.playerError == null) {
+                if (incoming.playbackState == Player.STATE_ENDED) {
+                    incoming.seekToDefaultPosition()
+                    incoming.play()
+                } else if (incoming.playbackState == Player.STATE_IDLE) {
+                    incoming.prepare()
+                    incoming.play()
+                }
+            }
+            Timber.tag(TAG).i(
+                "post-promote check: state=" + incoming.playbackState + " pwr=" + player.playWhenReady +
+                    " isPlaying=" + incoming.isPlaying + " pos=" + incoming.currentPosition +
+                    " vol=" + incoming.volume,
+            )
         }
         _status.value = _status.value.copy(active = false, progress = 1f, styleName = null)
         _mixTracks.value = _mixTracks.value?.copy(completed = true)
@@ -1954,15 +2123,14 @@ class AutoMixController internal constructor(
             pcmSupported = smartState?.pcmSupported == true,
             oldActiveMediaId = oldActive.currentMediaItem?.mediaId,
             outgoingMediaId = transition.outgoingMediaId,
-        )
+        ) && smartState?.tailFinished != true && oldActive.playbackState != Player.STATE_ENDED
         if (transition.outgoingDeck.pauseAtEndOfMediaItems) transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
         if (smartTail) {
             // SmartPcm (KotlinSmartPcm) emits its 5-6 s reverb tail after the outgoing PCM ends.
             // Critical: trim all queue items after the outgoing item AND set repeatMode OFF so
             // the moment Fortnight finishes, oldActive reaches STATE_ENDED (queueEndOfStream ->
             // SmartPcm synthesizes its tail) instead of auto-advancing to Sensitive Dance at 0 s
-            // on top of the promoted deck. Also pauseAtEndOfMediaItems(true) stays off only on
-            // this single-item list, which ends playback on its last item.
+            // on top of the promoted deck.
             tailGuardQueueTrim(
                 curIndex = oldActive.currentMediaItemIndex,
                 mediaItemCount = oldActive.mediaItemCount,
@@ -2007,6 +2175,7 @@ class AutoMixController internal constructor(
         oldActive.volume = 0f
         oldActive.playbackParameters = PlaybackParameters.DEFAULT
         if (oldActive.pauseAtEndOfMediaItems) oldActive.setPauseAtEndOfMediaItems(false)
+        player.activeDeck.volume = 1f
         clearPreparedState(resetRetry = true)
         prepareNext(force = true)
         // A transition completes via promoteStandby, where onMediaItemTransition returns early:
@@ -2072,6 +2241,7 @@ class AutoMixController internal constructor(
             // path, not just smoothRecovery; arm end-pause recovery so a queued pause is caught.
             endPauseRecovery.arm(transition.outgoingMediaId, transition.outgoingEntryId)
         }
+        transition?.finishing = true
         transitionJob?.cancel()
         transitionJob = null
         activeTransition = null
@@ -2083,8 +2253,10 @@ class AutoMixController internal constructor(
             transition.incomingDeck.playWhenReady = false
         }
         clearStandby(resetRetry = false)
-        if (smoothRecovery && transition != null &&
-            player.activeDeck === transition.outgoingDeck && transition.outgoingDeck.isPlaying
+        if (smoothRecovery && transition != null && shouldKeepPlayingOutgoing &&
+            player.activeDeck === transition.outgoingDeck &&
+            transition.outgoingDeck.playbackState == Player.STATE_READY &&
+            transition.outgoingDeck.playWhenReady
         ) {
             recoverOutgoingDeck(transition.outgoingDeck, prepareAfterCancel)
             return
@@ -2092,9 +2264,22 @@ class AutoMixController internal constructor(
         transition?.outgoingDeck?.let {
             it.volume = 1f
             it.playbackParameters = PlaybackParameters.DEFAULT
-            if (shouldKeepPlayingOutgoing && !it.playWhenReady) {
-                // It already paused at end-of-media before we disarmed pauseAtEnd; resume it.
-                it.playWhenReady = true
+            if (shouldKeepPlayingOutgoing && transition.wantsPlayback) {
+                if (it.playbackState == Player.STATE_IDLE) it.prepare()
+                if (it.playbackState == Player.STATE_ENDED) {
+                    // In Media3, setting playWhenReady=true on STATE_ENDED is a no-op: seek first.
+                    val dur = it.duration
+                    val safePos = if (dur > 0L && dur != C.TIME_UNSET) {
+                        minOf(it.currentPosition.coerceAtLeast(0L), (dur - 300L).coerceAtLeast(0L))
+                    } else {
+                        0L
+                    }
+                    it.seekTo(it.currentMediaItemIndex.coerceAtLeast(0), safePos)
+                }
+                if (!it.playWhenReady || it.playbackState == Player.STATE_ENDED) {
+                    it.playWhenReady = true
+                }
+                endPauseRecovery.arm(transition.outgoingMediaId, transition.outgoingEntryId)
             }
         }
         if (prepareAfterCancel) prepareNext(force = true)
@@ -2195,7 +2380,7 @@ class AutoMixController internal constructor(
         if (deck.currentMediaItem?.mediaId != targetId || deck.currentMediaItemIndex != targetIndex) return
         Timber.tag(TAG).w(error, "Standby deck failed for %s", targetId)
         if (isTransitioning) {
-            cancelTransition(prepareAfterCancel = false, smoothRecovery = true)
+            cancelTransition(prepareAfterCancel = false, smoothRecovery = true, reason = "standby-deck-error")
         } else {
             clearStandby(resetRetry = false)
         }
@@ -2472,7 +2657,9 @@ internal fun isAutoMixPromotionReady(
     currentIndex: Int,
     playbackState: Int,
     hasPlayerError: Boolean,
-): Boolean = !hasPlayerError && playbackState == Player.STATE_READY &&
+    allowBuffering: Boolean = false,
+): Boolean = !hasPlayerError &&
+    (playbackState == Player.STATE_READY || (allowBuffering && playbackState == Player.STATE_BUFFERING)) &&
     currentMediaId == expectedMediaId && currentEntryId == expectedEntryId && currentIndex == expectedIndex
 
 internal fun isAutoMixStandbyReady(
@@ -2554,7 +2741,7 @@ internal fun autoMixPreRollShouldReset(
     preRollStartedElapsedMs: Long,
     currentPositionMs: Long,
     outgoingStartMs: Long,
-    timeoutMs: Long = 12_000L,
+    timeoutMs: Long = 5_000L,
 ): Boolean {
     if (!incomingPreRollStarted) return false
     if (preRollStartedElapsedMs > 0L && nowElapsedMs - preRollStartedElapsedMs > timeoutMs) return true
@@ -2570,11 +2757,59 @@ internal fun autoMixOutgoingReachedBoundary(
     outgoingPositionMs: Long,
     observedDurationMs: Long,
     playbackState: Int,
+    marginMs: Long = 150L,
 ): Boolean {
     if (playbackState == Player.STATE_ENDED) return true
     return observedDurationMs > 0L &&
         observedDurationMs != C.TIME_UNSET &&
-        outgoingPositionMs >= observedDurationMs - 150L
+        outgoingPositionMs >= observedDurationMs - marginMs
+}
+
+/**
+ * Overlap duration clamped so the overlap ends at least [marginMs] before outgoing asset EOF
+ * whenever the outgoing duration is known. Plans such as DeadAir and tail-anchored crossfades end
+ * at (or within 1-50 ms of) EOF; without clamping the overlap finishes at wall-clock headroom or
+ * boundary instead of racing ExoPlayer's natural item auto-advance.
+ */
+internal fun autoMixEffectiveOverlapDurationMs(
+    planDurationMs: Long?,
+    fallbackDurationMs: Long,
+    outgoingPositionMs: Long,
+    outgoingDurationMs: Long,
+    marginMs: Long = 150L,
+): Long {
+    val baseMs = autoMixTransitionDurationMs(planDurationMs, fallbackDurationMs)
+    if (outgoingDurationMs <= 0L || outgoingDurationMs == C.TIME_UNSET) return baseMs
+    val headroomMs = outgoingDurationMs - outgoingPositionMs - marginMs
+    return if (headroomMs >= baseMs) baseMs else headroomMs.coerceAtLeast(AUTO_MIX_MIN_PLAN_TRANSITION_MS)
+}
+
+/**
+ * Decides when an active overlap must finish, independent of position-only progress.
+ *
+ * Position-derived progress (min of the two lanes, monotonic) can stall forever when one deck
+ * buffers or its audio processor stalls, and previously left two decks stuck at the transition
+ * point with no timeout until the user skipped. Wall-clock deadline (elapsedMs >= effectiveDurationMs)
+ * and pre-EOF boundary checks guarantee completion even when positions never advance.
+ */
+internal fun autoMixTransitionFinishReason(
+    progress: Float,
+    elapsedMs: Long,
+    effectiveDurationMs: Long,
+    outgoingPositionMs: Long,
+    outgoingDurationMs: Long,
+    outgoingPlaybackState: Int,
+    outgoingItemChanged: Boolean,
+    marginMs: Long = 150L,
+): String? {
+    if (outgoingItemChanged) return "outgoing-item-changed"
+    if (outgoingPlaybackState == Player.STATE_ENDED) return "outgoing-state-ended"
+    if (progress >= 1f) return "progress"
+    if (autoMixOutgoingReachedBoundary(outgoingPositionMs, outgoingDurationMs, outgoingPlaybackState, marginMs)) {
+        return "boundary"
+    }
+    if (elapsedMs >= effectiveDurationMs) return "wall-deadline"
+    return null
 }
 
 internal fun autoMixShouldBeginTransition(

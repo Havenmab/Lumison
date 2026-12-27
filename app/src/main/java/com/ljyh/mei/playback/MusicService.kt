@@ -512,7 +512,7 @@ class MusicService : MediaLibraryService(),
         // 唱歌开着的时候自动混音必须停（关掉唱歌会自动恢复，不改用户的设置）。
         autoMixController.setKaraokeActive(KaraokeRuntimeState.snapshot().enabled)
         audioPlayer = AudioPlayer(player) {
-            autoMixController.isTransitioning || audioOutputMode == AudioOutputMode.UsbBitPerfect
+            autoMixController.isManagingPlayback || audioOutputMode == AudioOutputMode.UsbBitPerfect
         }
         val singletonImageLoader = SingletonImageLoader.get(this)
         mediaSession = MediaLibrarySession.Builder(this, ExternalMediaPlayer(player), LibrarySessionCallback())
@@ -1051,12 +1051,16 @@ class MusicService : MediaLibraryService(),
                 stallRecoveryAttempts = 0
             }
         }
+        Timber.tag("MusicService").i(
+            "playWhenReady=%s reason=%s state=%s pos=%s dur=%s vol=%s",
+            playWhenReady, reason, player.playbackState, player.currentPosition, player.duration, player.volume,
+        )
         updateAudioEffectSession()
         if (!::audioPlayer.isInitialized) return
         if (audioOutputMode == AudioOutputMode.UsbBitPerfect) return
         if (
             ::autoMixController.isInitialized &&
-            autoMixController.isTransitioning
+            autoMixController.isManagingPlayback
         ) {
             // Cancel any fade animator left over from before transition; its onAnimationEnd
             // must never overwrite AutoMix's per-deck gain envelopes after promotion.
@@ -2345,8 +2349,9 @@ class MusicService : MediaLibraryService(),
         if (isRefreshingPlaybackSource) return
         // Which item the player moved to, and why: a skip with no preceding error is otherwise invisible.
         Timber.tag("MusicService").d(
-            "media item %s (reason=%s, state=%s, duration=%s, position=%s)",
+            "media item %s (reason=%s, state=%s, duration=%s, position=%s, pwr=%s, vol=%s)",
             mediaItem?.mediaId, reason, player.playbackState, player.duration, player.currentPosition,
+            player.playWhenReady, player.volume,
         )
         mediaItem?.metadata?.takeIf { it.stationStream == null }?.let { mediaUriProvider.rememberTrack(it, mediaItem.mediaId) }
         // A different item may refresh once more; the same one must not.

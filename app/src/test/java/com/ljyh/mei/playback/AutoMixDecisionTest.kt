@@ -23,6 +23,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.sqrt
@@ -790,5 +791,112 @@ class AutoMixDecisionTest {
         assertTrue(autoMixOutgoingReachedBoundary(outgoingPositionMs = 199_860L, observedDurationMs = 200_000L, playbackState = Player.STATE_READY))
         assertTrue(autoMixOutgoingReachedBoundary(outgoingPositionMs = 0L, observedDurationMs = 0L, playbackState = Player.STATE_ENDED))
         assertFalse(autoMixOutgoingReachedBoundary(outgoingPositionMs = 199_900L, observedDurationMs = C.TIME_UNSET, playbackState = Player.STATE_READY))
+    }
+@Test
+    fun overlapDurationClampsToOutgoingHeadroomBeforeEof() {
+        // Plenty of headroom: keep the plan's duration.
+        assertEquals(
+            6_126L,
+            autoMixEffectiveOverlapDurationMs(6_126L, 8_000L, outgoingPositionMs = 200_000L, outgoingDurationMs = 229_022L),
+        )
+        // DeadAir / tail crossfade plan ending at EOF: clamp so overlap ends 150ms before asset end.
+        assertEquals(
+            2_689L,
+            autoMixEffectiveOverlapDurationMs(2_795L, 8_000L, outgoingPositionMs = 188_830L, outgoingDurationMs = 191_669L),
+        )
+        // Tiny remaining headroom still respects minimum floor so finish logic stays bounded.
+        assertEquals(
+            AUTO_MIX_MIN_PLAN_TRANSITION_MS,
+            autoMixEffectiveOverlapDurationMs(6_000L, 8_000L, outgoingPositionMs = 199_900L, outgoingDurationMs = 200_000L),
+        )
+        // Unknown duration: leave duration unchanged.
+        assertEquals(
+            2_000L,
+            autoMixEffectiveOverlapDurationMs(2_000L, 8_000L, outgoingPositionMs = 10_000L, outgoingDurationMs = 0L),
+        )
+    }
+
+    @Test
+    fun transitionFinishesOnWallClockDeadlineWhenDeckPositionsStall() {
+        // Neither position moves (e.g. buffering / audio processor stall) and progress stays low.
+        assertNull(
+            autoMixTransitionFinishReason(
+                progress = 0.25f, elapsedMs = 4_000L, effectiveDurationMs = 6_000L,
+                outgoingPositionMs = 190_000L, outgoingDurationMs = 191_669L,
+                outgoingPlaybackState = Player.STATE_READY, outgoingItemChanged = false,
+            ),
+        )
+        assertEquals(
+            "wall-deadline",
+            autoMixTransitionFinishReason(
+                progress = 0.25f, elapsedMs = 6_000L, effectiveDurationMs = 6_000L,
+                outgoingPositionMs = 190_000L, outgoingDurationMs = 191_669L,
+                outgoingPlaybackState = Player.STATE_READY, outgoingItemChanged = false,
+            ),
+        )
+        // Stuck in STATE_BUFFERING with frozen position still finishes on wall clock.
+        assertEquals(
+            "wall-deadline",
+            autoMixTransitionFinishReason(
+                progress = 0.05f, elapsedMs = 10_000L, effectiveDurationMs = 10_000L,
+                outgoingPositionMs = 172_625L, outgoingDurationMs = 191_669L,
+                outgoingPlaybackState = Player.STATE_BUFFERING, outgoingItemChanged = false,
+            ),
+        )
+    }
+
+    @Test
+    fun transitionFinishesBeforeOutgoingNaturalAdvanceAndRollover() {
+        // 44ms-headroom plan: overlap must finish at boundary before outgoing auto-advances (reason=1).
+        assertEquals(
+            "boundary",
+            autoMixTransitionFinishReason(
+                progress = 0.97f, elapsedMs = 2_750L, effectiveDurationMs = 2_689L,
+                outgoingPositionMs = 191_560L, outgoingDurationMs = 191_669L,
+                outgoingPlaybackState = Player.STATE_READY, outgoingItemChanged = false,
+            ),
+        )
+        assertEquals(
+            "outgoing-state-ended",
+            autoMixTransitionFinishReason(
+                progress = 0.5f, elapsedMs = 100L, effectiveDurationMs = 2_000L,
+                outgoingPositionMs = 0L, outgoingDurationMs = 0L,
+                outgoingPlaybackState = Player.STATE_ENDED, outgoingItemChanged = false,
+            ),
+        )
+        assertEquals(
+            "outgoing-item-changed",
+            autoMixTransitionFinishReason(
+                progress = 0.3f, elapsedMs = 500L, effectiveDurationMs = 2_000L,
+                outgoingPositionMs = 100L, outgoingDurationMs = 239_656L,
+                outgoingPlaybackState = Player.STATE_READY, outgoingItemChanged = true,
+            ),
+        )
+        assertEquals(
+            "progress",
+            autoMixTransitionFinishReason(
+                progress = 1f, elapsedMs = 2_000L, effectiveDurationMs = 2_000L,
+                outgoingPositionMs = 10_000L, outgoingDurationMs = 239_656L,
+                outgoingPlaybackState = Player.STATE_READY, outgoingItemChanged = false,
+            ),
+        )
+    }
+
+    @Test
+    fun promotionReadinessCanAllowBufferingDuringEarlyFinish() {
+        assertTrue(
+            isAutoMixPromotionReady(
+                expectedMediaId = "song", expectedEntryId = "e1", expectedIndex = 2,
+                currentMediaId = "song", currentEntryId = "e1", currentIndex = 2,
+                playbackState = Player.STATE_BUFFERING, hasPlayerError = false, allowBuffering = true,
+            ),
+        )
+        assertFalse(
+            isAutoMixPromotionReady(
+                expectedMediaId = "song", expectedEntryId = "e1", expectedIndex = 2,
+                currentMediaId = "song", currentEntryId = "e1", currentIndex = 2,
+                playbackState = Player.STATE_ENDED, hasPlayerError = false, allowBuffering = true,
+            ),
+        )
     }
 }

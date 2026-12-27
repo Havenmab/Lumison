@@ -96,6 +96,8 @@ class StableDeckPlayer(
     internal var onQueueItemsAdded: ((List<MediaItem>) -> Unit)? = null
     internal var onSeekRequested: (() -> Unit)? = null
     internal var onActiveDeckPromoted: (() -> Unit)? = null
+    internal var isPromotingDeckTransition: Boolean = false
+        private set
     internal var restartOnPreviousAfterThreeSeconds = true
     internal var isExternalMediaRequest: (() -> Boolean)? = null
 
@@ -251,18 +253,29 @@ class StableDeckPlayer(
     /** Promotes the already-playing standby deck without pausing or seeking it. */
     fun promoteStandby(): ExoPlayer {
         checkOnApplicationLooper()
-        val outgoingDeck = activeDeck
-        val incomingDeck = standbyDeck
+        if (isPromotingDeckTransition) return activeDeck
+        isPromotingDeckTransition = true
+        try {
+            val outgoingSlot = activeDeckIndex
+            val incomingSlot = 1 - activeDeckIndex
+            val outgoingDeck = decks[outgoingSlot]
+            val incomingDeck = decks[incomingSlot]
 
-        outgoingDeck.setHandleAudioBecomingNoisy(false)
-        applyDeckAudioAttributes(1 - activeDeckIndex, focus = false)
-        incomingDeck.setHandleAudioBecomingNoisy(true)
+            outgoingDeck.setHandleAudioBecomingNoisy(false)
+            incomingDeck.setHandleAudioBecomingNoisy(true)
 
-        activeDeckIndex = 1 - activeDeckIndex
-        applyDeckAudioAttributes(activeDeckIndex, focus = handlesAudioFocus)
-        setPlayer(incomingDeck)
-        onActiveDeckPromoted?.invoke()
-        return outgoingDeck
+            // Release outgoing focus handling BEFORE incoming requests audio focus. Each deck
+            // gets setAudioAttributes exactly once (previous code targeted incoming twice and
+            // never cleared focus handling on outgoing).
+            applyDeckAudioAttributes(outgoingSlot, focus = false)
+            activeDeckIndex = incomingSlot
+            applyDeckAudioAttributes(incomingSlot, focus = handlesAudioFocus)
+            setPlayer(incomingDeck)
+            onActiveDeckPromoted?.invoke()
+            return outgoingDeck
+        } finally {
+            isPromotingDeckTransition = false
+        }
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
