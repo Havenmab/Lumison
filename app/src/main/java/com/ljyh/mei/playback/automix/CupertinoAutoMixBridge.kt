@@ -611,32 +611,18 @@ object CupertinoAutoMixBridge {
         // independent providers.
         val pairLoudness = !outgoingLoudness.isNullOrEmpty() && !incomingLoudness.isNullOrEmpty()
         // Bridge DeadAir looks back up to 30 s of quiet tail (native 10 s leaves the first ~10 s
-        // of a 20 s silent ending playing alone); native -30/-50 dB thresholds and positive-length
-        // rule are unchanged. Durations align to curve coverage on large divergence so the native
-        // <2 s map-end gate isn't spuriously failed by a truncated local curve.
+        // of a 20 s silent ending playing alone); native -30/-50 dB thresholds, positive-length
+        // rule and the <2 s curve-to-EOF alignment check are all preserved so a truncated curve
+        // can never trigger a mid-song transition.
         val outSamples = outgoingLoudness.orEmpty()
         val inSamples = incomingLoudness.orEmpty()
-        val deadAirOutDuration = if (
-            outSamples.isNotEmpty() && abs(outSamples.last().songTime - catalogOutgoingSeconds) >= 1.5
-        ) {
-            outSamples.last().songTime.coerceAtLeast(1.0)
-        } else {
-            catalogOutgoingSeconds
-        }
-        val deadAirInDuration = if (
-            inSamples.isNotEmpty() && abs(inSamples.last().songTime - catalogIncomingSeconds) >= 1.5
-        ) {
-            inSamples.last().songTime.coerceAtLeast(1.0)
-        } else {
-            catalogIncomingSeconds
-        }
         val deadAir = if (pairLoudness &&
             catalogOutgoingSeconds.isFinite() && catalogOutgoingSeconds > 0.0 &&
             catalogIncomingSeconds.isFinite() && catalogIncomingSeconds > 0.0
         ) {
             FallbackStyle.deadAirRegions(
-                outSamples, deadAirOutDuration,
-                inSamples, deadAirInDuration,
+                outSamples, catalogOutgoingSeconds,
+                inSamples, catalogIncomingSeconds,
                 tailLookbackSeconds = 30.0,
             )
         } else {
@@ -648,7 +634,8 @@ object CupertinoAutoMixBridge {
         val deadAirChoice = if (
             deadAir != null && gapless != null && gapless.size == 2 &&
             deadAir.outgoing.end > deadAir.outgoing.start &&
-            deadAir.incoming.end > deadAir.incoming.start
+            deadAir.incoming.end > deadAir.incoming.start &&
+            deadAir.outgoing.end >= catalogOutgoingSeconds - 3.0
         ) {
             deadAir to gapless
         } else {

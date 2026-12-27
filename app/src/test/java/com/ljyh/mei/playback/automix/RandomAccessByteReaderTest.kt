@@ -56,6 +56,7 @@ class RandomAccessByteReaderTest {
         val tail = ByteArray(64)
         assertEquals(20, reader.readAt(980L, tail, 0, 64))
         reader.close()
-        sources.forEach { }
+        // After close, non-zero reads must return -1 (EOF), never 0 (which loops MediaExtractor).
+        assertEquals(-1, reader.readAt(0L, ByteArray(16), 0, 16))
     }
 }

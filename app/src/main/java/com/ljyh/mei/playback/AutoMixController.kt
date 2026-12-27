@@ -704,6 +704,9 @@ class AutoMixController internal constructor(
                 )
             }
             if (smartPlan == null) {
+                // Do not cancel or clear a still-running analysis on a cache-only fallback miss.
+                if (analysisTask.isPending) return
+                fallbackAttempted = true
                 releaseStandbyForResolvedPair()
                 return
             }

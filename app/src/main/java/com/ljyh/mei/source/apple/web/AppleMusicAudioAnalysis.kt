@@ -101,16 +101,9 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
         )
         val base = body?.children("data")?.firstOrNull()?.child("attributes")
             ?.let(::parse)
-        if (base == null) {
-            // Only remember a miss on a server answer that truly had nothing usable: a network
-            // failure (body == null) must never blacklist a song in [missing] for the process.
-            if (body != null && cacheMiss) {
-                if (missing.size >= MAX_CACHED) missing.clear()
-                missing += id
-            }
-        }
+        val serverDataArray = body?.get("data")?.takeIf { it.isJsonArray }
         var analysis = base
-        if (base != null && base.flexEvents.isEmpty()) {
+        if (base == null || base.flexEvents.isEmpty()) {
             // flexml is a separate catalog resource; fetch it even when audio-analysis omitted
             // beats (HappyCoaster keeps its beat/bar/section grid in flexml-analysis).
             val flex = fetch(
@@ -119,10 +112,22 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
             )
             if (flex != null) {
                 val flexEvents = parseFlexEvents(flex)
-                if (flexEvents.isNotEmpty()) analysis = base.copy(flexEvents = flexEvents)
+                if (flexEvents.isNotEmpty()) {
+                    analysis = if (base != null) {
+                        base.copy(flexEvents = flexEvents)
+                    } else {
+                        AppleAudioAnalysis(bpm = 0.0, flexEvents = flexEvents)
+                    }
+                }
             }
         }
         if (analysis != null) analysis = analysis.withFlexBeatGridIfMissing()
+        if (analysis == null && serverDataArray != null && cacheMiss) {
+            // Only remember a miss on a real data array that had nothing usable (never on network
+            // failures or non-data error bodies that could be transient).
+            if (missing.size >= MAX_CACHED) missing.clear()
+            missing += id
+        }
         if (analysis != null) {
             if (cache.size >= MAX_CACHED) cache.clear()
             cache[id] = analysis
@@ -244,7 +249,7 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
             ) ?: continue
             for (row in body.children("data")) {
                 val id = row.text("id") ?: continue
-                val analysis = row.child("attributes")?.let(::parse) ?: continue
+                val analysis = row.child("attributes")?.let(::parse)?.withFlexBeatGridIfMissing() ?: continue
                 result[id] = analysis
                 if (cache.size >= MAX_CACHED) cache.clear()
                 cache[id] = analysis

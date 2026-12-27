@@ -284,19 +284,19 @@ internal fun planSpatialEmergencyFallback(
             return SpatialPlannedOutcome(candidate, mapped.plan, outgoingPolicy.isSpatialized, incomingPolicy.isSpatialized)
         }
     }
-    if (pairComplexity != SpatialTransitionComplexity.FALLBACK_ONLY || forceCrossfade) {
-        val crossfade = CupertinoAutoMixBridge.fallbackPlan(
-            outgoing = outgoing,
-            incoming = incoming,
-            catalog = catalog,
-            currentOutgoingPositionMs = currentOutgoingPositionMs,
-            allowUnknownIncoming = allowUnknownIncoming,
-            allowLateStart = true,
-            allowDeadAir = false,
-        ) ?: return null
-        convert(crossfade.plan)?.let { mapped ->
-            return SpatialPlannedOutcome(crossfade, mapped.plan, outgoingPolicy.isSpatialized, incomingPolicy.isSpatialized)
-        }
+    // DeadAir (or candidate) failed spatial conversion: always try style 1 crossfade as a last
+    // resort (FALLBACK_ONLY also allows FALLBACK_CROSSFADE), instead of returning no transition.
+    val crossfade = CupertinoAutoMixBridge.fallbackPlan(
+        outgoing = outgoing,
+        incoming = incoming,
+        catalog = catalog,
+        currentOutgoingPositionMs = currentOutgoingPositionMs,
+        allowUnknownIncoming = allowUnknownIncoming,
+        allowLateStart = true,
+        allowDeadAir = false,
+    ) ?: return null
+    convert(crossfade.plan)?.let { mapped ->
+        return SpatialPlannedOutcome(crossfade, mapped.plan, outgoingPolicy.isSpatialized, incomingPolicy.isSpatialized)
     }
     return null
 }

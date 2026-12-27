@@ -242,6 +242,17 @@ internal class LocalLoudnessEngine<S>(
             null
         }
         if (loudness == null) return null
+        // A stream read error that MediaExtractor read as EOF can yield a partial PCM prefix;
+        // never cache a curve that stops far short of the requested song duration, or Gapless
+        // would anchor on a fake mid-song tail.
+        val expectedMs = if (durationHintMs > 0L) minOf(durationHintMs, MAX_ENGINE_HINT_CAP_MS) else 0L
+        if (expectedMs > 0L && loudness.durationMs < expectedMs - 2_000L) {
+            Timber.tag(TAG).w(
+                "Local loudness decode stopped short: mediaId=" + mediaId +
+                    " decodedMs=" + loudness.durationMs + " expectedMs=" + expectedMs,
+            )
+            return null
+        }
         currentCoroutineContext().ensureActive()
         val job = currentCoroutineContext()[Job]
         return synchronized(lock) {
@@ -259,6 +270,7 @@ internal class LocalLoudnessEngine<S>(
     companion object {
         private const val TAG = "LocalLoudnessAnalyzer"
         private const val CACHE_CAPACITY = 8
+        private const val MAX_ENGINE_HINT_CAP_MS = 299_000L
     }
 }
 
