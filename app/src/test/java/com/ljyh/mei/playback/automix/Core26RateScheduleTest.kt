@@ -134,4 +134,33 @@ class Core26RateScheduleTest {
             assertTrue(decision.plan.incomingRateLane!!.steps.all { it.rate < 1.4f })
         }
     }
+@Test
+    fun core26HalfAndDoubleTempoRelationshipsNeverUseLiteralTwoX() {
+        var sawHalf = false
+        var sawDouble = false
+        for ((outBpm, inBpm) in listOf(120.0 to 62.0, 62.0 to 120.0, 120.0 to 240.0, 120.0 to 64.0)) {
+            val decision = CupertinoAutoMixBridge.plan(
+                outgoing = track(150_000L, outBpm),
+                incoming = track(120_000L, inBpm),
+                catalog = catalog,
+                core = PlannerCore.CORE26,
+            )
+            assertNotNull(decision)
+            decision!!
+            if (decision.relationship < 1.0) sawHalf = true
+            if (decision.relationship > 1.0) sawDouble = true
+            val plan = decision.plan
+            // Placeholder path emitted literal 2.0 here; half/double beat-aligned ratios stay ~1x.
+            assertTrue("outEnd=" + plan.outgoingEndRate, plan.outgoingEndRate > 0.75f && plan.outgoingEndRate < 1.35f)
+            assertTrue("inStart=" + plan.incomingStartRate, plan.incomingStartRate > 0.75f && plan.incomingStartRate < 1.35f)
+            val outLane = plan.outgoingRateLane!!
+            val inLane = plan.incomingRateLane!!
+            assertTrue(outLane.steps.all { it.rate > 0.6f && it.rate < 1.4f })
+            assertTrue(inLane.steps.all { it.rate > 0.6f && it.rate < 1.4f })
+            assertEquals(outLane.steps.last().transitionEndSec, inLane.steps.last().transitionEndSec, 1e-6)
+            assertEquals(plan.durationMs / 1000.0, outLane.steps.last().transitionEndSec, 0.01)
+            assertEquals(1.0, inLane.steps.last().rate.toDouble(), 0.04)
+        }
+        assertTrue("expected both half-time and double-time relationships exercised", sawHalf && sawDouble)
+    }
 }

@@ -318,7 +318,7 @@ object CupertinoAutoMixBridge {
         // build the shared beat schedule from the selected spans post-selection so the time-pitch
         // engine receives real BPM ratios (~1.03x / ~0.97x) instead of literal 2x speed.
         val scheduledDecision = if (
-            core == PlannerCore.CORE26 && decision.family != null && decision.scheduleAdmission == null
+            core == PlannerCore.CORE26 && decision.scheduleAdmission == null
         ) {
             val core26Admission = core26BeatScheduleAdmission(styleDef, decision, outgoingInfo, incomingInfo)
             if (core26Admission != null) decision.copy(scheduleAdmission = core26Admission) else decision
@@ -1294,18 +1294,20 @@ object CupertinoAutoMixBridge {
         val inRamps = ScheduleAdmission.resolveLaneRamps(
             style, false, decision.incoming.startSec, decision.incoming.endSec, inBeatSpan,
         )
+        val outDownbeats = ScheduleAdmission.downbeatSongTimes(decision.outgoing, outSong.downbeatTimes)
+        val inDownbeats = ScheduleAdmission.downbeatSongTimes(decision.incoming, inSong.downbeatTimes)
         val schedule = ScheduleAdmission.alignedBeatSchedule27(
             outgoing = decision.outgoing,
             incoming = decision.incoming,
             outgoingRamps = outRamps,
             incomingRamps = inRamps,
-            outgoingDownbeats = ScheduleAdmission.downbeatSongTimes(decision.outgoing, outSong.downbeatTimes),
-            incomingDownbeats = ScheduleAdmission.downbeatSongTimes(decision.incoming, inSong.downbeatTimes),
+            outgoingDownbeats = outDownbeats,
+            incomingDownbeats = inDownbeats,
         ) ?: return null
         return ScheduleAdmission.Result(
             outcome = ScheduleAdmission.Outcome.ADMITTED,
-            outgoingBars = decision.outgoing.bars,
-            incomingBars = decision.incoming.bars,
+            outgoingBars = (outDownbeats.size - 1).coerceAtLeast(0),
+            incomingBars = (inDownbeats.size - 1).coerceAtLeast(0),
             outgoingRamps = outRamps,
             incomingRamps = inRamps,
             schedule = schedule,
