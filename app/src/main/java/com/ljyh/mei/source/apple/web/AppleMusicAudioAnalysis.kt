@@ -7,6 +7,8 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlin.math.round
+import kotlin.math.roundToLong
 import timber.log.Timber
 
 /**
@@ -44,6 +46,9 @@ data class AppleAudioAnalysis(
     val flexEvents: List<AppleFlexEvent> = emptyList(),
     /** Host AudioAnalysis.loudnessCurve (Float[] values), available with extend=loudnessCurve. */
     val loudnessCurve: List<Double> = emptyList(),
+    /** Apple's published fadeOut window (ms), available with extend=fades; -1 when absent. */
+    val fadeOutStartMs: Long = -1L,
+    val fadeOutEndMs: Long = -1L,
 )
 
 /** One decoded flexml-analysis videoEvents marker. */
@@ -88,30 +93,36 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
             ?: return null
         cache[id]?.let { return it }
         if (missing.contains(id)) return null
-        val base = fetch(
+        val body = fetch(
             "/v1/catalog/%s/songs/%s/audio-analysis".format(http.storefront(), id),
             id,
-            mapOf("extend" to "loudnessCurve"),
-        )?.children("data")?.firstOrNull()?.child("attributes")?.let(::parse)
+            // Apple official requests both; fades carry the published fadeOut window too.
+            mapOf("extend" to "loudnessCurve,fades"),
+        )
+        val base = body?.children("data")?.firstOrNull()?.child("attributes")
+            ?.let(::parse)
         if (base == null) {
-            // A prefetch runs a whole track ahead; a transient failure must not turn into a
-            // permanent miss, so only the plan-time call remembers a miss.
-            if (cacheMiss) {
+            // Only remember a miss on a server answer that truly had nothing usable: a network
+            // failure (body == null) must never blacklist a song in [missing] for the process.
+            if (body != null && cacheMiss) {
                 if (missing.size >= MAX_CACHED) missing.clear()
                 missing += id
             }
         }
         var analysis = base
         if (base != null && base.flexEvents.isEmpty()) {
-            // flexml is a separate catalog resource; the app's audio-analysis model does not
-            // contain its event scores. It is public catalog data and answers with the same
-            // developer token; a miss leaves the beats/bars/structure fallback in place.
+            // flexml is a separate catalog resource; fetch it even when audio-analysis omitted
+            // beats (HappyCoaster keeps its beat/bar/section grid in flexml-analysis).
             val flex = fetch(
                 "/v1/catalog/%s/songs/%s/flexml-analysis".format(http.storefront(), id),
                 id + ":flexml",
             )
-            if (flex != null) analysis = base.copy(flexEvents = parseFlexEvents(flex))
+            if (flex != null) {
+                val flexEvents = parseFlexEvents(flex)
+                if (flexEvents.isNotEmpty()) analysis = base.copy(flexEvents = flexEvents)
+            }
         }
+        if (analysis != null) analysis = analysis.withFlexBeatGridIfMissing()
         if (analysis != null) {
             if (cache.size >= MAX_CACHED) cache.clear()
             cache[id] = analysis
@@ -229,7 +240,7 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
             val body = fetch(
                 "/v1/catalog/%s/audio-analysis".format(storefront),
                 chunk.first(),
-                mapOf("extend" to "loudnessCurve"),
+                mapOf("extend" to "loudnessCurve,fades"),
             ) ?: continue
             for (row in body.children("data")) {
                 val id = row.text("id") ?: continue
@@ -255,47 +266,8 @@ class AppleMusicAudioAnalysisSource @Inject constructor(
         null
     }
 
-    private fun parse(attributes: JsonObject): AppleAudioAnalysis? {
-        val beats = attributes.child("beats") ?: return null
-        val beatTimes = beats.longs("beatsInMilliseconds")
-        if (beatTimes.isEmpty()) return null
-        val bpm = attributes.child("bpm") ?: return null
-        val main = bpm.doubleNumber("main")?.takeIf { it > 0 } ?: return null
-        fun keyOf(section: String): String? = attributes.child("key")?.child(section)
-            ?.let { part -> listOfNotNull(part.text("tonic"), part.text("mode")).joinToString(" ") }
-            ?.takeIf(String::isNotBlank)
-        val key = keyOf("main")
-        return AppleAudioAnalysis(
-            bpm = main,
-            bpmBeginning = bpm.doubleNumber("beginning"),
-            bpmEnding = bpm.doubleNumber("ending"),
-            percentDeviation = bpm.doubleNumber("percentDeviation"),
-            beatsMs = beatTimes.toLongArray(),
-            barsMs = beats.longs("barsInMilliseconds").toLongArray(),
-            key = key,
-            loudness = attributes.child("loudness")?.child("main")?.doubleNumber("value"),
-            energy = attributes.child("energy")?.doubleNumber("main"),
-            danceability = attributes.child("danceability")?.doubleNumber("main"),
-            acousticness = attributes.child("acousticness")?.doubleNumber("main"),
-            melodicness = attributes.child("melodicness")?.doubleNumber("main"),
-            valence = attributes.child("valence")?.doubleNumber("main"),
-            keyBeginning = keyOf("beginning"),
-            keyEnding = keyOf("ending"),
-            loudnessBeginning = attributes.child("loudness")?.child("beginning")?.doubleNumber("value"),
-            loudnessEnding = attributes.child("loudness")?.child("ending")?.doubleNumber("value"),
-            vocalActivity = (
-                attributes.children("vocalActivity") + attributes.children("vocalActivities")
-            ).mapNotNull { row ->
-                val start = row.wholeNumber("startInMilliseconds") ?: return@mapNotNull null
-                val end = row.wholeNumber("endInMilliseconds") ?: return@mapNotNull null
-                AppleVocalRegion(start, end, row.text("strength"))
-            }.sortedBy(AppleVocalRegion::startMs),
-            loudnessCurve = attributes.child("loudnessCurve")?.get("value").arrayOrNull()
-                ?.mapNotNull { element ->
-                    element.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
-                }.orEmpty(),
-        )
-    }
+    private fun parse(attributes: JsonObject): AppleAudioAnalysis? =
+        parseAudioAnalysisAttributes(attributes)
 
     /** Library rows carry their own ids; only the numeric Adam id addresses a catalog song. */
     private fun isCatalogSongId(value: String): Boolean =
@@ -362,3 +334,81 @@ internal fun parseFlexEvents(body: JsonObject): List<AppleFlexEvent> {
     return result
 }
 
+/** Parses audio-analysis attributes, keeping loudnessCurve / fades even when beats or bpm are absent. */
+internal fun parseAudioAnalysisAttributes(attributes: JsonObject): AppleAudioAnalysis? {
+    val beats = attributes.child("beats")
+    val beatTimes = beats?.longs("beatsInMilliseconds").orEmpty()
+    val bpmObj = attributes.child("bpm")
+    val mainBpm = bpmObj?.doubleNumber("main")?.takeIf { it > 0.0 }
+    val loudnessCurve = attributes.child("loudnessCurve")?.get("value").arrayOrNull()
+        ?.mapNotNull { element ->
+            element.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
+        }.orEmpty()
+    val fadeOut = attributes.child("fades")?.child("fadeOut")
+    val loudnessMain = attributes.child("loudness")?.child("main")?.doubleNumber("value")
+    // A song like HappyCoaster publishes loudnessCurve (2 Hz) + fades on audio-analysis with no
+    // beats/bpm and its beats in flexml-analysis. Never discard loudness/fades for lack of beats.
+    if (beatTimes.isEmpty() && loudnessCurve.isEmpty() && loudnessMain == null && fadeOut == null) return null
+    fun keyOf(section: String): String? = attributes.child("key")?.child(section)
+        ?.let { part -> listOfNotNull(part.text("tonic"), part.text("mode")).joinToString(" ") }
+        ?.takeIf(String::isNotBlank)
+    val key = keyOf("main")
+    return AppleAudioAnalysis(
+        bpm = mainBpm ?: 0.0,
+        bpmBeginning = bpmObj?.doubleNumber("beginning"),
+        bpmEnding = bpmObj?.doubleNumber("ending"),
+        percentDeviation = bpmObj?.doubleNumber("percentDeviation"),
+        beatsMs = beatTimes.toLongArray(),
+        barsMs = beats?.longs("barsInMilliseconds")?.toLongArray() ?: LongArray(0),
+        key = key,
+        loudness = loudnessMain,
+        energy = attributes.child("energy")?.doubleNumber("main"),
+        danceability = attributes.child("danceability")?.doubleNumber("main"),
+        acousticness = attributes.child("acousticness")?.doubleNumber("main"),
+        melodicness = attributes.child("melodicness")?.doubleNumber("main"),
+        valence = attributes.child("valence")?.doubleNumber("main"),
+        keyBeginning = keyOf("beginning"),
+        keyEnding = keyOf("ending"),
+        loudnessBeginning = attributes.child("loudness")?.child("beginning")?.doubleNumber("value"),
+        loudnessEnding = attributes.child("loudness")?.child("ending")?.doubleNumber("value"),
+        vocalActivity = (
+            attributes.children("vocalActivity") + attributes.children("vocalActivities")
+        ).mapNotNull { row ->
+            val start = row.wholeNumber("startInMilliseconds") ?: return@mapNotNull null
+            val end = row.wholeNumber("endInMilliseconds") ?: return@mapNotNull null
+            AppleVocalRegion(start, end, row.text("strength"))
+        }.sortedBy(AppleVocalRegion::startMs),
+        loudnessCurve = loudnessCurve,
+        fadeOutStartMs = fadeOut?.wholeNumber("startInMilliseconds") ?: -1L,
+        fadeOutEndMs = fadeOut?.wholeNumber("endInMilliseconds") ?: -1L,
+    )
+}
+
+/** Median-interval BPM from scale-0 beat timestamps (ms); 0 when fewer than 2 plausible intervals. */
+internal fun bpmFromBeatIntervalsMs(beatMs: List<Long>): Double {
+    val intervals = beatMs.zipWithNext { a, b -> (b - a).toDouble() }
+        .filter { it in 250.0..2_500.0 }
+        .sorted()
+    if (intervals.size < 2) return 0.0
+    val median = intervals[intervals.size / 2]
+    return if (median > 0.0) round(60_000.0 / median * 100.0) / 100.0 else 0.0
+}
+
+/** Fills beats/bars/BPM from flexml scale-0/1 events when audio-analysis omitted the beat grid. */
+internal fun AppleAudioAnalysis.withFlexBeatGridIfMissing(): AppleAudioAnalysis {
+    if (beatsMs.isNotEmpty() && bpm > 0.0) return this
+    // Scale-1 bar markers sit on beat 1 and replace scale 0 in flexml's one-marker-per-time
+    // stream, so both scale 0 and scale 1 timestamps form the complete musical beat grid.
+    val flexBeats = flexEvents.filter { it.scale == 0 || it.scale == 1 }.map { it.time }.sorted()
+        .map { (it * 1_000.0).roundToLong() }
+        .distinct()
+    val flexBars = flexEvents.filter { it.scale == 1 }.map { it.time }.sorted()
+        .map { (it * 1_000.0).roundToLong() }
+    val resolvedBeats = if (beatsMs.isNotEmpty()) beatsMs.toList() else flexBeats
+    val derivedBpm = if (bpm > 0.0) bpm else bpmFromBeatIntervalsMs(resolvedBeats)
+    return copy(
+        bpm = derivedBpm,
+        beatsMs = resolvedBeats.toLongArray(),
+        barsMs = if (barsMs.isEmpty()) flexBars.toLongArray() else barsMs,
+    )
+}

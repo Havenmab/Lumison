@@ -150,13 +150,20 @@ object FallbackStyle {
         outgoing: List<LoudnessSample>,
         outgoingDuration: Double,
         incoming: List<LoudnessSample>,
-        incomingDuration: Double
+        incomingDuration: Double,
+        /** Lookback cap before EOF; defaults to native 10 s (pass larger to bridge long silent tails). */
+        tailLookbackSeconds: Double = 10.0,
     ): DeadAirRegions? {
         if (outgoing.isEmpty()) return null
         if (!outgoingDuration.isFinite() || !incomingDuration.isFinite()) return null
         if (!(abs(outgoingDuration - outgoing.last().songTime) < 2.0)) return null
 
-        val tailStart = if (outgoingDuration > 10.0) outgoingDuration - 10.0 else 0.0
+        val lookback = if (tailLookbackSeconds.isFinite() && tailLookbackSeconds > 0.0) {
+            tailLookbackSeconds
+        } else {
+            10.0
+        }
+        val tailStart = if (outgoingDuration > lookback) outgoingDuration - lookback else 0.0
         var outgoingStart: LoudnessSample? = null
         for (index in outgoing.indices.reversed()) {
             val sample = outgoing[index]

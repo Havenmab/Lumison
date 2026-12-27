@@ -693,8 +693,9 @@ class AutoMixController internal constructor(
                     durationMs = configuration.durationMs,
                 )
             ) {
-                fallbackAttempted = true
-                installEmergencyFallback(
+                // Latch only when a fallback plan was actually installed: a cache-only miss while
+                // local loudness is still decoding must not block a later Gapless attempt.
+                fallbackAttempted = installEmergencyFallback(
                     outgoing = outgoing,
                     incoming = nextItem,
                     outgoingDurationMs = outgoingDurationMs,
@@ -719,8 +720,7 @@ class AutoMixController internal constructor(
                 durationMs = configuration.durationMs,
             )
         ) {
-            fallbackAttempted = true
-            installEmergencyFallback(
+            fallbackAttempted = installEmergencyFallback(
                 outgoing = outgoing,
                 incoming = nextItem,
                 outgoingDurationMs = outgoingDurationMs,
@@ -815,7 +815,7 @@ class AutoMixController internal constructor(
             }
             return
         }
-        if (smartMode && matchedPlan == null) {
+        if (smartMode && matchedPlan == null && !analysisTask.isPending) {
             analysisTask.skip(attempt)
             smartPlanResolved = true
         }

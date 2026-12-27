@@ -50,9 +50,13 @@ internal class LocalLoudnessAnalyzer(
     resolver: suspend (String) -> ResolvedMediaSource?,
     decoder: LocalPcmDecoder = AndroidLocalPcmDecoder(context),
 ) : AutoCloseable {
-    private val engine = LocalLoudnessEngine<Uri>(
-        resolve = { mediaId -> resolver(mediaId)?.uri },
-        decode = { uri, startMs, durationMs -> decoder.decode(uri, startMs, durationMs) },
+    private data class LoudnessDecodeSource(val mediaId: String, val uri: Uri)
+
+    private val engine = LocalLoudnessEngine<LoudnessDecodeSource>(
+        resolve = { mediaId -> resolver(mediaId)?.let { LoudnessDecodeSource(mediaId, it.uri) } },
+        decode = { source, startMs, durationMs ->
+            decoder.decode(source.mediaId, source.uri, startMs, durationMs)
+        },
     )
 
     /** The cached curve for [mediaId], or null when it has not been analysed (or was evicted). */

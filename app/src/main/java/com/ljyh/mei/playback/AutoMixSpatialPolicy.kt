@@ -132,7 +132,7 @@ internal fun selectSpatialAwareCupertinoDecision(
         incoming = incoming,
         catalog = catalog,
         currentOutgoingPositionMs = currentOutgoingPositionMs,
-        allowDeadAir = false,
+        allowDeadAir = !forceCrossfade,
     )
 }
 

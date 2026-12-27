@@ -9,6 +9,7 @@ import com.ljyh.mei.playback.AutoMixRateStep
 import com.ljyh.mei.playback.AutoMixStyleGains
 import com.ljyh.mei.playback.SmartAutoMixPlan
 import com.ljyh.mei.source.apple.web.AppleAudioAnalysis
+import com.ljyh.mei.source.apple.web.bpmFromBeatIntervalsMs
 import dev.amautomix.automix.catalog.StyleCatalog
 import dev.amautomix.automix.catalog.StyleDef
 import dev.amautomix.automix.events.toFlexSequence
@@ -609,13 +610,34 @@ object CupertinoAutoMixBridge {
         // catalog milliseconds (not the observed asset durations), and DeadAir/Fallback are
         // independent providers.
         val pairLoudness = !outgoingLoudness.isNullOrEmpty() && !incomingLoudness.isNullOrEmpty()
+        // Bridge DeadAir looks back up to 30 s of quiet tail (native 10 s leaves the first ~10 s
+        // of a 20 s silent ending playing alone); native -30/-50 dB thresholds and positive-length
+        // rule are unchanged. Durations align to curve coverage on large divergence so the native
+        // <2 s map-end gate isn't spuriously failed by a truncated local curve.
+        val outSamples = outgoingLoudness.orEmpty()
+        val inSamples = incomingLoudness.orEmpty()
+        val deadAirOutDuration = if (
+            outSamples.isNotEmpty() && abs(outSamples.last().songTime - catalogOutgoingSeconds) >= 1.5
+        ) {
+            outSamples.last().songTime.coerceAtLeast(1.0)
+        } else {
+            catalogOutgoingSeconds
+        }
+        val deadAirInDuration = if (
+            inSamples.isNotEmpty() && abs(inSamples.last().songTime - catalogIncomingSeconds) >= 1.5
+        ) {
+            inSamples.last().songTime.coerceAtLeast(1.0)
+        } else {
+            catalogIncomingSeconds
+        }
         val deadAir = if (pairLoudness &&
             catalogOutgoingSeconds.isFinite() && catalogOutgoingSeconds > 0.0 &&
             catalogIncomingSeconds.isFinite() && catalogIncomingSeconds > 0.0
         ) {
             FallbackStyle.deadAirRegions(
-                outgoingLoudness.orEmpty(), catalogOutgoingSeconds,
-                incomingLoudness.orEmpty(), catalogIncomingSeconds
+                outSamples, deadAirOutDuration,
+                inSamples, deadAirInDuration,
+                tailLookbackSeconds = 30.0,
             )
         } else {
             null
@@ -715,6 +737,14 @@ object CupertinoAutoMixBridge {
         val styleName = chosen.styleName
         val source = chosen.source
         val score = chosen.score
+        Timber.tag(TAG).d(
+            "lower policy candidates: pairLoudness=" + pairLoudness +
+                " outLoudSamples=" + outSamples.size + " inLoudSamples=" + inSamples.size +
+                " deadAirEligible=" + (deadAirChoice != null) +
+                " deadAirSpanMs=" + (deadAir?.let { ((it.outgoing.end - it.outgoing.start) * 1_000).roundToLong() } ?: 0L) +
+                " deadAirOutStartMs=" + (deadAir?.let { (it.outgoing.start * 1_000).roundToLong() } ?: -1L) +
+                " fadeOutStartMs=" + outgoing.apple?.fadeOutStartMs,
+        )
         val outgoingSpan = outgoingRegion.end - outgoingRegion.start
         val incomingSpan = incomingRegion.end - incomingRegion.start
         return CupertinoAutoMixDecision(
@@ -944,7 +974,7 @@ object CupertinoAutoMixBridge {
         if (flexMarkers.isEmpty()) return TransitionInfo()
         val downbeats = snappedFlexDownbeats(flexMarkers)
         val beats = beatsMs.mapIndexed { index, ms -> Beat(time = ms / 1000.0, index = index) }
-        val bpm = fallback?.bpm ?: apple.bpm
+        val bpm = fallback?.bpm ?: apple.bpm.takeIf { it > 0.0 } ?: bpmFromBeatIntervalsMs(beatsMs)
         val resolvedTempoSegments = if (realFlex.isNotEmpty()) {
             flexTempoSegments(realFlex).orEmpty()
         } else {

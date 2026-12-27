@@ -34,6 +34,7 @@ import com.ljyh.mei.playback.automix.AutoMixAudioProcessorChain
 import com.ljyh.mei.playback.automix.AutoMixSmartPcmProcessor
 import com.ljyh.mei.playback.automix.AutoMixSmartState
 import com.ljyh.mei.playback.automix.AutoMixTimePitchAudioProcessor
+import com.ljyh.mei.playback.automix.AndroidLocalPcmDecoder
 import com.ljyh.mei.playback.automix.LocalLoudnessAnalyzer
 import androidx.media3.common.util.StuckPlayerException
 import androidx.media3.common.util.UnstableApi
@@ -503,7 +504,14 @@ class MusicService : MediaLibraryService(),
             appleAudioAnalysis = appleAudioAnalysis,
             localLoudness = LocalLoudnessAnalyzer(
                 this,
-                { mediaId -> mediaUriProvider.resolveLocalSource(mediaId) },
+                { mediaId ->
+                    // Local/downloaded file when present, otherwise the resolved Apple stream
+                    // (decoded through the playback DataSource so streaming songs also get
+                    // local dead-air/loudness curves when Apple's loudnessCurve is absent).
+                    mediaUriProvider.resolveLocalSource(mediaId)
+                        ?: mediaUriProvider.resolveMediaSource(mediaId, qualityRequestFor(mediaId))
+                },
+                decoder = AndroidLocalPcmDecoder(this, createDataSourceFactory()),
             ),
             autoMixFilters = autoMixFilterStates,
             autoMixEffects = autoMixEffectStates,

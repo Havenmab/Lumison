@@ -3,6 +3,9 @@ package com.ljyh.mei.playback.automix
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
@@ -26,6 +29,10 @@ import kotlin.coroutines.CoroutineContext
  */
 internal interface LocalPcmDecoder {
     suspend fun decode(uri: Uri, startMs: Long, durationMs: Long): FloatArray
+
+    /** Decodes with media id context so stream sources can resolve through the playback DataSource. */
+    suspend fun decode(mediaId: String, uri: Uri, startMs: Long, durationMs: Long): FloatArray =
+        decode(uri, startMs, durationMs)
 }
 
 /**
@@ -33,17 +40,22 @@ internal interface LocalPcmDecoder {
  *
  * ALAC and AC-3/E-AC-3 use the app's native decoder sessions (some devices lack or ship a broken
  * platform decoder for those); everything else goes through the platform MediaCodec decoder.
- * Streaming and cache data sources are intentionally not handled here: the loudness analyzer only
- * reads files that already live on the device.
+ * Local files are opened directly; streaming/cache URIs can also be read via [streamDataSourceFactory]
+ * through MediaExtractor's random-access MediaDataSource interface.
  */
 internal class AndroidLocalPcmDecoder(
     private val context: Context,
+    private val streamDataSourceFactory: DataSource.Factory? = null,
 ) : LocalPcmDecoder {
-    override suspend fun decode(uri: Uri, startMs: Long, durationMs: Long): FloatArray {
+    override suspend fun decode(uri: Uri, startMs: Long, durationMs: Long): FloatArray =
+        decode(mediaId = "", uri = uri, startMs = startMs, durationMs = durationMs)
+
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
+    override suspend fun decode(mediaId: String, uri: Uri, startMs: Long, durationMs: Long): FloatArray {
         val coroutineContext = currentCoroutineContext()
         return try {
             runInterruptible(Dispatchers.IO) {
-                decodeBlocking(uri, startMs, durationMs, coroutineContext)
+                decodeBlocking(mediaId, uri, startMs, durationMs, coroutineContext)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -59,7 +71,9 @@ internal class AndroidLocalPcmDecoder(
         }
     }
 
+    @OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun decodeBlocking(
+        mediaId: String,
         uri: Uri,
         startMs: Long,
         durationMs: Long,
@@ -67,14 +81,45 @@ internal class AndroidLocalPcmDecoder(
     ): FloatArray {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        var byteReader: RandomAccessByteReader? = null
         try {
-            // Local files only: content:// goes through the ContentResolver, file:// through its
-            // path. Streaming/cache sources are deliberately not decoded here.
             val scheme = uri.scheme
-            check(scheme == null || scheme == "content" || scheme == "file") {
-                "Local loudness analysis only supports content:// and file:// URIs (scheme=" + scheme + ")"
+            if (scheme == null || scheme == "content" || scheme == "file") {
+                // Local files go straight through ContentResolver / file path.
+                extractor.setDataSource(context, uri, emptyMap())
+            } else {
+                // Apple stream / cached URIs are read through the same decrypting playback
+                // DataSource pipeline and exposed to MediaExtractor as a random-access source.
+                val factory = streamDataSourceFactory ?: error(
+                    "Stream loudness decode has no DataSource.Factory (scheme=" + scheme + ")"
+                )
+                val key = mediaId.ifBlank { null }
+                val reader = RandomAccessByteReader { position ->
+                    val ds = factory.createDataSource()
+                    try {
+                        val spec = DataSpec.Builder()
+                            .setUri(uri)
+                            .setPosition(position)
+                            .apply { if (key != null) setKey(key) }
+                            .build()
+                        val remaining = ds.open(spec)
+                        ds to remaining
+                    } catch (error: Exception) {
+                        try { ds.close() } catch (_: Exception) {}
+                        throw error
+                    }
+                }
+                byteReader = reader
+                val mds = object : MediaDataSource() {
+                    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+                        reader.readAt(position, buffer, offset, size)
+
+                    override fun getSize(): Long = reader.size()
+
+                    override fun close() = reader.close()
+                }
+                extractor.setDataSource(mds)
             }
-            extractor.setDataSource(context, uri, emptyMap())
             val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
                 extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
             } ?: error("No audio track is available for loudness analysis")
@@ -183,6 +228,7 @@ internal class AndroidLocalPcmDecoder(
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor.release() }
+            runCatching { byteReader?.close() }
         }
     }
 }
