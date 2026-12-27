@@ -11,6 +11,7 @@ import com.ljyh.mei.playback.SmartAutoMixPlan
 import com.ljyh.mei.source.apple.web.AppleAudioAnalysis
 import dev.amautomix.automix.catalog.StyleCatalog
 import dev.amautomix.automix.catalog.StyleDef
+import dev.amautomix.automix.events.toFlexSequence
 import dev.amautomix.automix.model.Beat
 import dev.amautomix.automix.model.FlexMarker
 import dev.amautomix.automix.model.LoudnessModel
@@ -311,7 +312,20 @@ object CupertinoAutoMixBridge {
         val incomingStyleBpm = nativeRegionBpm(
             incomingInfo, decision.incoming.startSec, decision.incoming.endSec, decision.incomingBpm,
         )
-        return toDecision(decision, catalog.byId(decision.styleId), rates, outgoingStyleBpm, incomingStyleBpm, core)
+        val styleDef = catalog.byId(decision.styleId)
+        // CORE26 keeps 25G83 selection above (styles 8/9/12), which skips CORE27's ScheduleAdmission.
+        // The catalog ts_rate endpoints (1->2 out, 2->1 in) are placeholders, not playback speeds:
+        // build the shared beat schedule from the selected spans post-selection so the time-pitch
+        // engine receives real BPM ratios (~1.03x / ~0.97x) instead of literal 2x speed.
+        val scheduledDecision = if (
+            core == PlannerCore.CORE26 && decision.family != null && decision.scheduleAdmission == null
+        ) {
+            val core26Admission = core26BeatScheduleAdmission(styleDef, decision, outgoingInfo, incomingInfo)
+            if (core26Admission != null) decision.copy(scheduleAdmission = core26Admission) else decision
+        } else {
+            decision
+        }
+        return toDecision(scheduledDecision, styleDef, rates, outgoingStyleBpm, incomingStyleBpm, core)
             .copy(inputSummary = summary)
     }
 
@@ -1262,6 +1276,50 @@ object CupertinoAutoMixBridge {
     private fun smartStyleEffects(styleId: Int, effects: AutoMixStyleEffects?): AutoMixStyleEffects? =
         if (styleId == 33 || styleId == 44) null else effects
 
+    /** Post-selection shared beat schedule for a CORE26 beat-matched winner (no CORE27 admission gates). */
+    private fun core26BeatScheduleAdmission(
+        style: StyleDef?,
+        decision: PlannedTransition,
+        outgoingInfo: TransitionInfo,
+        incomingInfo: TransitionInfo,
+    ): ScheduleAdmission.Result? {
+        if (style == null) return null
+        val outSong = scheduleSongView(outgoingInfo)
+        val inSong = scheduleSongView(incomingInfo)
+        val outBeatSpan = outSong.beatSpan(decision.outgoing) ?: return null
+        val inBeatSpan = inSong.beatSpan(decision.incoming) ?: return null
+        val outRamps = ScheduleAdmission.resolveLaneRamps(
+            style, true, decision.outgoing.startSec, decision.outgoing.endSec, outBeatSpan,
+        )
+        val inRamps = ScheduleAdmission.resolveLaneRamps(
+            style, false, decision.incoming.startSec, decision.incoming.endSec, inBeatSpan,
+        )
+        val schedule = ScheduleAdmission.alignedBeatSchedule27(
+            outgoing = decision.outgoing,
+            incoming = decision.incoming,
+            outgoingRamps = outRamps,
+            incomingRamps = inRamps,
+            outgoingDownbeats = ScheduleAdmission.downbeatSongTimes(decision.outgoing, outSong.downbeatTimes),
+            incomingDownbeats = ScheduleAdmission.downbeatSongTimes(decision.incoming, inSong.downbeatTimes),
+        ) ?: return null
+        return ScheduleAdmission.Result(
+            outcome = ScheduleAdmission.Outcome.ADMITTED,
+            outgoingBars = decision.outgoing.bars,
+            incomingBars = decision.incoming.bars,
+            outgoingRamps = outRamps,
+            incomingRamps = inRamps,
+            schedule = schedule,
+        )
+    }
+
+    private fun scheduleSongView(info: TransitionInfo): ScheduleAdmission.SongView {
+        val downbeats = info.toFlexSequence().downbeats
+        return ScheduleAdmission.SongView(
+            downbeatTimes = downbeats.map { it.time },
+            eventOrdinals = downbeats.map { it.eventOrdinal.toLong() },
+        )
+    }
+
     private fun toDecision(
         decision: PlannedTransition,
         style: StyleDef?,
@@ -1274,24 +1332,20 @@ object CupertinoAutoMixBridge {
         val incomingStartMs = (decision.incoming.startSec * 1_000).toLong()
         val outgoingSpan = decision.outgoing.endSec - decision.outgoing.startSec
         val incomingSpan = (decision.incoming.endSec - decision.incoming.startSec).coerceAtLeast(0.0)
-        // Target beat-matched styles carry explicit TIME_STRETCHING ts_rate endpoints in the
-        // catalog (8/9/12/15..20: outgoing 1->2, incoming 2->1) and admission validates them.
-        // CORE27 additionally admits an alignedBeatSchedule27 step table. Its actual clock is
-        // driven by outExitRate = outSpan / inSpan (TahoeStepSchedule.java:190-207), so the plan's
-        // reported rates and controller fallback must come from the admitted schedule steps, not
-        // blindly from the catalog endpoints. CORE26 / fallback / undecided fixtures keep the
-        // catalog endpoints via rateLane; tempoRideRates is only the no-TIME_STRETCHING fallback.
-        val styleOutRate = style?.let { RateSchedule.ratePlacement(it, true) }
-        val styleInRate = style?.let { RateSchedule.ratePlacement(it, false) }
+        // Target beat-matched styles carry TIME_STRETCHING ts_rate placeholders (1->2 out, 2->1 in)
+        // in the catalog: they describe the ramp shape, NOT literal playback speeds. The admitted
+        // shared schedule (CORE27 admission, or CORE26's post-selection beat schedule above) drives
+        // outExitRate = outSpan / inSpan and its per-step real rates. If no schedule was built (e.g.
+        // synthetic StyleCatalog.EMPTY fixtures), fall back to computed BPM/interval ratios
+        // (tempoRideRates / RateSchedule.beatMatchedRates) and their 0.5 s grid rateLane -- never
+        // to the raw catalog 2.0 endpoint.
         val scheduledLanes = rateLanesFromAdmission(decision.scheduleAdmission)
         val outExitRate = (
             scheduledLanes?.first?.steps?.lastOrNull()?.rate?.toDouble()
-                ?: styleOutRate?.rateEndValue
                 ?: rates.first
             ).coerceIn(MIN_RATE, MAX_RATE)
         val incomingStartRate = (
             scheduledLanes?.second?.steps?.firstOrNull()?.rate?.toDouble()
-                ?: styleInRate?.rateStartValue
                 ?: rates.second
             ).coerceIn(MIN_RATE, MAX_RATE)
         val styleRender = style?.let { def ->
@@ -1309,7 +1363,7 @@ object CupertinoAutoMixBridge {
         val ramp = style?.let { tsRampWindow(it, decision.outgoing.startSec, decision.outgoing.endSec, outExitRate) } ?: (0f to 1f)
         // CORE27 target wall-clock transition duration from alignedBeatSchedule27. It differs
         // from the outgoing song span whenever the rate ramp is non-unity (e.g. 1->2 over 16 s
-        // takes 16*ln(2) = 11.09 s). Legacy/CORE26 plans keep the song span as the duration.
+        // takes 16*ln(2) = 11.09 s). Plans without a shared schedule keep the song span as the duration.
         val scheduledDurationMs = if (scheduledLanes != null) {
             decision.scheduleAdmission?.schedule?.durationSeconds
                 ?.takeIf { it.isFinite() && it > 0.0 }
@@ -1564,10 +1618,10 @@ object CupertinoAutoMixBridge {
         endRate: Double,
     ): AutoMixRateLane? {
         val placement = RateSchedule.ratePlacement(style, outgoing) ?: return null
+        // Use the caller-supplied real endpoint rates: placement.rateStartValue/rateEndValue are
+        // catalog placeholders (1/2 and 2/1), just as RateSchedule.buildLane ignores them.
         val ramp = RateSchedule.resolveStyleRateRamp(
-            placement, regionStartSec, regionEndSec,
-            placement.rateStartValue ?: startRate,
-            placement.rateEndValue ?: endRate,
+            placement, regionStartSec, regionEndSec, startRate, endRate,
         ) ?: return null
         val anchors = RateSchedule.prepareLaneAnchors(
             listOf(regionStartSec, ramp.songStart, ramp.songEnd, regionEndSec)

@@ -65,9 +65,10 @@ data class SmartAutoMixPlan(
      */
     val gainRampPerFrame: Boolean = false,
     /**
-     * Native per-lane rate schedule (target alignedBeatSchedule27 step table when admitted, else
-     * the RateSchedule 0.5 s fallback). When present the controller samples it at each deck's
-     * content position; null keeps the progress-driven linear ramp above (legacy planner plans /
+     * Native per-lane rate schedule (aligned beat-schedule step table for CORE27 admission and
+     * CORE26 post-selected beat-matched plans, else the BPM-ratio 0.5 s fallback grid). When
+     * present the controller samples it at each deck's content position; null keeps the
+     * progress-driven linear ramp above (legacy planner plans /
      * styles without ts_rate).
      */
     val outgoingRateLane: AutoMixRateLane? = null,
@@ -84,8 +85,8 @@ data class SmartAutoMixPlan(
 /**
  * One song-time step of the native rate schedule (RateSchedule.packSteps / playbackRate).
  * [transitionStartSec]/[transitionEndSec] are filled for steps taken from target
- * alignedBeatSchedule27 (wall-clock transition seconds); NaN on the legacy 0.5 s rate-lane
- * fallback, where progress keeps using the linear ramp formula.
+ * the shared beat schedule (wall-clock transition seconds); NaN on the 0.5 s fallback grid,
+ * where progress keeps using the linear ramp formula.
  */
 data class AutoMixRateStep(
     val songStartSec: Double,
