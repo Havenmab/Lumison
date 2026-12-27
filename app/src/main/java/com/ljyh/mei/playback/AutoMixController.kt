@@ -170,6 +170,7 @@ class AutoMixController internal constructor(
     private var preparedPreRollSongMs = 0L
     private var preparedPreRollWallMs = 0L
     private var incomingPreRollStarted = false
+    private var preRollStartedElapsedMs: Long = 0L
     private var preRollJob: Job? = null
     /**
      * Signature of the incoming-start DSP state already written to the standby deck's slot. A
@@ -530,7 +531,12 @@ class AutoMixController internal constructor(
         }
         val remainingMs = player.duration - player.currentPosition
         if (player.duration == C.TIME_UNSET || remainingMs > SMART_ANALYSIS_WINDOW_MS + 5_000L) {
-            if (preparedMediaId != null) clearStandby(resetRetry = true)
+            // Release physical standby loader outside the window, but keep logical target/plan
+            // identity so re-entering the window reuses the cached plan instead of resetting it.
+            val sb = player.standbyDeck
+            if (sb.mediaItemCount != 0 || sb.playbackState != Player.STATE_IDLE) {
+                clearStandby(resetRetry = true)
+            }
             return
         }
         // Repeat-one resolves the target to the current item (see nextAutoMixTargetIndex): that
@@ -784,6 +790,16 @@ class AutoMixController internal constructor(
             }
         } else {
             null
+        }
+        if (autoMixPreRollShouldReset(
+                incomingPreRollStarted = incomingPreRollStarted,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+                preRollStartedElapsedMs = preRollStartedElapsedMs,
+                currentPositionMs = player.currentPosition,
+                outgoingStartMs = plan?.outgoingStartMs ?: 0L,
+            )
+        ) {
+            resetIncomingPreRoll(plan)
         }
         maybeStartIncomingPreRoll(plan, duration, remaining)
         // A plan owns its outgoing start: the beat-matched winner, and also the A1 fallback
@@ -1561,6 +1577,7 @@ class AutoMixController internal constructor(
             standby.playbackParameters = PlaybackParameters.DEFAULT
             standby.playWhenReady = true
             incomingPreRollStarted = true
+            preRollStartedElapsedMs = SystemClock.elapsedRealtime()
             Timber.tag(TAG).d(
                 "incoming pre-roll: mediaId=" + preparedMediaId + " songMs=" + preparedPreRollSongMs +
                     " wallMs=" + preparedPreRollWallMs + " rate=" + plan.incomingStartRate,
@@ -1568,22 +1585,40 @@ class AutoMixController internal constructor(
         }
     }
 
+    private fun resetIncomingPreRoll(plan: SmartAutoMixPlan?) {
+        val standby = player.standbyDeck
+        incomingPreRollStarted = false
+        preRollStartedElapsedMs = 0L
+        if (plan != null && standby.playbackState == Player.STATE_READY &&
+            standby.currentMediaItem?.mediaId == preparedMediaId &&
+            preparedIncomingStartMs == plan.incomingStartMs
+        ) {
+            // Park standby back at its clean pre-roll start (still prepared and filtered).
+            standby.playWhenReady = false
+            standby.volume = 0f
+            standby.seekTo(preparedTargetIndex, (plan.incomingStartMs - preparedPreRollSongMs).coerceAtLeast(0L))
+        }
+    }
+
     private fun standbyReadyForTransition(plan: SmartAutoMixPlan?): Boolean {
         val targetId = preparedMediaId ?: return false
         val targetPosition = plan?.incomingStartMs ?: 0L
         val standby = player.standbyDeck
+        val spanMs = autoMixTransitionDurationMs(plan?.durationMs, configuration.durationMs)
+        val positionOk = if (incomingPreRollStarted) {
+            // Once muted pre-roll started, standby advances along with song time; it must not
+            // be rejected just because it moved past the static incomingStartMs ±1 s window.
+            autoMixPreRollStandbyPositionOk(standby.currentPosition, targetPosition, spanMs)
+        } else {
+            kotlin.math.abs(standby.currentPosition - preparedIncomingStartMs) <= 1_000L
+        }
         return preparedTargetIndex == nextAutoMixTargetIndex() &&
             preparedIncomingStartMs == targetPosition &&
-            isAutoMixStandbyReady(
-                preparedMediaId = targetId,
-                preparedTargetIndex = preparedTargetIndex,
-                preparedPositionMs = preparedIncomingStartMs,
-                currentMediaId = standby.currentMediaItem?.mediaId,
-                currentMediaItemIndex = standby.currentMediaItemIndex,
-                currentPositionMs = standby.currentPosition,
-                playbackState = standby.playbackState,
-                hasPlayerError = standby.playerError != null,
-            )
+            standby.playerError == null &&
+            standby.playbackState == Player.STATE_READY &&
+            standby.currentMediaItem?.mediaId == targetId &&
+            standby.currentMediaItemIndex == preparedTargetIndex &&
+            positionOk
     }
 
     private fun beginTransition(plan: SmartAutoMixPlan?) {
@@ -2018,6 +2053,15 @@ class AutoMixController internal constructor(
         resetAutoMixFilters(recoverOutGain = true)
         autoMixSmart?.forEach { it.clear() }
         val transition = activeTransition
+        val shouldKeepPlayingOutgoing = transition != null && transition.wantsPlayback &&
+            player.activeDeck === transition.outgoingDeck &&
+            player.currentMediaItem?.mediaId == transition.outgoingMediaId &&
+            player.currentMediaItem?.queueEntryId == transition.outgoingEntryId
+        if (shouldKeepPlayingOutgoing && transition != null) {
+            // pauseAtEndOfMediaItems(false) is async across the playback thread on EVERY cancel
+            // path, not just smoothRecovery; arm end-pause recovery so a queued pause is caught.
+            endPauseRecovery.arm(transition.outgoingMediaId, transition.outgoingEntryId)
+        }
         transitionJob?.cancel()
         transitionJob = null
         activeTransition = null
@@ -2025,13 +2069,6 @@ class AutoMixController internal constructor(
             // Retain the last progress while the indicator fades out.
             _status.value = _status.value.copy(active = false, styleName = null)
             _mixTracks.value = null
-            if (smoothRecovery && transition.wantsPlayback &&
-                player.activeDeck === transition.outgoingDeck &&
-                player.currentMediaItem?.mediaId == transition.outgoingMediaId &&
-                player.currentMediaItem?.queueEntryId == transition.outgoingEntryId
-            ) {
-                endPauseRecovery.arm(transition.outgoingMediaId, transition.outgoingEntryId)
-            }
             transition.outgoingDeck.setPauseAtEndOfMediaItems(false)
             transition.incomingDeck.playWhenReady = false
         }
@@ -2045,6 +2082,10 @@ class AutoMixController internal constructor(
         transition?.outgoingDeck?.let {
             it.volume = 1f
             it.playbackParameters = PlaybackParameters.DEFAULT
+            if (shouldKeepPlayingOutgoing && !it.playWhenReady) {
+                // It already paused at end-of-media before we disarmed pauseAtEnd; resume it.
+                it.playWhenReady = true
+            }
         }
         if (prepareAfterCancel) prepareNext(force = true)
     }
@@ -2112,6 +2153,7 @@ class AutoMixController internal constructor(
         preparedPreRollSongMs = 0L
         preparedPreRollWallMs = 0L
         incomingPreRollStarted = false
+        preRollStartedElapsedMs = 0L
         clearPreparedState(resetRetry)
     }
 
@@ -2125,11 +2167,13 @@ class AutoMixController internal constructor(
         autoMixFilters?.forEach { it.clearSchedule(recoverOutGain = true) }
         clearPitchPlans()
         incomingPreRollStarted = false
+        preRollStartedElapsedMs = 0L
         preparedPreRollSongMs = 0L
         preparedPreRollWallMs = 0L
-        preparedMediaId = null
+        // preparedMediaId / preparedTargetIndex track the logical target pair (not physical
+        // standby allocation); clearing standby for loader hygiene must NOT make targetChanged
+        // fire on the next tick and wipe a valid smartPlan.
         _upcoming.value = null
-        preparedTargetIndex = C.INDEX_UNSET
         preparedIncomingStartMs = 0L
         if (resetRetry) resetRetryState()
     }
@@ -2356,26 +2400,56 @@ internal fun shouldDeferAutoMixStandby(
 ): Boolean = !hasPlan && remainingMs > autoMixFallbackWindowMs(fixedTransitionDurationMs)
 
 /** A failed mix may leave one already queued internal pause, never a user playback request. */
-internal class AutoMixEndPauseRecovery {
+internal class AutoMixEndPauseRecovery(
+    private val ttlMs: Long = 1_500L,
+) {
     private var pendingMediaId: String? = null
     private var pendingEntryId: String? = null
+    private var armedAtMs: Long = 0L
 
-    fun arm(mediaId: String, entryId: String?) {
+    fun arm(mediaId: String, entryId: String?, nowMs: Long = System.nanoTime() / 1_000_000L) {
         pendingMediaId = mediaId
         pendingEntryId = entryId
+        armedAtMs = nowMs
     }
 
     fun cancel() {
         pendingMediaId = null
         pendingEntryId = null
+        armedAtMs = 0L
     }
 
-    fun consume(mediaId: String?, entryId: String?, playWhenReady: Boolean, reason: Int): Boolean {
-        val shouldResume = pendingMediaId != null && pendingMediaId == mediaId &&
-            pendingEntryId == entryId && !playWhenReady &&
-            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM
-        cancel()
-        return shouldResume
+    fun consume(
+        mediaId: String?,
+        entryId: String?,
+        playWhenReady: Boolean,
+        reason: Int,
+        nowMs: Long = System.nanoTime() / 1_000_000L,
+    ): Boolean {
+        if (pendingMediaId == null) return false
+        // Explicit user play/pause or real audio-focus/noisy interruption revokes auto-resume.
+        if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST ||
+            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+        ) {
+            cancel()
+            return false
+        }
+        if (nowMs - armedAtMs > ttlMs) {
+            cancel()
+            return false
+        }
+        if (mediaId != pendingMediaId || entryId != pendingEntryId) {
+            cancel()
+            return false
+        }
+        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+            cancel()
+            return true
+        }
+        // Non-matching internal callbacks (e.g. playWhenReady=true arriving ahead of the queued
+        // end-of-item pause across the playback thread) must NOT wipe the armed token.
+        return false
     }
 }
 
@@ -2454,6 +2528,29 @@ internal fun autoMixTransitionDurationMs(
  * fallbacks apply only while no plan has been resolved; [AutoMixFallbackBehavior.Normal] keeps
  * refusing any transition when the analysis settled without a plan.
  */
+/** Pre-roll standbys advance in song time before overlap; allow a reasonable forward lead window. */
+internal fun autoMixPreRollStandbyPositionOk(
+    currentPositionMs: Long,
+    targetPositionMs: Long,
+    transitionDurationMs: Long,
+): Boolean =
+    currentPositionMs >= targetPositionMs - 1_500L &&
+        currentPositionMs <= targetPositionMs + transitionDurationMs.coerceAtLeast(2_000L) + 500L
+
+/** A pre-roll is stale if it ran past its timeout without overlapping or playhead moved far back. */
+internal fun autoMixPreRollShouldReset(
+    incomingPreRollStarted: Boolean,
+    nowElapsedMs: Long,
+    preRollStartedElapsedMs: Long,
+    currentPositionMs: Long,
+    outgoingStartMs: Long,
+    timeoutMs: Long = 12_000L,
+): Boolean {
+    if (!incomingPreRollStarted) return false
+    if (preRollStartedElapsedMs > 0L && nowElapsedMs - preRollStartedElapsedMs > timeoutMs) return true
+    return currentPositionMs < outgoingStartMs - 2_500L
+}
+
 internal fun autoMixShouldBeginTransition(
     smartMode: Boolean,
     plan: SmartAutoMixPlan?,

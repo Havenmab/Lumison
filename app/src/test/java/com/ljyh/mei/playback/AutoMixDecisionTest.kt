@@ -721,4 +721,65 @@ class AutoMixDecisionTest {
         )
         assertEquals(0.5f, progress, 0.001f)
     }
+
+    @Test
+    fun endPauseRecoverySurvivesNonUserCallbacksUntilQueuedPauseArrivesOrExpires() {
+        val recovery = AutoMixEndPauseRecovery(ttlMs = 1_500L)
+        recovery.arm("song", "entry", nowMs = 1_000L)
+        // An early playWhenReady=true (non-user reason) callback must NOT wipe the armed token.
+        assertFalse(recovery.consume("song", "entry", playWhenReady = true, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE, nowMs = 1_020L))
+        // The delayed internal end-of-item pause arriving right after IS consumed and resumes playback once.
+        assertTrue(recovery.consume("song", "entry", playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM, nowMs = 1_040L))
+        assertFalse(recovery.consume("song", "entry", playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM, nowMs = 1_050L))
+
+        // Stale tokens past TTL never resume playback.
+        recovery.arm("song", "entry", nowMs = 10_000L)
+        assertFalse(recovery.consume("song", "entry", playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM, nowMs = 12_000L))
+
+        // Explicit user pause still revokes immediately.
+        recovery.arm("song", "entry", nowMs = 20_000L)
+        assertFalse(recovery.consume("song", "entry", playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST, nowMs = 20_010L))
+        assertFalse(recovery.consume("song", "entry", playWhenReady = false, reason = Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM, nowMs = 20_020L))
+    }
+
+    @Test
+    fun physicalStandbyReleaseDoesNotWipeLogicalTargetOrPlan() {
+        // After clearStandby cleared physical loader, preparedMediaId/Index keep logical pair identity:
+        assertFalse(
+            autoMixPairChanged(
+                analysisOutgoingId = "A",
+                outgoingMediaId = "A",
+                preparedMediaId = "B",
+                preparedTargetIndex = 1,
+                nextTargetMediaId = "B",
+                nextTargetIndex = 1,
+                planPair = "A" to "B",
+            )
+        )
+        // A genuine next-target change (B -> C) still triggers reset.
+        assertTrue(
+            autoMixPairChanged(
+                analysisOutgoingId = "A",
+                outgoingMediaId = "A",
+                preparedMediaId = "B",
+                preparedTargetIndex = 1,
+                nextTargetMediaId = "C",
+                nextTargetIndex = 2,
+                planPair = "A" to "B",
+            )
+        )
+    }
+
+    @Test
+    fun prerollStandbyPositionWindowAndStaleness() {
+        // Pre-roll started at target-85ms; 1.5s after overlap target it is still valid (old ±1s window failed at 1.1s).
+        assertTrue(autoMixPreRollStandbyPositionOk(currentPositionMs = 11_500L, targetPositionMs = 10_000L, transitionDurationMs = 29_000L))
+        assertTrue(autoMixPreRollStandbyPositionOk(currentPositionMs = 9_800L, targetPositionMs = 10_000L, transitionDurationMs = 29_000L))
+        assertFalse(autoMixPreRollStandbyPositionOk(currentPositionMs = 50_000L, targetPositionMs = 10_000L, transitionDurationMs = 29_000L))
+
+        assertTrue(autoMixPreRollShouldReset(incomingPreRollStarted = true, nowElapsedMs = 20_000L, preRollStartedElapsedMs = 1_000L, currentPositionMs = 5_000L, outgoingStartMs = 5_000L))
+        assertTrue(autoMixPreRollShouldReset(incomingPreRollStarted = true, nowElapsedMs = 2_000L, preRollStartedElapsedMs = 1_000L, currentPositionMs = 10_000L, outgoingStartMs = 20_000L))
+        assertFalse(autoMixPreRollShouldReset(incomingPreRollStarted = true, nowElapsedMs = 2_000L, preRollStartedElapsedMs = 1_000L, currentPositionMs = 19_800L, outgoingStartMs = 20_000L))
+        assertFalse(autoMixPreRollShouldReset(incomingPreRollStarted = false, nowElapsedMs = 20_000L, preRollStartedElapsedMs = 1_000L, currentPositionMs = 10_000L, outgoingStartMs = 20_000L))
+    }
 }

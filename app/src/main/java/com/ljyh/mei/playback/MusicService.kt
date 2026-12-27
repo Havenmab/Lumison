@@ -1058,8 +1058,14 @@ class MusicService : MediaLibraryService(),
             ::autoMixController.isInitialized &&
             autoMixController.isTransitioning
         ) {
+            // Cancel any fade animator left over from before transition; its onAnimationEnd
+            // must never overwrite AutoMix's per-deck gain envelopes after promotion.
+            audioPlayer.reset()
             return
         }
+        // End-of-item pauses are handled by AutoMix/exoplayer boundary recovery; starting a 500 ms
+        // fade-to-zero here could leave active volume at 0 when AutoMix immediately resumes play.
+        if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) return
         if (playWhenReady) {
             audioPlayer.startSmooth()
         } else {
