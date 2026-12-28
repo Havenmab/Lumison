@@ -170,9 +170,10 @@ data class SpatialSidePolicy(
     val expectedSpatialDurationMs: Long?,
     val isSpatialized: Boolean,
     /**
-     * False when the deck's PCM output exceeds 2 channels and AutoMixTimePitchAudioProcessor runs
-     * in 1.0x passthrough; BeatMatched rate ramps would not be audible, so pair complexity is
-     * capped at FALLBACK_ONLY by the planner helpers.
+     * False when the deck's PCM output is outside AutoMixTimePitch's supported PCM range
+     * (1..12 channels, 16-bit or float PCM) and AutoMixTimePitchAudioProcessor runs in 1.0x
+     * passthrough; BeatMatched rate ramps would not be audible, so pair complexity is capped at
+     * FALLBACK_ONLY by the planner helpers (see [effectiveSpatialPairComplexity]).
      */
     val pcmRateStretchSupported: Boolean = true,
 )
@@ -253,6 +254,25 @@ fun spatialComplexityForPair(
     outgoing: SpatialSidePolicy,
     incoming: SpatialSidePolicy,
 ): SpatialTransitionComplexity = moreConservativeComplexity(outgoing.complexity, incoming.complexity)
+
+/**
+ * Pair complexity actually applied to candidate selection after the PCM rate-stretch capability
+ * downgrade: any side with pcmRateStretchSupported=false caps the pair at FALLBACK_ONLY (except
+ * NO_TRANSITION, which always dominates). Use this for planning, caches and diagnostics so logs
+ * never print timing-only ALL while the planner ran FALLBACK_ONLY.
+ */
+fun effectiveSpatialPairComplexity(
+    outgoing: SpatialSidePolicy,
+    incoming: SpatialSidePolicy,
+): SpatialTransitionComplexity {
+    val pair = spatialComplexityForPair(outgoing, incoming)
+    if (pair == SpatialTransitionComplexity.NO_TRANSITION) return pair
+    return if (!outgoing.pcmRateStretchSupported || !incoming.pcmRateStretchSupported) {
+        SpatialTransitionComplexity.FALLBACK_ONLY
+    } else {
+        pair
+    }
+}
 
 /** True iff the pair policy forbids any transition (pair complexity == NO_TRANSITION). */
 fun spatialPairForbidsSmartTransition(

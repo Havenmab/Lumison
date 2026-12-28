@@ -328,4 +328,161 @@ class AutoMixTimePitchTest {
         // queue scales by 1/32768, drain16 by 32768 with roundf; only float rounding remains
         assertTrue("short identity max error " + maxError, maxError <= 2)
     }
+
+    @Test
+    fun multichannelChannelCountBoundsAreOneToTwelve() {
+        for (ch in listOf(1, 2, 3, 6, 8, 12)) {
+            AutoMixTimePitch(sampleRate = 48_000, channelCount = ch, windowLength = 1024)
+        }
+        for (bad in listOf(0, 13, 16)) {
+            var threw = false
+            try {
+                AutoMixTimePitch(sampleRate = 48_000, channelCount = bad, windowLength = 1024)
+            } catch (e: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("expected IllegalArgumentException for channelCount=" + bad, threw)
+        }
+    }
+
+    @Test
+    fun sixChannelShortStreamIsSampleExactAndUnmixedAtUnityRate() {
+        val window = 1024
+        val channels = 6
+        val tp = AutoMixTimePitch(sampleRate = 48_000, channelCount = channels, windowLength = window)
+        val total = window * 6
+        val input = ShortArray(total * channels)
+        for (i in 0 until total) {
+            for (c in 0 until channels) {
+                val freq = 200.0 + 95.0 * c
+                val amp = 6000 + 1800 * c
+                input[i * channels + c] =
+                    (amp * sin(2.0 * PI * freq * i / 48_000.0)).toInt().toShort()
+            }
+        }
+        val collected = ArrayList<Short>()
+        val outBuf = ShortArray(AutoMixTimePitch.STREAM_BLOCK * channels)
+        var pos = 0
+        var guard = 0
+        while (pos < total && guard++ < 10_000) {
+            val chunk = minOf(window, total - pos)
+            pos += tp.queue(input.copyOfRange(pos * channels, (pos + chunk) * channels), chunk)
+            while (true) {
+                val consumed = tp.process(1.0)
+                while (true) {
+                    val drained = tp.drain16(outBuf, outBuf.size / channels)
+                    if (drained == 0) break
+                    for (index in 0 until drained * channels) collected.add(outBuf[index])
+                }
+                if (consumed == 0) break
+            }
+        }
+        tp.finish()
+        var flushGuard = 0
+        while (flushGuard++ < 1_000) {
+            val consumed = tp.process(1.0)
+            while (true) {
+                val drained = tp.drain16(outBuf, outBuf.size / channels)
+                if (drained == 0) break
+                for (index in 0 until drained * channels) collected.add(outBuf[index])
+            }
+            if (consumed == 0) break
+        }
+        val outFrames = collected.size / channels
+        assertTrue("frame count divisible by channels", collected.size % channels == 0)
+        assertTrue("outFrames=" + outFrames, outFrames in (total - window)..(total + window))
+        var maxError = 0
+        for (i in window until (outFrames - window)) {
+            for (c in 0 until channels) {
+                val err = abs(collected[i * channels + c].toInt() - input[i * channels + c].toInt())
+                maxError = maxOf(maxError, err)
+            }
+        }
+        assertTrue("6ch unity identity max error=" + maxError, maxError <= 3)
+    }
+
+    @Test
+    fun twelveChannelSpectralStretchKeepsChannelsInLockstepAndPhaseCoherent() {
+        for (rate in listOf(1.18, 0.87)) {
+            val window = 1024
+            val channels = 12
+            val tp = AutoMixTimePitch(sampleRate = 48_000, channelCount = channels, windowLength = window)
+            val total = window * 16
+            val base = FloatArray(total) { i ->
+                (0.5 * sin(2.0 * PI * 310.0 * i / 48_000.0) +
+                    0.3 * sin(2.0 * PI * 530.0 * i / 48_000.0) +
+                    0.2 * sin(2.0 * PI * 910.0 * i / 48_000.0)).toFloat()
+            }
+            val gains = FloatArray(channels) { c -> 0.08f + 0.03f * c }
+            val input = FloatArray(total * channels)
+            for (i in 0 until total) {
+                for (c in 0 until channels) input[i * channels + c] = base[i] * gains[c]
+            }
+            val output = ArrayList<Float>()
+            val outBuf = FloatArray(AutoMixTimePitch.STREAM_BLOCK * channels)
+            var pos = 0
+            var guard = 0
+            while (pos < total && guard++ < 10_000) {
+                val chunk = minOf(window, total - pos)
+                pos += tp.queueFloat(input.copyOfRange(pos * channels, (pos + chunk) * channels), chunk)
+                while (true) {
+                    val consumed = tp.process(rate)
+                    while (true) {
+                        val drained = tp.drain(outBuf, outBuf.size / channels)
+                        if (drained == 0) break
+                        for (index in 0 until drained * channels) output.add(outBuf[index])
+                    }
+                    if (consumed == 0) break
+                }
+            }
+            tp.finish()
+            var flushGuard = 0
+            while (flushGuard++ < 1_000) {
+                val consumed = tp.process(rate)
+                while (true) {
+                    val drained = tp.drain(outBuf, outBuf.size / channels)
+                    if (drained == 0) break
+                    for (index in 0 until drained * channels) output.add(outBuf[index])
+                }
+                if (consumed == 0) break
+            }
+            val outFrames = output.size / channels
+            assertTrue("drained cleanly at rate=" + rate, tp.outputPublishedFrames == tp.outputReadFrames)
+            val outRatio = outFrames.toDouble() / total
+            val expectedRatio = 1.0 / rate
+            assertEquals("rate=" + rate + " output/input ratio", expectedRatio, outRatio, 0.10)
+
+            val start = window * 3
+            val end = outFrames - window
+            assertTrue("enough steady-state output", end > start + 200)
+            val ref = DoubleArray(end - start) { output[(start + it) * channels].toDouble() }
+            for (c in 1 until channels) {
+                val scale = gains[c] / gains[0]
+                fun mse(lag: Int): Double {
+                    var s = 0.0
+                    for (k in start until end) {
+                        val other = output[((start + (k - start)) + lag) * channels + c].toDouble()
+                        val d = other - scale * ref[k - start]
+                        s += d * d
+                    }
+                    return s
+                }
+                val bestLag = (-4..4).minBy { lag -> mse(lag) }
+                assertEquals("ch=" + c + " rate=" + rate + " best lag frames", 0, bestLag)
+
+                var num = 0.0
+                var denA = 0.0
+                var denB = 0.0
+                for (k in 0 until ref.size) {
+                    val a = ref[k]
+                    val b = output[(start + k) * channels + c].toDouble()
+                    num += a * b
+                    denA += a * a
+                    denB += b * b
+                }
+                val corr = num / kotlin.math.sqrt(denA * denB)
+                assertTrue("ch=" + c + " rate=" + rate + " phase corr=" + corr, corr > 0.95)
+            }
+        }
+    }
 }

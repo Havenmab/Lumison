@@ -29,8 +29,8 @@ class AutoMixTimePitchClockTest {
     private val format16Stereo = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
 
     @Test
-    fun passthroughOnlySixChannel16BitReturnsDefaultAndByteExactOutput() {
-        val format = AudioProcessor.AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)
+    fun passthroughOnlyAboveTwelveChannel16BitReturnsDefaultAndByteExactOutput() {
+        val format = AudioProcessor.AudioFormat(48_000, 13, C.ENCODING_PCM_16BIT)
         val processor = AutoMixTimePitchAudioProcessor()
         processor.configure(format)
         assertTrue(processor.isPassthroughOnly)
@@ -42,7 +42,7 @@ class AutoMixTimePitchClockTest {
         assertEquals(PlaybackParameters.DEFAULT, returned)
 
         for (block in 0 until 4) {
-            val input = pcm16Sine(1_500, 6, 48_000, block * 1_500L)
+            val input = pcm16Sine(1_500, 13, 48_000, block * 1_500L)
             val expected = inputBytes(input)
             processor.queueInput(input)
             val output = drainAllOutput(processor)
@@ -51,6 +51,44 @@ class AutoMixTimePitchClockTest {
         }
         assertEquals(1_000_000L, processor.mediaDurationForPlayoutUs(1_000_000L))
         assertEquals(1_000_000L, processor.getDurationAfterProcessorApplied(1_000_000L))
+    }
+
+    @Test
+    fun multichannelSixAndTwelveChannel16BitStretchEngageAndMapDurationLikeStereo() {
+        for (channels in listOf(6, 12)) {
+            val frameBytes = 2L * channels
+            val processor = AutoMixTimePitchAudioProcessor()
+            processor.configure(AudioProcessor.AudioFormat(48_000, channels, C.ENCODING_PCM_16BIT))
+            assertFalse(processor.isPassthroughOnly)
+            processor.applyPlaybackParameters(PlaybackParameters(1.25f))
+
+            var inputFrames = 0L
+            var outputFrames = 0L
+            for (block in 0 until 150) {
+                processor.queueInput(pcm16Sine(1_920, channels, 48_000, inputFrames))
+                inputFrames += 1_920
+                val out = drainAllOutput(processor)
+                assertTrue(out.size % frameBytes == 0L)
+                outputFrames += out.size / frameBytes
+            }
+
+            assertTrue(processor.isStretchingActive)
+            val steadyParams = processor.applyPlaybackParameters(PlaybackParameters(1.25f))
+            assertEquals(1.25f, steadyParams.speed, 0.05f)
+            val totalMediaUs = inputFrames * 1_000_000L / 48_000L
+            val totalOutputUs = outputFrames * 1_000_000L / 48_000L
+            assertTrue("ch=" + channels + " playout shorter than media", totalOutputUs < totalMediaUs)
+            assertEquals(
+                1_250_000.0,
+                processor.mediaDurationForPlayoutUs(1_000_000L).toDouble(),
+                80_000.0,
+            )
+            assertEquals(
+                800_000.0,
+                processor.getDurationAfterProcessorApplied(1_000_000L).toDouble(),
+                50_000.0,
+            )
+        }
     }
 
     @Test

@@ -23,6 +23,7 @@ import com.ljyh.mei.constants.AudioOutputModeKey
 import com.ljyh.mei.data.model.MediaMetadata
 import com.ljyh.mei.data.model.metadata
 import com.ljyh.mei.playback.automix.AutoMixSmartState
+import com.ljyh.mei.playback.automix.AutoMixTimePitch
 import com.ljyh.mei.playback.automix.CupertinoAutoMixBridge
 import com.ljyh.mei.playback.automix.CupertinoAutoMixDecision
 import com.ljyh.mei.playback.automix.CupertinoTrack
@@ -228,6 +229,7 @@ class AutoMixController internal constructor(
     )
     private var spatialPlanCache: SpatialPairPlanCache? = null
     private val pcmOutputChannelsBySlot = ConcurrentHashMap<Int, Int>()
+    private val pcmOutputEncodingBySlot = ConcurrentHashMap<Int, Int>()
     private val outputSampleRateBySlot = ConcurrentHashMap<Int, Int>()
     /** The outgoing/incoming pair [smartPlan] was planned for; stale plans never drive a transition. */
     private var smartPlanPair: Pair<String, String>? = null
@@ -964,14 +966,24 @@ class AutoMixController internal constructor(
     }
 
     /** Records AudioTrack output PCM channel count and sample rate for a physical deck slot. */
-    internal fun onDeckAudioTrackOutput(slot: Int, pcmChannels: Int, sampleRate: Int) {
+    internal fun onDeckAudioTrackOutput(
+        slot: Int,
+        pcmChannels: Int,
+        sampleRate: Int,
+        encoding: Int = C.ENCODING_PCM_16BIT,
+    ) {
         if (slot !in 0..1 || pcmChannels <= 0) return
         pcmOutputChannelsBySlot[slot] = pcmChannels
+        pcmOutputEncodingBySlot[slot] = encoding
         if (sampleRate > 0) outputSampleRateBySlot[slot] = sampleRate
     }
 
-    private fun pcmRateStretchSupportedForSlot(slot: Int): Boolean =
-        (pcmOutputChannelsBySlot[slot] ?: 2) <= 2
+    private fun pcmRateStretchSupportedForSlot(slot: Int): Boolean {
+        val channels = pcmOutputChannelsBySlot[slot] ?: 2
+        val encoding = pcmOutputEncodingBySlot[slot] ?: C.ENCODING_PCM_16BIT
+        return channels in 1..AutoMixTimePitch.MAX_CHANNELS &&
+            (encoding == C.ENCODING_PCM_16BIT || encoding == C.ENCODING_PCM_FLOAT)
+    }
 
     private suspend fun loadGenreObservationDeferred(
         source: com.ljyh.mei.source.apple.web.AppleMusicAudioAnalysisSource?,
@@ -1028,7 +1040,7 @@ class AutoMixController internal constructor(
         val inActualMs = standby.duration.takeIf {
             standby.currentMediaItem?.mediaId == incoming.mediaId && it > 0L
         } ?: 0L
-        val pairComplexity = spatialComplexityForPair(outPolicy, inPolicy)
+        val pairComplexity = effectiveSpatialPairComplexity(outPolicy, inPolicy)
         val forceCrossfade = outPolicy.forceCrossfadeFallback || inPolicy.forceCrossfadeFallback
         val timingOrPcmChanged = outTiming != cache.outgoingTiming || inTiming != cache.incomingTiming ||
             pcmOut != cache.pcmStretchOut || pcmIn != cache.pcmStretchIn
@@ -1262,15 +1274,21 @@ class AutoMixController internal constructor(
             incomingTrack = incomingTrack,
             catalog = catalog,
             core = core,
-            pairComplexity = spatialComplexityForPair(outPolicy, inPolicy),
+            pairComplexity = effectiveSpatialPairComplexity(outPolicy, inPolicy),
             forceCrossfade = outPolicy.forceCrossfadeFallback || inPolicy.forceCrossfadeFallback,
             pcmStretchOut = outPolicy.pcmRateStretchSupported,
             pcmStretchIn = inPolicy.pcmRateStretchSupported,
         )
         val mappedPlan = outcome.playbackPlan
+        val timingComplexity = spatialComplexityForPair(outPolicy, inPolicy)
+        val effectiveComplexity = effectiveSpatialPairComplexity(outPolicy, inPolicy)
         Timber.tag(TAG).i(
             "spatial-aware plan: spatial=" + outcome.outgoingIsSpatial + "/" + outcome.incomingIsSpatial +
-                " complexity=" + spatialComplexityForPair(outPolicy, inPolicy) +
+                " complexity=" + effectiveComplexity +
+                (if (effectiveComplexity != timingComplexity) "(timing=" + timingComplexity + ")" else "") +
+                " pcmStretch=" + outPolicy.pcmRateStretchSupported + "/" + inPolicy.pcmRateStretchSupported +
+                " pcmCh=" + (pcmOutputChannelsBySlot[player.activeDeckSlot] ?: 2) + "/" +
+                (pcmOutputChannelsBySlot[1 - player.activeDeckSlot] ?: 2) +
                 " stereoOutStart=" + outcome.stereoDecision.plan.outgoingStartMs +
                 " assetOutStart=" + mappedPlan.outgoingStartMs +
                 " stereoInStart=" + outcome.stereoDecision.plan.incomingStartMs +

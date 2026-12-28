@@ -363,6 +363,25 @@ class SpatialTransitionTimingTest {
     }
 
     @Test
+    fun effectiveSpatialPairComplexityIncludesPcmRateStretchCap() {
+        val all = spatialSidePolicy(false, 200_000L, null)
+        val noTransition = all.copy(complexity = SpatialTransitionComplexity.NO_TRANSITION)
+        assertEquals(SpatialTransitionComplexity.ALL, effectiveSpatialPairComplexity(all, all))
+        assertEquals(
+            SpatialTransitionComplexity.FALLBACK_ONLY,
+            effectiveSpatialPairComplexity(all.copy(pcmRateStretchSupported = false), all),
+        )
+        assertEquals(
+            SpatialTransitionComplexity.FALLBACK_ONLY,
+            effectiveSpatialPairComplexity(all, all.copy(pcmRateStretchSupported = false)),
+        )
+        assertEquals(
+            SpatialTransitionComplexity.NO_TRANSITION,
+            effectiveSpatialPairComplexity(noTransition, all.copy(pcmRateStretchSupported = false)),
+        )
+    }
+
+    @Test
     fun severeTimingVersionMissingEditListAndMapCaps() {
         val longOverLimit = timing(isLongAudio = true, alignmentDurationLimitMs = 180_000L, timeDriftMs = 10.0, isCloseMatch = true)
         assertEquals(SpatialTransitionComplexity.FALLBACK_ONLY, spatialSidePolicy(true, 200_000L, longOverLimit).complexity)

@@ -198,16 +198,11 @@ internal fun planSpatialAwareDecision(
     incomingActualMs: Long,
     allowLegacyTailFallback: Boolean = true,
 ): SpatialPlannedOutcome? {
-    val rawPairComplexity = spatialComplexityForPair(outgoingPolicy, incomingPolicy)
-    if (rawPairComplexity == SpatialTransitionComplexity.NO_TRANSITION) return null
+    if (spatialComplexityForPair(outgoingPolicy, incomingPolicy) == SpatialTransitionComplexity.NO_TRANSITION) return null
     val forceCrossfade = outgoingPolicy.forceCrossfadeFallback || incomingPolicy.forceCrossfadeFallback
-    // >2ch PCM passthrough cannot execute TimePitch rate lanes: restrict to fallback tiers
-    // (DeadAir when allowed, else style 1 crossfade; both play at 1.0x with no rate lanes).
-    val pairComplexity = if (!outgoingPolicy.pcmRateStretchSupported || !incomingPolicy.pcmRateStretchSupported) {
-        SpatialTransitionComplexity.FALLBACK_ONLY
-    } else {
-        rawPairComplexity
-    }
+    // Unsupported PCM rate-stretch output passes through TimePitch at 1.0x: restrict to
+    // fallback tiers (DeadAir when allowed, else style 1 crossfade; no rate lanes).
+    val pairComplexity = effectiveSpatialPairComplexity(outgoingPolicy, incomingPolicy)
     val rawDecision = selectSpatialAwareCupertinoDecision(
         outgoing = outgoing,
         incoming = incoming,
@@ -302,11 +297,7 @@ internal fun reprojectSpatialDecisionForTiming(
     val pairComplexity = spatialComplexityForPair(outPolicy, inPolicy)
     if (pairComplexity == SpatialTransitionComplexity.NO_TRANSITION) return null
     val forceCrossfade = outPolicy.forceCrossfadeFallback || inPolicy.forceCrossfadeFallback
-    val effectiveComplexity = if (!outPolicy.pcmRateStretchSupported || !inPolicy.pcmRateStretchSupported) {
-        SpatialTransitionComplexity.FALLBACK_ONLY
-    } else {
-        pairComplexity
-    }
+    val effectiveComplexity = effectiveSpatialPairComplexity(outPolicy, inPolicy)
 
     if (spatialCandidateAllowedForPair(spatialCandidateKind(previousStereoDecision.source), effectiveComplexity, forceCrossfade)) {
         if (!outgoingIsSpatial && !incomingIsSpatial) {

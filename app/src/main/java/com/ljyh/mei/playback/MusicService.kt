@@ -458,7 +458,7 @@ class MusicService : MediaLibraryService(),
                     if (::autoMixController.isInitialized) {
                         val pcmChannels = Integer.bitCount(audioTrackConfig.channelConfig)
                         autoMixController.onDeckAudioTrackOutput(
-                            index, pcmChannels, audioTrackConfig.sampleRate,
+                            index, pcmChannels, audioTrackConfig.sampleRate, audioTrackConfig.encoding,
                         )
                     }
                 }

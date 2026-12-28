@@ -172,10 +172,11 @@ class AutoMixTimePitchAudioProcessor(
         encoding = inputAudioFormat.encoding
         frameBytes = inputAudioFormat.bytesPerFrame
         windowLength = targetWindowLength(sampleRate)
-        // AUNewTimePitch in And-Mix is stereo; a multichannel/high-bit stream must never make
-        // playback fail. Those formats pass through raw instead (the rate then stays with the
-        // untouched sink/source, matching the previous safe behavior).
-        passthroughOnly = inputAudioFormat.channelCount !in 1..2 ||
+        // Mono/stereo use AUNewTimePitch M/S; 3..12 channel PCM (e.g. multichannel Atmos decoder
+        // output) uses planar phase-locked stretching with a shared hop/phase schedule. Higher
+        // channel counts or non-16-bit/float PCM formats pass through raw instead of failing
+        // playback, and SpatialSidePolicy.pcmRateStretchSupported mirrors this exact predicate.
+        passthroughOnly = inputAudioFormat.channelCount !in 1..AutoMixTimePitch.MAX_CHANNELS ||
             (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
                 inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT)
         engine = null

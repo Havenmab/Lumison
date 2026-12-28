@@ -44,14 +44,14 @@ class AutoMixTimePitch(
 ) {
     init {
         require(sampleRate > 0) { "Invalid sample rate: " + sampleRate }
-        require(channelCount == 1 || channelCount == 2) { "AUNewTimePitch handles mono or stereo: " + channelCount }
+        require(channelCount in 1..MAX_CHANNELS) { "AUNewTimePitch channelCount must be 1.." + MAX_CHANNELS + ": " + channelCount }
         require(windowLength in 256..AutoMixTimePitchRender.MAX_WINDOW) {
             "Window length must be 256.." + AutoMixTimePitchRender.MAX_WINDOW + ": " + windowLength
         }
         require(windowLength and (windowLength - 1) == 0) { "Window length must be a power of two: " + windowLength }
     }
 
-    private val render = AutoMixTimePitchRender(windowLength, stereo = channelCount == 2)
+    private val render = AutoMixTimePitchRender(windowLength, stereo = channelCount == 2, channels = channelCount)
     private val inputCapacity = windowLength * 2
     private val input = Array(channelCount) { FloatArray(inputCapacity) }
     private val windowInput = Array(channelCount) { FloatArray(windowLength) }
@@ -70,13 +70,20 @@ class AutoMixTimePitch(
         val mask = inputCapacity - 1
         for (frame in 0 until accepted) {
             val index = ((queued + frame).toInt()) and mask
-            if (channelCount == 2) {
-                val left = pcm[2 * frame].toInt()
-                val right = pcm[2 * frame + 1].toInt()
-                input[0][index] = (left + right).toFloat() * SHORT_STEREO_GAIN
-                input[1][index] = (left - right).toFloat() * SHORT_STEREO_GAIN
-            } else {
-                input[0][index] = pcm[frame].toFloat() * SHORT_MONO_GAIN
+            when (channelCount) {
+                2 -> {
+                    val left = pcm[2 * frame].toInt()
+                    val right = pcm[2 * frame + 1].toInt()
+                    input[0][index] = (left + right).toFloat() * SHORT_STEREO_GAIN
+                    input[1][index] = (left - right).toFloat() * SHORT_STEREO_GAIN
+                }
+                1 -> input[0][index] = pcm[frame].toFloat() * SHORT_MONO_GAIN
+                else -> {
+                    val base = frame * channelCount
+                    for (c in 0 until channelCount) {
+                        input[c][index] = pcm[base + c].toFloat() * SHORT_MONO_GAIN
+                    }
+                }
             }
         }
         queued += accepted
@@ -92,13 +99,18 @@ class AutoMixTimePitch(
         val mask = inputCapacity - 1
         for (frame in 0 until accepted) {
             val index = ((queued + frame).toInt()) and mask
-            if (channelCount == 2) {
-                val left = pcm[2 * frame]
-                val right = pcm[2 * frame + 1]
-                input[0][index] = (left + right) * FLOAT_STEREO_GAIN
-                input[1][index] = (left - right) * FLOAT_STEREO_GAIN
-            } else {
-                input[0][index] = pcm[frame]
+            when (channelCount) {
+                2 -> {
+                    val left = pcm[2 * frame]
+                    val right = pcm[2 * frame + 1]
+                    input[0][index] = (left + right) * FLOAT_STEREO_GAIN
+                    input[1][index] = (left - right) * FLOAT_STEREO_GAIN
+                }
+                1 -> input[0][index] = pcm[frame]
+                else -> {
+                    val base = frame * channelCount
+                    for (c in 0 until channelCount) input[c][index] = pcm[base + c]
+                }
             }
         }
         queued += accepted
@@ -126,7 +138,11 @@ class AutoMixTimePitch(
                 }
             }
         }
-        val advance = render.hop(windowInput[0], if (channelCount == 2) windowInput[1] else null, rate)
+        val advance = if (channelCount > 2) {
+            render.hopMulti(windowInput, rate)
+        } else {
+            render.hop(windowInput[0], if (channelCount == 2) windowInput[1] else null, rate)
+        }
         val consumedNow = if (advance < available) advance else available
         if (consumedNow < advance) {
             // Short tail: publish only the output that the consumed input accounts for.
@@ -143,12 +159,25 @@ class AutoMixTimePitch(
         ending = true
     }
 
+    private val drainMulti: Array<FloatArray> =
+        Array(if (channelCount > 2) channelCount else 0) { FloatArray(STREAM_BLOCK) }
+
     /** Drains interleaved float output; returns the number of frames written. */
     fun drain(pcm: FloatArray, frames: Int): Int {
         var offset = 0
         while (offset < frames) {
             var count = frames - offset
             if (count > STREAM_BLOCK) count = STREAM_BLOCK
+            if (channelCount > 2) {
+                val drainedMulti = render.drainMulti(drainMulti, count)
+                for (frame in 0 until drainedMulti) {
+                    val index = (offset + frame) * channelCount
+                    for (c in 0 until channelCount) pcm[index + c] = drainMulti[c][frame]
+                }
+                offset += drainedMulti
+                if (drainedMulti < count) break
+                continue
+            }
             val drained = render.drain(drainLeft, drainRight, count)
             for (frame in 0 until drained) {
                 val index = (offset + frame) * channelCount
@@ -167,6 +196,16 @@ class AutoMixTimePitch(
         while (offset < frames) {
             var count = frames - offset
             if (count > STREAM_BLOCK) count = STREAM_BLOCK
+            if (channelCount > 2) {
+                val drainedMulti = render.drainMulti(drainMulti, count)
+                for (frame in 0 until drainedMulti) {
+                    val index = (offset + frame) * channelCount
+                    for (c in 0 until channelCount) pcm[index + c] = pcm16(drainMulti[c][frame])
+                }
+                offset += drainedMulti
+                if (drainedMulti < count) break
+                continue
+            }
             val drained = render.drain(drainLeft, drainRight, count)
             for (frame in 0 until drained) {
                 val index = (offset + frame) * channelCount
@@ -185,6 +224,9 @@ class AutoMixTimePitch(
     companion object {
         const val DEFAULT_WINDOW_LENGTH: Int = 2048
         const val STREAM_BLOCK: Int = 256
+
+        /** Maximum PCM channels time-stretched in lockstep (And-Mix TahoeAudioQuality.MAX_CHANNELS). */
+        const val MAX_CHANNELS: Int = 12
 
         /** 0.7071067690849304f = 1/sqrt(2), the normalized M/S matrix. */
         private const val FLOAT_STEREO_GAIN: Float = 0.7071067690849304f
@@ -413,13 +455,24 @@ internal class AutoMixTimePitchRender(
     val windowLength: Int,
     val stereo: Boolean,
     ringCapacity: Int = windowLength * 2,
+    val channels: Int = if (stereo) 2 else 1,
 ) {
     init {
         require(windowLength in 256..MAX_WINDOW) { "Window length must be 256.." + MAX_WINDOW + ": " + windowLength }
         require(ringCapacity >= windowLength && ringCapacity and (ringCapacity - 1) == 0) {
             "Ring capacity must be a power of two and at least one window: " + ringCapacity
         }
+        require(if (stereo) channels == 2 else channels >= 1) { "Invalid render channel count: " + channels }
+        require(channels <= AutoMixTimePitch.MAX_CHANNELS) {
+            "Render channels must be <= " + AutoMixTimePitch.MAX_CHANNELS + ": " + channels
+        }
     }
+
+    private val ringCapacity = ringCapacity
+    private val multiRing: Array<FloatArray>? =
+        if (channels > 2) Array(channels) { FloatArray(ringCapacity) } else null
+    private var multiPublished: Long = 0L
+    private var multiRead: Long = 0L
 
     val bins: Int = windowLength / 2
     private val fft = AutoMixTimePitchFft(windowLength)
@@ -452,8 +505,8 @@ internal class AutoMixTimePitchRender(
     var strongestBin: Int = 0
         private set
 
-    val publishedFrames: Long get() = output.published
-    val readFrames: Long get() = output.read
+    val publishedFrames: Long get() = if (multiRing != null) multiPublished else output.published
+    val readFrames: Long get() = if (multiRing != null) multiRead else output.read
     val currentOutputHop: Int get() = timing.output.toInt()
 
     init {
@@ -463,10 +516,92 @@ internal class AutoMixTimePitchRender(
         // Rings and previousPcm are zero-initialized by FloatArray.
     }
 
-    fun canStageOutput(length: Int): Boolean = output.canStage(length)
+    fun canStageOutput(length: Int): Boolean {
+        if (multiRing != null) {
+            val pending = multiPublished - multiRead
+            return length <= ringCapacity && pending <= ringCapacity - length
+        }
+        return output.canStage(length)
+    }
 
     fun trimPublished(frames: Int) {
-        output.published -= frames
+        if (multiRing != null) multiPublished -= frames else output.published -= frames
+    }
+
+    /**
+     * Planar multichannel hop (channelCount 3..12, e.g. multichannel Atmos PCM): all channels share
+     * one timing/hop advance and the primary channel's phase-lock bands, rotation phasors and
+     * destination map, so inter-channel sample alignment and relative phase stay intact.
+     */
+    fun hopMulti(inputs: Array<FloatArray>, rate: Double): Int {
+        val rings = multiRing ?: return 0
+        if (inputs.size < channels) return 0
+        for (c in 0 until channels) {
+            if (inputs[c].size < windowLength) return 0
+        }
+        if (!canStageOutput(windowLength)) return 0
+        if (!(rate > 0.0 && rate <= 4.0)) return 0
+        val next = AutoMixTimePitchTiming()
+        next.copyFrom(timing)
+        next.updateHops(windowLength, 8.0f, rate)
+        if (next.workingInput < 1.0) return 0
+        timing.copyFrom(next)
+        if (timing.nominalInput == timing.output) {
+            for (c in 0 until channels) {
+                val src = inputs[c]
+                for (frame in 0 until windowLength) {
+                    pcm[frame] = (src[frame] * window[frame]) * (1.0f / 3.0f)
+                }
+                output.stage(rings[c], multiPublished, window, pcm, windowLength)
+            }
+            spectralLast = false
+        } else {
+            renderMultiSpectral(inputs)
+            spectralLast = true
+        }
+        multiPublished += timing.output.toInt()
+        return timing.workingInput.toInt()
+    }
+
+    private fun renderMultiSpectral(inputs: Array<FloatArray>) {
+        val rings = multiRing!!
+        val reciprocal = 1.0f / windowLength
+        if (!spectralLast) {
+            transformInput(previousPcm)
+            for (bin in 0 until bins) {
+                val phase = atan2(imag[bin].toDouble(), real[bin].toDouble()).toFloat() * TWO_PI_RECIPROCAL
+                measured[bin] = phase
+                predicted[bin] = phase
+            }
+        }
+        transformInput(inputs[0])
+        analyze(bins, reciprocal, timing.workingInput, timing.output, 1.0f)
+        lockPhase(bins, 1.0f)
+        synthesize(bins, reciprocal, timing.output, fast = true, updateRotation = true)
+        fft.inverse(inverseReal, inverseImag, pcm)
+        output.stage(rings[0], multiPublished, window, pcm, windowLength)
+        for (c in 1 until channels) {
+            transformInput(inputs[c])
+            synthesize(bins, reciprocal, timing.output, fast = true, updateRotation = false)
+            fft.inverse(inverseReal, inverseImag, pcm)
+            output.stage(rings[c], multiPublished, window, pcm, windowLength)
+        }
+    }
+
+    fun drainMulti(out: Array<FloatArray>, requested: Int): Int {
+        val rings = multiRing ?: return 0
+        val pending = multiPublished - multiRead
+        val count = if (pending < requested) pending.toInt() else requested
+        val mask = ringCapacity - 1
+        for (frame in 0 until count) {
+            val index = ((multiRead + frame) and mask.toLong()).toInt()
+            for (c in 0 until channels) {
+                out[c][frame] = rings[c][index]
+                rings[c][index] = 0.0f
+            }
+        }
+        multiRead += count
+        return count
     }
 
     /**
