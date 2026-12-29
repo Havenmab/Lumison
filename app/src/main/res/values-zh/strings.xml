@@ -382,6 +382,10 @@
     <string name="audio_output_usb_active">USB 位完美已启用</string>
     <string name="audio_output_usb_unavailable">USB 位完美暂不可用</string>
     <string name="equalizer">10 段均衡器</string>
+    <string name="sound_check">音量平衡</string>
+    <string name="sound_check_description">按 Apple 音量平衡（Sound Check）算法读取内嵌的曲目/专辑响度与真峰值自动补偿音量。专辑播放按专辑响度归一，单曲与歌单按曲目响度归一；USB 独占直通模式下不生效。</string>
+    <string name="sound_check_force_album">强制使用专辑响度</string>
+    <string name="sound_check_force_album_description">对应 iOS 的 force_album_loudness 参数：只要音频内嵌了专辑响度数据就优先使用，不限于从专辑发起的播放。</string>
     <string name="equalizer_enabled">启用均衡器</string>
     <string name="equalizer_processing_description">直接处理 Media3 PCM 输出，AutoMix 同样生效。</string>
     <string name="equalizer_preset">预设</string>

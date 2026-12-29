@@ -77,6 +77,8 @@ val EqualizerEnabledKey = booleanPreferencesKey("equalizer.enabled")
 val EqualizerPresetKey = stringPreferencesKey("equalizer.preset")
 val EqualizerPreampKey = floatPreferencesKey("equalizer.preamp")
 val EqualizerBandGainsKey = stringPreferencesKey("equalizer.bandGains")
+val SoundCheckEnabledKey = booleanPreferencesKey("soundCheck.enabled")
+val SoundCheckForceAlbumKey = booleanPreferencesKey("soundCheck.forceAlbum")
 
 val DevModeKey = booleanPreferencesKey("dev_mode")
 

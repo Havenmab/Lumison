@@ -52,6 +52,8 @@ import com.ljyh.mei.constants.NotificationRightActionKey
 import com.ljyh.mei.constants.PreviousPlaybackKey
 import com.ljyh.mei.constants.RestorePlaybackPositionKey
 import com.ljyh.mei.constants.RestorePlaybackStateKey
+import com.ljyh.mei.constants.SoundCheckEnabledKey
+import com.ljyh.mei.constants.SoundCheckForceAlbumKey
 import com.ljyh.mei.playback.UsbAudioStatus
 import com.ljyh.mei.ui.component.player.hasFloatingLyricsBackgroundPermission
 import com.ljyh.mei.ui.component.player.isXiaomiFloatingLyricsPermissionRequired
@@ -92,6 +94,8 @@ fun PlaySetting(
     val (audioQuality, _) = rememberEnumPreference(AudioQualityKey, AudioQuality.HIGH)
     val (spatialAudio, _) = rememberPreference(SpatialAudioKey, false)
     val (loopPlayback, onLoopPlaybackChange) = rememberPreference(LoopPlaybackKey, true)
+    val (soundCheckEnabled, onSoundCheckEnabledChange) = rememberPreference(SoundCheckEnabledKey, true)
+    val (soundCheckForceAlbum, onSoundCheckForceAlbumChange) = rememberPreference(SoundCheckForceAlbumKey, false)
     val (allowConcurrentPlayback, onAllowConcurrentPlaybackChange) = rememberPreference(AllowConcurrentPlaybackKey, false)
     val (previousPlayback, onPreviousPlaybackChange) = rememberPreference(PreviousPlaybackKey, true)
     val (restorePlaybackPosition, onRestorePlaybackPositionChange) = rememberPreference(RestorePlaybackPositionKey, true)
@@ -151,6 +155,19 @@ fun PlaySetting(
                     enabled = !usbBitPerfect,
                     onClick = { Screen.EqualizerSettings.navigate(navController) },
                 )
+                SettingsToggleRow(
+                    stringResource(R.string.sound_check), "speaker.wave.2.fill",
+                    soundCheckEnabled, onSoundCheckEnabledChange,
+                    description = stringResource(R.string.sound_check_description),
+                    enabled = !usbBitPerfect,
+                )
+                if (soundCheckEnabled && !usbBitPerfect) {
+                    SettingsToggleRow(
+                        stringResource(R.string.sound_check_force_album), "music.note.list",
+                        soundCheckForceAlbum, onSoundCheckForceAlbumChange,
+                        description = stringResource(R.string.sound_check_force_album_description),
+                    )
+                }
                 GlasmioListRow(
                     title = stringResource(R.string.settings_karaoke),
                     systemName = "music.mic",

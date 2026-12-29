@@ -25,6 +25,7 @@ import app.cadence.backend.engine.stream.StreamCache
 import app.cadence.backend.engine.stream.StreamConfig
 import app.cadence.backend.engine.stream.StreamResolver
 import com.google.gson.JsonObject
+import com.ljyh.mei.playback.soundcheck.SoundCheckLoudnessRepository
 import com.ljyh.mei.source.api.SourceErrorCode
 import com.ljyh.mei.source.api.SourceException
 import com.ljyh.mei.source.apple.web.AppleMusicHttp
@@ -59,6 +60,7 @@ class AppleStreaming @Inject constructor(
     @ApplicationContext private val context: Context,
     private val engine: CadenceEngine,
     private val http: AppleMusicHttp,
+    private val soundCheckLoudness: SoundCheckLoudnessRepository,
 ) {
     /** The quality the window prefetch resolves for; the host declares it together with the window. */
     @Volatile private var windowQuality: String = DEFAULT_QUALITY
@@ -180,7 +182,7 @@ class AppleStreaming @Inject constructor(
 
     /** The data source for one reader. [verbose] logs its opens and first reads; an analysis reads quietly. */
     fun streamDataSource(verbose: Boolean = true): DataSource =
-        AppleStreamDataSource(cache, { quality -> resolver(quality) }, verbose)
+        AppleStreamDataSource(cache, { quality -> resolver(quality) }, verbose, soundCheckLoudness)
 
     private fun resolver(quality: String): StreamResolver =
         AppleStreamResolver(context, http, quality, ::knownCatalog, ::knownMaster)
@@ -313,6 +315,7 @@ internal class AppleStreamDataSource(
     private val cache: StreamCache,
     private val resolverFor: (String) -> StreamResolver,
     private val verbose: Boolean = true,
+    private val soundCheckLoudness: SoundCheckLoudnessRepository? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
     private var uri: Uri? = null
     private var stream: ClearStream? = null
@@ -339,6 +342,17 @@ internal class AppleStreamDataSource(
             Timber.tag(STREAM_TAG).w(failed, "stream open failed track=%s quality=%s", id, quality)
             throw failed
         }
+        // Parse embedded `ludt` (tlou/alou) from this exact rendition's init segment before open()
+        // returns, so the Sound Check pregain is known before the first PCM buffer is decoded.
+        soundCheckLoudness?.onAppleStreamOpened(
+            trackId = id,
+            quality = quality,
+            head = stream.layout.head,
+            initUrl = stream.media.initUrl,
+            initOffset = stream.media.initOffset,
+            initLength = stream.media.initLength,
+            resolveMedia = { resolverFor(quality).media(id) },
+        )
         val total = stream.layout.totalSize
         if (total <= 0L) throw IOException("Stream layout of $id is empty")
         if (dataSpec.position > total) {

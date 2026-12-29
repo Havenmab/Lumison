@@ -364,6 +364,10 @@
     <string name="audio_output_usb_active">USB 位元完美已啟用</string>
     <string name="audio_output_usb_unavailable">USB 位元完美暫時無法使用</string>
     <string name="equalizer">10 段等化器</string>
+    <string name="sound_check">音量平衡</string>
+    <string name="sound_check_description">依 Apple 音量平衡（Sound Check）演算法讀取內嵌的曲目/專輯響度與真峰值自動補償音量。專輯播放以專輯響度正規化，單曲與播放清單以曲目響度正規化；USB 位元完美直通模式下不生效。</string>
+    <string name="sound_check_force_album">強制使用專輯響度</string>
+    <string name="sound_check_force_album_description">對應 iOS 的 force_album_loudness 參數：只要音訊內嵌了專輯響度資料就優先使用，不限於從專輯發起的播放。</string>
     <string name="equalizer_enabled">啟用等化器</string>
     <string name="equalizer_processing_description">直接處理 Media3 PCM 輸出，AutoMix 同樣生效。</string>
     <string name="equalizer_preset">預設</string>

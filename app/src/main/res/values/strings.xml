@@ -382,6 +382,10 @@
     <string name="audio_output_usb_active">USB bit-perfect is active</string>
     <string name="audio_output_usb_unavailable">USB bit-perfect is unavailable</string>
     <string name="equalizer">10-band Equalizer</string>
+    <string name="sound_check">Sound Check</string>
+    <string name="sound_check_description">Normalizes loudness using embedded track/album loudness and true peak (Apple Sound Check algorithm). Album playback uses album loudness; tracks and playlists use track loudness. Bypassed on USB bit-perfect output.</string>
+    <string name="sound_check_force_album">Force album loudness</string>
+    <string name="sound_check_force_album_description">Matches iOS force_album_loudness: prefers embedded album loudness even outside album playback when available.</string>
     <string name="equalizer_enabled">Enable equalizer</string>
     <string name="equalizer_processing_description">Applies directly to the Media3 PCM output, including AutoMix.</string>
     <string name="equalizer_preset">Preset</string>

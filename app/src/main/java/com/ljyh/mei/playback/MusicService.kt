@@ -34,6 +34,12 @@ import com.ljyh.mei.playback.automix.AutoMixAudioProcessorChain
 import com.ljyh.mei.playback.automix.AutoMixSmartPcmProcessor
 import com.ljyh.mei.playback.automix.AutoMixSmartState
 import com.ljyh.mei.playback.automix.AutoMixTimePitchAudioProcessor
+import com.ljyh.mei.playback.soundcheck.DeckSoundCheckController
+import com.ljyh.mei.playback.soundcheck.SoundCheckConfigurationState
+import com.ljyh.mei.playback.soundcheck.SoundCheckGainProcessor
+import com.ljyh.mei.playback.soundcheck.SoundCheckLoudnessRepository
+import com.ljyh.mei.playback.soundcheck.SoundCheckSlotState
+import com.ljyh.mei.playback.soundcheck.SoundCheckSniffingDataSource
 import com.ljyh.mei.playback.automix.AndroidLocalPcmDecoder
 import com.ljyh.mei.playback.automix.LocalLoudnessAnalyzer
 import androidx.media3.common.util.StuckPlayerException
@@ -191,6 +197,12 @@ class MusicService : MediaLibraryService(),
     internal val autoMixTracks get() = autoMixController.mixTracks
     internal fun incomingMixPositionMs() = autoMixController.incomingVisualPositionMs()
     private lateinit var equalizerConfigurationState: EqualizerConfigurationState
+    private lateinit var soundCheckConfigurationState: SoundCheckConfigurationState
+    private val soundCheckSlotStates = listOf(
+        SoundCheckSlotState(),
+        SoundCheckSlotState(),
+    )
+    private val soundCheckControllers = mutableListOf<DeckSoundCheckController>()
 
     /** 唱歌：设置快照 + 每个 deck 一个处理器（未启用时整段直通）。强度走实时快照，拖动滑块不必等 DataStore。 */
     private lateinit var karaokeSettingsState: KaraokeSettingsState
@@ -290,6 +302,9 @@ class MusicService : MediaLibraryService(),
     @Inject
     lateinit var appleStreaming: com.ljyh.mei.source.apple.engine.AppleStreaming
 
+    @Inject
+    lateinit var soundCheckLoudnessRepository: SoundCheckLoudnessRepository
+
     /** Apple Music's own beat and tempo analysis, used instead of the local model when it has one. */
     @Inject
     lateinit var appleAudioAnalysis: com.ljyh.mei.source.apple.web.AppleMusicAudioAnalysisSource
@@ -353,6 +368,7 @@ class MusicService : MediaLibraryService(),
             }
         }
         equalizerConfigurationState = EqualizerConfigurationState(this, scope)
+        soundCheckConfigurationState = SoundCheckConfigurationState(this, scope)
         karaokeSettingsState = KaraokeSettingsState(this, scope)
         // 开关跳变（强度越过 1.0）由实时快照直接通知：界面拖动时逐帧生效，不再等 DataStore。
         // 强度变化处理器每块都会读，开关还需要一次 flush 才听得到（见 onKaraokeSwitch）。
@@ -502,6 +518,22 @@ class MusicService : MediaLibraryService(),
         })
 
         queueManager = PlaybackQueueManager(player, scope, sourceRouter = sourceRouter)
+        run {
+            val decks = listOf(firstDeck, secondDeck)
+            soundCheckSlotStates.indices.forEach { slot ->
+                soundCheckControllers += DeckSoundCheckController(
+                    deck = decks[slot],
+                    slotState = soundCheckSlotStates[slot],
+                    repository = soundCheckLoudnessRepository,
+                    scope = scope,
+                    albumPlayEventProvider = { queueManager.isAlbumPlayEvent },
+                    qualityProvider = { mediaId -> qualityRequestFor(mediaId) },
+                )
+            }
+            queueManager.onPlayContextChanged = {
+                soundCheckControllers.forEach { it.refresh() }
+            }
+        }
         playbackPersistence = PlaybackPersistence(this)
         autoMixController = AutoMixController(
             context = this,
@@ -1661,6 +1693,8 @@ class MusicService : MediaLibraryService(),
         queueManager.release()
         autoMixController.release()
         if (::audioPlayer.isInitialized) audioPlayer.release()
+        soundCheckControllers.forEach { it.release() }
+        soundCheckConfigurationState.release()
         equalizerConfigurationState.release()
         karaokeSettingsState.release()
 
@@ -1691,7 +1725,7 @@ class MusicService : MediaLibraryService(),
         // under it: streaming URIs are served by the engine's per-segment decrypting data source, and every
         // other URI (a landed file, an https preview) keeps the existing cache/network stack.
         val standard = CacheManager.getPlaybackDataSourceFactory(context, simpleCache)
-        ResolvingDataSource.Factory(appleStreaming.route(standard)) { dataSpec ->
+        val resolvingFactory = ResolvingDataSource.Factory(appleStreaming.route(standard)) { dataSpec ->
             val mediaId = dataSpec.key ?: error("No media key")
             val quality = runBlocking { qualityRequestFor(mediaId) }
             val localSource = runBlocking { mediaUriProvider.resolveLocalSource(mediaId) }
@@ -1718,6 +1752,11 @@ class MusicService : MediaLibraryService(),
                 val resolved = mediaUriProvider.resolveMediaSource(mediaId, quality)
                 resolvedMediaDataSpec(dataSpec, resolved)
             }
+        }
+        SoundCheckSniffingDataSource.Factory(
+            resolvingFactory,
+        ) { mediaId, loudness ->
+            soundCheckLoudnessRepository.onSniffedLoudness(mediaId, loudness)
         }.createDataSource()
     }
 
@@ -1987,6 +2026,11 @@ class MusicService : MediaLibraryService(),
                 val audioProcessors: Array<androidx.media3.common.audio.AudioProcessor> =
                     if (usbBitPerfect) emptyArray()
                     else arrayOf(
+                        // Sound Check is mixer-input pregain (iOS MEMixerChannel input scalar); applied
+                        // before EQ/AutoMix DSP and independent of deck.volume fade/crossfade envelopes.
+                        SoundCheckGainProcessor(
+                            soundCheckSlotStates[deckSlot],
+                        ) { soundCheckConfigurationState.snapshot() },
                         TenBandEqualizerProcessor(equalizerConfigurationState),
                         // AutoMixFilterProcessor is not inserted any more (task-38): the main
                         // LP/HP and remix Filter A/B run inside AutoMixEffectProcessor at

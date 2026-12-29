@@ -28,6 +28,7 @@ import com.ljyh.mei.source.core.SourceRouter
 import com.ljyh.mei.playback.queue.ListQueue
 import com.ljyh.mei.playback.queue.Queue
 import com.ljyh.mei.playback.queue.PlaylistQueueSource
+import com.ljyh.mei.playback.soundcheck.SoundCheckPlayContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -77,6 +78,11 @@ class PlaybackQueueManager(
     private val _isShuffleModeEnabled = MutableStateFlow(false)
     val shuffleModeIntent = _isShuffleModeEnabled.asStateFlow()
 
+    /** Whether the current play session was started as an album play event (selects `alou` over `tlou`). */
+    @Volatile var isAlbumPlayEvent: Boolean = false
+        private set
+    internal var onPlayContextChanged: (() -> Unit)? = null
+
 
     init {
         player.addListener(this)
@@ -84,7 +90,11 @@ class PlaybackQueueManager(
             cancelLocalShuffle()
             queueSelectionJob?.cancel()
             detachPaging()
-            if (replaced) playlistSource = null
+            if (replaced) {
+                playlistSource = null
+                isAlbumPlayEvent = false
+                onPlayContextChanged?.invoke()
+            }
             if (replaced) clearQueueAutoplay()
             else if (_queueAutoplayEnabled.value) scope.launch(Dispatchers.Main) { refillQueueAutoplay() }
         }
@@ -573,6 +583,12 @@ class PlaybackQueueManager(
                 player.setMediaItems(mediaItems, startIndex, startPosition)
                 station = stationSource?.takeIf { selectedItem.metadata?.stationStream == null }
                 playlistSource = queue.playlistSource
+                isAlbumPlayEvent = SoundCheckPlayContext.isAlbumPlayEvent(
+                    queueId = queue.id,
+                    sourcePlaylistId = queue.playlistSource?.sourcePlaylistId,
+                    continuationAlbumId = queue.playlistSource?.continuation?.albumId,
+                )
+                onPlayContextChanged?.invoke()
 
                 player.repeatMode = repeatMode
                 player.prepare()
