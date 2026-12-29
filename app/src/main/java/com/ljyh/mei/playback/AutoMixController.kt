@@ -2209,6 +2209,10 @@ class AutoMixController internal constructor(
         )
         transitionJob?.cancel()
         transitionJob = null
+        // BeatMatched DSP recipes keep ExoPlayer volume at 1 and bake fade-out into out_gain; muting
+        // the sink volume before schedule reset/stop prevents unity-gain outgoing PCM from bursting
+        // out during the async stop window. Smart tail branch below re-sets volume to 1 explicitly.
+        transition.outgoingDeck.volume = 0f
         isPromotingDeck = true
         val oldActive: ExoPlayer = try {
             // Keep activeTransition non-null (and isTransitioning true) through promotion so
@@ -2306,6 +2310,7 @@ class AutoMixController internal constructor(
         stopSmartTailDeck()
         autoMixSmart?.getOrNull(transition.outgoingSlot)?.clear()
         autoMixSmart?.getOrNull(transition.incomingSlot)?.clear()
+        oldActive.volume = 0f
         oldActive.stop()
         oldActive.clearMediaItems()
         oldActive.playWhenReady = false

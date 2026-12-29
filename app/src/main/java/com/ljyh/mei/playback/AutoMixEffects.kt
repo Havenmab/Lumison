@@ -1195,7 +1195,26 @@ class AutoMixEffectProcessor(
                 blockEndMs >= schedule.startMs.toDouble() && blockStartMs <= schedule.endMs.toDouble()
             }
             dsp.setLaneFiltersEnabled(inWindow)
-            if (inWindow) {
+            // Upstream TahoeDsp27 applies RECEIVE_MIXER out_gain at l * outGain for EVERY sample from
+            // song-time eval("out_gain"), independent of the filter window; only filters/effects are
+            // bypassed outside [startMs, endMs]. Holding the ramp end value outside the window keeps a
+            // faded-out outgoing lane at 0 instead of snapping back to full volume after endMs.
+            val hasOutGain = schedule.outGainInDsp && schedule.ramps.any { it.parameterId == "out_gain" }
+            if (!inWindow) {
+                val outGainSongMs = if (schedule.gainRampPerFrame) (songStartMs ?: refMs) else refMs
+                val outsideGain = if (hasOutGain) {
+                    evalOutGain(schedule.ramps, outGainSongMs / 1_000.0)
+                } else {
+                    1f
+                }
+                currentOutGain = outsideGain
+                targetOutGain = outsideGain
+                rampOutGainFrames = 0
+                outGainInitialized = false
+                applyScheduledFilters(schedule, AutoMixFilterSettings(), chunkFrames)
+                return
+            }
+            run {
                 val filterSongMs = if (schedule.gainRampPerFrame) (songStartMs ?: refMs) else refMs
                 val filterSongSec = filterSongMs / 1_000.0
                 val settings = if (schedule.ramps.isNotEmpty()) {
@@ -1229,20 +1248,12 @@ class AutoMixEffectProcessor(
                         outGainInitialized = true
                     }
                 } else {
+                    // Keep hasOutGain semantics identical to upstream: non-outGain recipes stay at unity.
                     currentOutGain = 1f
                     targetOutGain = 1f
                     rampOutGainFrames = 0
                     outGainInitialized = true
                 }
-            } else {
-                // Outside the active window: unity gain and bypassed filters. Lane filter
-                // memories are frozen (laneFiltersEnabled=false), not wiped, so brief exits do
-                // not reset biquad states on re-entry.
-                currentOutGain = 1f
-                targetOutGain = 1f
-                rampOutGainFrames = 0
-                outGainInitialized = false
-                applyScheduledFilters(schedule, AutoMixFilterSettings(), chunkFrames)
             }
             return
         }

@@ -1649,7 +1649,7 @@ class AutoMixEffectTest {
     }
 
     @Test
-    fun core27DspWindowUsesStrictBlockOverlapWithoutLegacyMargins() {
+    fun core27OutGainAppliesAcrossStrictFilterWindowWithoutLegacyMargins() {
         // F3.4 / P2-1: Core27 applies schedule settings only when [blockStart, blockEnd] overlaps
         // [10 s, 20 s]; a block ending at 9.901 s or starting at 21 s is outside even though it
         // lies inside the old [9.85 s, 25 s] window.
@@ -1682,12 +1682,73 @@ class AutoMixEffectTest {
             return first
         }
 
+        // TahoeDsp27 applies out_gain at l * outGain for every sample by songSec, even when filters
+        // are outside the strict window; filters remain bypassed there and non-out_gain ramps keep unity.
         assertEquals(0.5f, firstSampleAt(15_000_000L), 1e-5f) // inside [10, 20]
         assertEquals(0.5f, firstSampleAt(9_999_000L), 1e-5f) // [9999, 10000.333] overlaps 10 s
         assertEquals(0.5f, firstSampleAt(19_999_000L), 1e-5f) // [19999, 20000.333] overlaps 20 s
-        assertEquals(1.0f, firstSampleAt(9_900_000L), 1e-5f) // old preroll [9.85, 10): NOT overlapping
-        assertEquals(1.0f, firstSampleAt(21_000_000L), 1e-5f) // old tail (20, 25]: NOT overlapping
-        assertEquals(1.0f, firstSampleAt(9_000_000L), 1e-5f) // far before window
+        assertEquals(0.5f, firstSampleAt(9_900_000L), 1e-5f) // outside window: out_gain still applies
+        assertEquals(0.5f, firstSampleAt(21_000_000L), 1e-5f) // outside window: out_gain still applies
+        assertEquals(0.5f, firstSampleAt(9_000_000L), 1e-5f) // far before window: ramp start value
+
+        val noGainRamps = listOf(ResolvedRamp("HI_PASS", "Fcf1", 0.0, 30.0, 200.0, 200.0, Curve.LINEAR))
+        filterState.armSchedule(
+            filters = filters,
+            lane = filters.outgoing,
+            ramps = noGainRamps,
+            startMs = 10_000L,
+            endMs = 20_000L,
+            outGainInDsp = true,
+            gainRampPerFrame = false,
+        )
+        assertEquals(1.0f, firstSampleAt(9_000_000L), 1e-5f)
+        assertEquals(1.0f, firstSampleAt(21_000_000L), 1e-5f)
         processor.reset()
+    }
+
+    @Test
+    fun fadedOutOutgoingGainStaysAtZeroAfterScheduleEndOnBothCores() {
+        for (perFrame in listOf(false, true)) {
+            val ramps = listOf(
+                ResolvedRamp("RECEIVE_MIXER", "out_gain", 10.0, 20.0, 1.0, 0.0, Curve.LINEAR),
+            )
+            val filters = AutoMixStyleFilters(
+                durationSeconds = 10.0,
+                outgoing = AutoMixLaneFilter(),
+                incoming = AutoMixLaneFilter(),
+                outgoingRamps = ramps,
+                incomingRamps = ramps,
+            )
+            val filterState = AutoMixFilterState()
+            filterState.armSchedule(
+                filters = filters,
+                lane = filters.outgoing,
+                ramps = ramps,
+                startMs = 10_000L,
+                endMs = 20_000L,
+                outGainInDsp = true,
+                gainRampPerFrame = perFrame,
+            )
+            val processor = AutoMixEffectProcessor(AutoMixEffectState(), filterState)
+            processor.configure(AudioProcessor.AudioFormat(sampleRate, 2, C.ENCODING_PCM_FLOAT))
+
+            fun gainAt(songMs: Long): Float {
+                processor.flush(AudioProcessor.StreamMetadata.Builder().setPositionOffsetUs(songMs * 1_000L).build())
+                val frames = 960
+                val buffer = ByteBuffer.allocateDirect(frames * 2 * Float.SIZE_BYTES).order(ByteOrder.nativeOrder())
+                repeat(frames) { buffer.putFloat(0.5f); buffer.putFloat(0.5f) }
+                buffer.flip()
+                processor.queueInput(buffer)
+                val output = processor.getOutput().order(ByteOrder.nativeOrder())
+                val arr = FloatArray(frames * 2)
+                output.asFloatBuffer().get(arr)
+                return arr.last() / 0.5f
+            }
+
+            assertEquals("mid ramp perFrame=" + perFrame, 0.5f, gainAt(15_000L), 0.02f)
+            assertEquals("after end+50ms perFrame=" + perFrame, 0.0f, gainAt(20_050L), 0.01f)
+            assertEquals("after end+300ms perFrame=" + perFrame, 0.0f, gainAt(20_300L), 0.01f)
+            processor.reset()
+        }
     }
 }
