@@ -361,10 +361,6 @@
   <string name="equalizer">10 バンドイコライザー</string>
   <string name="sound_check">サウンドチェック</string>
   <string name="sound_check_description">Apple の Sound Check（音量平衡）方式で、埋め込みの曲/アルバムのラウドネスとトゥルーピークを使って音量を自動補正します。アルバム再生ではアルバム単位、曲・プレイリストでは曲単位で調整し、USB ビットパーフェクト出力時は無効です。</string>
-  <string name="sound_check_force_album">常にアルバムのラウドネスを使用</string>
-  <string name="spatial_dap_compensation">非Atmos重なり音量補正</string>
-  <string name="spatial_dap_compensation_description">空間オーディオ処理を行わない通常曲の設定（SPATIALIZATION_BEHAVIOR_NEVER）はそのままに、Atmos音源などでシステム空間化器が有効になり通常出力のDolby DAPゲインが下がる間、約4dBの減衰分を補正します。USBビットパーフェクト出力時は無効です。</string>
-  <string name="sound_check_force_album_description">iOS の force_album_loudness に相当します。アルバム再生以外でも、埋め込みデータがある場合は常にアルバムのラウドネスを優先します。</string>
   <string name="equalizer_enabled">イコライザーを有効</string>
   <string name="equalizer_processing_description">AutoMix を含め、Media3 の PCM 出力に直接適用されます。</string>
   <string name="equalizer_preset">プリセット</string>

@@ -39,7 +39,6 @@ class SoundCheckGainCalculatorTest {
         )
         assertDb(-7.5, SoundCheckMath.computeLinearGain(info, enabled = true, adjustToAlbumLoudness = false))
         assertDb(-9.25, SoundCheckMath.computeLinearGain(info, enabled = true, adjustToAlbumLoudness = true))
-        assertDb(-9.25, SoundCheckMath.computeLinearGain(info, enabled = true, adjustToAlbumLoudness = false, forceAlbumLoudness = true))
 
         // Binaural album: program -17.5, TP -1.90625 -> target +1.5 capped by headroom 0.90625
         val binAlbum = SoundCheckLoudnessInfo(

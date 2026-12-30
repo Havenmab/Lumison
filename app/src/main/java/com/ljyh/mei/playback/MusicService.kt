@@ -199,7 +199,7 @@ class MusicService : MediaLibraryService(),
     private lateinit var equalizerConfigurationState: EqualizerConfigurationState
     private lateinit var soundCheckConfigurationState: SoundCheckConfigurationState
     private val spatializerDapGainController by lazy(LazyThreadSafetyMode.NONE) {
-        SpatializerDapGainController(this, scope)
+        SpatializerDapGainController()
     }
     private val soundCheckSlotStates = listOf(
         SoundCheckSlotState(),
@@ -440,6 +440,16 @@ class MusicService : MediaLibraryService(),
             updateAudioEffectSession()
         }
         outputDevices = PlaybackOutputDevices(this, player, scope) { audioOutputMode }
+        // Notify the always-on DAP gain compensator of real audible playback state on each deck.
+        listOf(firstDeck, secondDeck).forEachIndexed { slot, deck ->
+            fun pushState() = spatializerDapGainController.onSlotPlaybackChanged(slot, deck.isPlaying && deck.volume > 0f)
+            deck.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) = pushState()
+                override fun onVolumeChanged(volume: Float) = pushState()
+                override fun onPlaybackStateChanged(playbackState: Int) = pushState()
+            })
+            pushState()
+        }
         listOf(firstDeck, secondDeck).forEachIndexed { index, deck ->
             deck.addAnalyticsListener(object : AnalyticsListener {
                 override fun onAudioDecoderInitialized(
@@ -462,7 +472,9 @@ class MusicService : MediaLibraryService(),
                     )
                     // Spatial effect (system Spatializer/Dolby) only for actual Atmos formats:
                     // E-AC-3 JOC (or E-AC-3) is spatialized, stereo AAC/lossless gets NEVER.
-                    player.setDeckSpatialized(index, isAtmosSpatialFormat(format.sampleMimeType, format.codecs, format.channelCount))
+                    val isSpatialFormat = isAtmosSpatialFormat(format.sampleMimeType, format.codecs, format.channelCount)
+                    player.setDeckSpatialized(index, isSpatialFormat)
+                    spatializerDapGainController.onSlotFormatChanged(index, isSpatialFormat)
                 }
 
                 override fun onAudioTrackInitialized(
@@ -2045,11 +2057,8 @@ class MusicService : MediaLibraryService(),
                         // keeping Gain1 -> AURemixFX -> main filters in one circuit.
                         AutoMixEffectProcessor(autoMixEffectStates[deckSlot], autoMixFilterStates[deckSlot]),
                         karaokeProcessor,
-                        // Compensates the ~4 dB DAP system-gain cut that Spatializer activation applies to
-                        // non-spatialized outputs while keeping SPATIALIZATION_BEHAVIOR_NEVER untouched.
-                        SpatialDapGainCompProcessor {
-                            spatializerDapGainController.targetGainForSlot(deckSlot)
-                        },
+                        // Always-on compensation of the ~4 dB DAP system-gain cut on non-spatialized outputs.
+                        SpatialDapGainCompProcessor(spatializerDapGainController.gainStateForSlot(deckSlot)),
                     )
                 val silenceSkipping = SilenceSkippingAudioProcessor(2_000_000, 0.01f, 2_000_000, 0, 256)
                 // And-Mix time-stretches with Apple's AUNewTimePitch. Use the ported pitch

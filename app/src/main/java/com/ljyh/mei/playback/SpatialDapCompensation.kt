@@ -11,23 +11,19 @@ import kotlin.math.tanh
  * Pure-JVM model of the compensation for the system's non-spatialized output DAP gain cut.
  *
  * Verified against root logcat on HyperOS (Dolby DAP `DlbDap2Process` on `deep_buffer` `io 21`):
- *  - While system Spatializer is force-enabled by a spatializable track (`AUTO`, not `NEVER`),
- *    the non-spatialized output's global DAP gets `set system gain: 0` (`vol = 0`).
- *  - While Spatializer is OFF, that same DAP gets `set system gain: 64` (`vol = 64`).
- *  - DAP `vol` (`dap_cpdp_system_gain_set`) uses 1/16 dB units (paired `preg = -384` / `vol = 384`
- *    = -24 dB / +24 dB; `dvli = -256` = -16 LUFS target), so 64 -> 0 is +4 dB -> 0 dB = a 4 dB cut.
- *  - System `forceEnable` turns ON immediately (~2 ms) when an `AUTO` track starts playing and
- *    turns OFF exactly 2000 ms after the last `AUTO` track pauses (cancelled if another resumes).
- *  - DAP `vol` lands ~28 ms after `forceEnable 1` and ~18 ms after `forceEnable 0`.
+ *  - While system Spatializer is force-enabled by a spatializable track, the non-spatialized output's
+ *    global DAP gets `set system gain: 0` (`vol = 0`). While Spatializer is OFF it gets `vol = 64` (+4 dB).
+ *  - DAP `vol` (`dap_cpdp_system_gain_set`) uses 1/16 dB units (`FRAC_BITS = 4u`), so 64 -> 0 is a 4 dB cut.
+ *  - System `forceEnable` turns ON immediately when a spatial track is active and turns OFF ~2000 ms
+ *    after the last spatial track stops being active.
  */
 internal object SpatialDapCompensationMath {
-    /** Release hold after last spatial track pauses, matching system force-spatializer release. */
+    /** Release hold after last spatial track stops, matching system force-spatializer release. */
     const val RELEASE_HOLD_MS = 2_000L
 
     /** +4 dB linear gain that restores `vol = 64` (+4 dB) while system DAP `vol` is at 0. */
     const val COMPENSATION_GAIN = 1.5848932f
 
-    /** Below this amplitude no soft-knee shaping is applied (unity linear region). */
     private const val KNEE_START = 0.70f
     private const val KNEE_CEIL = 0.99f
     private const val KNEE_SPAN = KNEE_CEIL - KNEE_START
@@ -40,74 +36,43 @@ internal object SpatialDapCompensationMath {
         return if (sample < 0f) -shaped else shaped
     }
 
-    /** Linear amplitude multiplier ramp target for a single slot. */
-    fun targetGainForSlot(
-        enabled: Boolean,
-        spatializerForceEnabled: Boolean,
-        slotHasNonSpatialTrack: Boolean,
-    ): Float = if (enabled && spatializerForceEnabled && slotHasNonSpatialTrack) COMPENSATION_GAIN else 1f
+    /** Smoothstep (S-curve): zero slope at both ends avoids corner transients at ramp boundaries. */
+    fun smoothStep(progress: Float): Float {
+        val p = progress.coerceIn(0f, 1f)
+        return p * p * (3f - 2f * p)
+    }
+
+    fun targetGain(forceEnabled: Boolean, slotNonSpatial: Boolean): Float =
+        if (forceEnabled && slotNonSpatial) COMPENSATION_GAIN else 1f
 }
 
-/** Snapshot of one physical AudioTrack relevant to system Spatializer force-enable state. */
-internal data class TrackSpatialSnapshot(
-    val playing: Boolean,
-    /** True iff AudioAttributes.spatializationBehavior != SPATIALIZATION_BEHAVIOR_NEVER. */
-    val spatialEligible: Boolean,
-)
-
-/**
- * Pure state machine mirroring system Spatializer `forceEnable` from active AudioTracks,
- * plus per-deck-slot compensation target computation.
- */
-internal class SpatialDapCompensationModel(
-    private val trackCount: Int = 2,
-) {
+/** Mirrors system Spatializer force-enable hold with zero per-tick heap allocation. */
+internal class SpatializerHoldTimer(private val holdMs: Long = SpatialDapCompensationMath.RELEASE_HOLD_MS) {
     var forceEnabled: Boolean = false
         private set
     private var lastSpatialActiveMs: Long = Long.MIN_VALUE / 2
 
-    fun update(
-        nowMs: Long,
-        enabled: Boolean,
-        slotTracks: List<List<TrackSpatialSnapshot>>,
-    ): FloatArray {
-        require(slotTracks.size == trackCount) { "Expected $trackCount slots, got ${slotTracks.size}" }
-        val anySpatialActive = slotTracks.any { tracks ->
-            tracks.any { it.playing && it.spatialEligible }
-        }
+    fun update(nowMs: Long, anySpatialActive: Boolean): Boolean {
         if (anySpatialActive) {
             lastSpatialActiveMs = nowMs
             forceEnabled = true
-        } else if (nowMs - lastSpatialActiveMs >= SpatialDapCompensationMath.RELEASE_HOLD_MS) {
+        } else if (nowMs - lastSpatialActiveMs >= holdMs) {
             forceEnabled = false
         }
-
-        val out = FloatArray(trackCount)
-        for (slot in 0 until trackCount) {
-            // Non-spatial compensation applies only to a slot whose current audio stream is
-            // non-spatial (NEVER). Slots with no active track keep unity until their track
-            // exists; once their non-spatial track exists, compensation applies while forced.
-            val tracks = slotTracks[slot]
-            val hasSpatialTrack = tracks.any { it.spatialEligible }
-            val slotHasNonSpatialTrack = tracks.isNotEmpty() && !hasSpatialTrack
-            out[slot] = SpatialDapCompensationMath.targetGainForSlot(
-                enabled = enabled,
-                spatializerForceEnabled = forceEnabled,
-                slotHasNonSpatialTrack = slotHasNonSpatialTrack,
-            )
-        }
-        return out
+        return forceEnabled
     }
 }
 
+/** Shared lock-free gain target holder (mutable Float field avoids boxed Float allocations). */
+class SpatialDapGainState(@Volatile var targetGain: Float = 1f)
+
 /**
  * Per-deck PCM gain stage restoring the 4 dB cut the system applies to non-spatialized output DAP
- * while Spatializer is active. Unity is byte-exact passthrough; changes ramp per sample over
- * [RAMP_MS] ms with no flush, seek or AudioTrack rebuild. Applies soft-knee peak limiting so
- * +4 dB never hard-clips 16-bit PCM.
+ * while Spatializer is active. Unity is byte-exact passthrough; changes ramp per sample with an
+ * S-curve ([SpatialDapCompensationMath.smoothStep]) with no flush, seek or AudioTrack rebuild.
  */
 class SpatialDapGainCompProcessor(
-    private val targetGainProvider: () -> Float,
+    private val gainState: SpatialDapGainState,
 ) : BaseAudioProcessor() {
     private var sampleRate = 48_000
     private var channelCount = 2
@@ -119,6 +84,7 @@ class SpatialDapGainCompProcessor(
     private var rampStartGain = 1f
     private var rampFramesTotal = 1
     private var rampFramesLeft = 0
+    private var rampIsRelease = false
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
@@ -131,10 +97,10 @@ class SpatialDapGainCompProcessor(
         encoding = inputAudioFormat.encoding
         val bytesPerSample = if (encoding == C.ENCODING_PCM_FLOAT) 4 else 2
         frameBytes = bytesPerSample * channelCount
-        rampFramesTotal = (sampleRate.toLong() * RAMP_MS / 1_000L).toInt().coerceAtLeast(1)
-        val initial = sanitizeTarget(targetGainProvider())
+        val initial = sanitizeTarget(gainState.targetGain)
         currentGain = initial
         targetGain = initial
+        rampStartGain = initial
         rampFramesLeft = 0
         return inputAudioFormat
     }
@@ -156,7 +122,7 @@ class SpatialDapGainCompProcessor(
         if (encoding == C.ENCODING_PCM_FLOAT) {
             repeat(frames) {
                 val gain = nextFrameGain()
-                val kneeWeight = ((gain - 1f) / (SpatialDapCompensationMath.COMPENSATION_GAIN - 1f)).coerceIn(0f, 1f)
+                val kneeWeight = kneeWeightFor(gain)
                 repeat(channelCount) {
                     val scaled = inputBuffer.float * gain
                     output.putFloat(applyKneeBlend(scaled, kneeWeight).coerceIn(-1f, 1f))
@@ -165,7 +131,7 @@ class SpatialDapGainCompProcessor(
         } else {
             repeat(frames) {
                 val gain = nextFrameGain()
-                val kneeWeight = ((gain - 1f) / (SpatialDapCompensationMath.COMPENSATION_GAIN - 1f)).coerceIn(0f, 1f)
+                val kneeWeight = kneeWeightFor(gain)
                 repeat(channelCount) {
                     val sample = inputBuffer.short / Short.MAX_VALUE.toFloat()
                     val scaled = sample * gain
@@ -179,7 +145,7 @@ class SpatialDapGainCompProcessor(
     }
 
     override fun onFlush() {
-        val target = sanitizeTarget(targetGainProvider())
+        val target = sanitizeTarget(gainState.targetGain)
         currentGain = target
         targetGain = target
         rampStartGain = target
@@ -196,19 +162,17 @@ class SpatialDapGainCompProcessor(
         rampStartGain = 1f
         rampFramesTotal = 1
         rampFramesLeft = 0
-    }
-
-    private fun applyKneeBlend(scaled: Float, kneeWeight: Float): Float {
-        if (kneeWeight <= 0f) return scaled
-        return scaled + kneeWeight * (SpatialDapCompensationMath.softKnee(scaled) - scaled)
+        rampIsRelease = false
     }
 
     private fun refreshTarget() {
-        val newTarget = sanitizeTarget(targetGainProvider())
+        val newTarget = sanitizeTarget(gainState.targetGain)
         if (newTarget != targetGain) {
             rampStartGain = currentGain
             targetGain = newTarget
-            rampFramesTotal = (sampleRate.toLong() * RAMP_MS / 1_000L).toInt().coerceAtLeast(1)
+            rampIsRelease = newTarget < currentGain
+            val durationMs = if (rampIsRelease) RELEASE_RAMP_MS else ATTACK_RAMP_MS
+            rampFramesTotal = (sampleRate.toLong() * durationMs / 1_000L).toInt().coerceAtLeast(1)
             rampFramesLeft = rampFramesTotal
         }
     }
@@ -220,7 +184,7 @@ class SpatialDapGainCompProcessor(
                 targetGain
             } else {
                 val progress = 1f - rampFramesLeft.toFloat() / rampFramesTotal
-                rampStartGain + (targetGain - rampStartGain) * progress
+                rampStartGain + (targetGain - rampStartGain) * SpatialDapCompensationMath.smoothStep(progress)
             }
         } else {
             currentGain = targetGain
@@ -228,11 +192,22 @@ class SpatialDapGainCompProcessor(
         return currentGain
     }
 
+    private fun kneeWeightFor(gain: Float): Float =
+        ((gain - 1f) / (SpatialDapCompensationMath.COMPENSATION_GAIN - 1f)).coerceIn(0f, 1f)
+
+    private fun applyKneeBlend(scaled: Float, kneeWeight: Float): Float {
+        if (kneeWeight <= 0f) return scaled
+        return scaled + kneeWeight * (SpatialDapCompensationMath.softKnee(scaled) - scaled)
+    }
+
     private fun sanitizeTarget(raw: Float): Float =
         if (raw.isFinite() && raw >= 1f && raw <= 2f) raw else 1f
 
     companion object {
-        /** 20 ms linear ramp aligns with DAP's own parameter crossfade without clicks. */
-        const val RAMP_MS = 20L
+        /** Fast but smooth engagement (~50 ms S-curve). */
+        const val ATTACK_RAMP_MS = 50L
+
+        /** Gentle 250 ms release glide that blends with DAP's parameter crossfade. */
+        const val RELEASE_RAMP_MS = 250L
     }
 }

@@ -44,8 +44,6 @@ data class SoundCheckLoudnessInfo(
 data class SoundCheckConfiguration(
     /** iOS `MusicSoundCheckEnabledSetting` default is true. */
     val enabled: Boolean = true,
-    /** Mirrors iOS `com.apple.coreaudio` / `force_album_loudness` preference when set. */
-    val forceAlbumLoudness: Boolean = false,
 )
 
 /**
@@ -73,7 +71,6 @@ object SoundCheckMath {
         info: SoundCheckLoudnessInfo?,
         enabled: Boolean,
         adjustToAlbumLoudness: Boolean = false,
-        forceAlbumLoudness: Boolean = false,
         targetLoudnessOverrideDb: Double? = null,
         maxPeakLevelOverrideDb: Double? = null,
     ): Float {
@@ -86,7 +83,6 @@ object SoundCheckMath {
         val gainDb = computeGainDb(
             info = info,
             adjustToAlbumLoudness = adjustToAlbumLoudness,
-            forceAlbumLoudness = forceAlbumLoudness,
             targetLoudnessOverrideDb = targetLoudnessOverrideDb,
             maxPeakLevelOverrideDb = maxPeakLevelOverrideDb,
         ) ?: return 1.0f
@@ -97,7 +93,6 @@ object SoundCheckMath {
     fun computeGainDb(
         info: SoundCheckLoudnessInfo,
         adjustToAlbumLoudness: Boolean,
-        forceAlbumLoudness: Boolean = false,
         targetLoudnessOverrideDb: Double? = null,
         maxPeakLevelOverrideDb: Double? = null,
     ): Double? {
@@ -114,7 +109,7 @@ object SoundCheckMath {
         var maxAdjust = DEFAULT_MAX_ADJUST_DB
         var roundToInteger = false
 
-        val useAlbum = forceAlbumLoudness || adjustToAlbumLoudness
+        val useAlbum = adjustToAlbumLoudness
         val album = if (useAlbum) info.album else null
         val main = info.main
 

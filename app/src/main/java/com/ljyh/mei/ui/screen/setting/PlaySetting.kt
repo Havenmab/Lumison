@@ -53,8 +53,6 @@ import com.ljyh.mei.constants.PreviousPlaybackKey
 import com.ljyh.mei.constants.RestorePlaybackPositionKey
 import com.ljyh.mei.constants.RestorePlaybackStateKey
 import com.ljyh.mei.constants.SoundCheckEnabledKey
-import com.ljyh.mei.constants.SoundCheckForceAlbumKey
-import com.ljyh.mei.constants.SpatializerDapCompensationKey
 import com.ljyh.mei.playback.UsbAudioStatus
 import com.ljyh.mei.ui.component.player.hasFloatingLyricsBackgroundPermission
 import com.ljyh.mei.ui.component.player.isXiaomiFloatingLyricsPermissionRequired
@@ -96,8 +94,6 @@ fun PlaySetting(
     val (spatialAudio, _) = rememberPreference(SpatialAudioKey, false)
     val (loopPlayback, onLoopPlaybackChange) = rememberPreference(LoopPlaybackKey, true)
     val (soundCheckEnabled, onSoundCheckEnabledChange) = rememberPreference(SoundCheckEnabledKey, true)
-    val (soundCheckForceAlbum, onSoundCheckForceAlbumChange) = rememberPreference(SoundCheckForceAlbumKey, false)
-    val (dapCompensationEnabled, onDapCompensationChange) = rememberPreference(SpatializerDapCompensationKey, true)
     val (allowConcurrentPlayback, onAllowConcurrentPlaybackChange) = rememberPreference(AllowConcurrentPlaybackKey, false)
     val (previousPlayback, onPreviousPlaybackChange) = rememberPreference(PreviousPlaybackKey, true)
     val (restorePlaybackPosition, onRestorePlaybackPositionChange) = rememberPreference(RestorePlaybackPositionKey, true)
@@ -163,25 +159,12 @@ fun PlaySetting(
                     description = stringResource(R.string.sound_check_description),
                     enabled = !usbBitPerfect,
                 )
-                if (soundCheckEnabled && !usbBitPerfect) {
-                    SettingsToggleRow(
-                        stringResource(R.string.sound_check_force_album), "music.note.list",
-                        soundCheckForceAlbum, onSoundCheckForceAlbumChange,
-                        description = stringResource(R.string.sound_check_force_album_description),
-                    )
-                }
                 GlasmioListRow(
                     title = stringResource(R.string.settings_karaoke),
                     systemName = "music.mic",
                     onClick = { Screen.KaraokeSettings.navigate(navController) },
                 )
                 SettingsToggleRow(stringResource(R.string.loop_playback), "arrow.trianglehead.2.clockwise.rotate.90", loopPlayback, onLoopPlaybackChange)
-                SettingsToggleRow(
-                    stringResource(R.string.spatial_dap_compensation), "speaker.wave.3.fill",
-                    dapCompensationEnabled, onDapCompensationChange,
-                    description = stringResource(R.string.spatial_dap_compensation_description),
-                    enabled = !usbBitPerfect,
-                )
                 SettingsToggleRow(
                     stringResource(R.string.allow_concurrent_playback), "waveform",
                     allowConcurrentPlayback, onAllowConcurrentPlaybackChange,

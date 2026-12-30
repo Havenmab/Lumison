@@ -41,7 +41,6 @@ class SoundCheckGainProcessor(
 
     private var cachedInitialized = false
     private var cachedEnabled = true
-    private var cachedForceAlbum = false
     private var cachedAdjustAlbum = false
     private var cachedLoudness: SoundCheckLoudnessInfo? = null
 
@@ -133,7 +132,6 @@ class SoundCheckGainProcessor(
         val adjustAlbum = slotState.adjustToAlbumLoudness
         if (cachedInitialized &&
             cachedEnabled == config.enabled &&
-            cachedForceAlbum == config.forceAlbumLoudness &&
             cachedAdjustAlbum == adjustAlbum &&
             cachedLoudness === loudness
         ) {
@@ -141,7 +139,6 @@ class SoundCheckGainProcessor(
         }
         cachedInitialized = true
         cachedEnabled = config.enabled
-        cachedForceAlbum = config.forceAlbumLoudness
         cachedAdjustAlbum = adjustAlbum
         cachedLoudness = loudness
 
@@ -149,7 +146,6 @@ class SoundCheckGainProcessor(
             info = loudness,
             enabled = config.enabled,
             adjustToAlbumLoudness = adjustAlbum,
-            forceAlbumLoudness = config.forceAlbumLoudness,
         ).let { if (it.isFinite() && it > 0f) it else 1f }
 
         if (newTarget != targetGain) {

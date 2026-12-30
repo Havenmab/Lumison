@@ -2,7 +2,6 @@ package com.ljyh.mei.playback.soundcheck
 
 import android.content.Context
 import com.ljyh.mei.constants.SoundCheckEnabledKey
-import com.ljyh.mei.constants.SoundCheckForceAlbumKey
 import com.ljyh.mei.utils.dataStore
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
@@ -21,7 +20,6 @@ class SoundCheckConfigurationState(
             current.set(
                 SoundCheckConfiguration(
                     enabled = preferences[SoundCheckEnabledKey] ?: true,
-                    forceAlbumLoudness = preferences[SoundCheckForceAlbumKey] ?: false,
                 ),
             )
         }

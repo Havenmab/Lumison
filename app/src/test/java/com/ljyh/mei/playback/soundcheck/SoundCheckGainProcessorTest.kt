@@ -91,8 +91,7 @@ class SoundCheckGainProcessorTest {
 
     @Test fun albumSwitchChangesGainInPlaceAndMultichannelStaysAligned() {
         val slot = SoundCheckSlotState()
-        var forceAlbum = false
-        val proc = SoundCheckGainProcessor(slot) { SoundCheckConfiguration(enabled = true, forceAlbumLoudness = forceAlbum) }
+        val proc = SoundCheckGainProcessor(slot) { SoundCheckConfiguration(enabled = true) }
         val channels = 12
         val fmt = AudioProcessor.AudioFormat(48000, channels, C.ENCODING_PCM_FLOAT)
         proc.configure(fmt)
@@ -106,7 +105,7 @@ class SoundCheckGainProcessorTest {
         assertEquals(Math.pow(10.0, -6.0 / 20.0).toFloat(), trackOut[0] / 0.5f, 1e-4f)
         assertEquals(trackOut[0], trackOut[11], 0f) // all 12 channels equal gain
 
-        forceAlbum = true
+        slot.adjustToAlbumLoudness = true
         // Feed > ramp frames so ramp completes.
         feedFloat(proc, FloatArray(480 * channels) { 0.5f })
         val albumOut = feedFloat(proc, FloatArray(channels * 10) { 0.5f })
