@@ -39,6 +39,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -48,7 +49,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Standalone benchmark for the StarryStream v1 FP32 ONNX model on Android (arm64-v8a). */
 public class MainActivity extends Activity {
     private static final String TAG = "StarryBench";
-    private static final String MODEL_ASSET = "starry-stream-v1-fp32.onnx";
+    private static final String MODEL_FP32_ASSET = "starry-stream-v1-fp32.onnx";
+    private static final String MODEL_QDQ_ASSET = "starry-stream-v1-qdq.onnx";
+    private static final int PARITY_CHUNKS = 8;
     private static final String[] STATE_NAMES = {
             "in_delay", "s1", "s2", "s3", "bn_conv", "bn_gru", "la_k", "la_v", "la_valid"
     };
@@ -80,11 +83,13 @@ public class MainActivity extends Activity {
         final String name;
         final int threads;
         final String ep;
+        final String modelKey;
 
-        Config(String name, int threads, String ep) {
+        Config(String name, int threads, String ep, String modelKey) {
             this.name = name;
             this.threads = threads;
             this.ep = ep;
+            this.modelKey = modelKey;
         }
     }
 
@@ -104,9 +109,9 @@ public class MainActivity extends Activity {
         });
 
         TextView intro = new TextView(this);
-        intro.setText("StarryStream v1 基准测试\n"
-                + "仅测 ONNX FP32 模型单块推理（2048 样本 = 46.44 ms），不含 STFT/iSTFT 与播放管线。\n"
-                + "依次测试 CPU 1/2/3/4/6 线程与 XNNPACK；请保持前台、勿切换应用。");
+        intro.setText("StarryStream v1 基准测试（FP32 + QDQ INT8）\n"
+                + "测模型单块推理（2048 样本 = 46.44 ms），不含 STFT/iSTFT 与播放管线；\n"
+                + "并检查 FP32↔QDQ 输出数值对齐。依次测 CPU 1/2/3/4/6 线程；请保持前台、勿切换应用。");
         intro.setTextColor(Color.rgb(40, 40, 45));
         intro.setTextSize(13f);
         root.addView(intro);
@@ -194,29 +199,39 @@ public class MainActivity extends Activity {
     private String runBenchmark() throws Exception {
         OrtEnvironment env = OrtEnvironment.getEnvironment();
         setStatus("复制模型到缓存...");
-        File modelFile = prepareModel();
+        Map<String, File> models = new LinkedHashMap<>();
+        models.put("FP32", prepareModel(MODEL_FP32_ASSET, MODEL_FP32_ASSET));
+        models.put("QDQ", prepareModel(MODEL_QDQ_ASSET, MODEL_QDQ_ASSET));
         StringBuilder out = new StringBuilder();
-        out.append("=== StarryStream v1 benchmark (ONNX FP32, model step only) ===\n");
+        out.append("=== StarryStream v1 benchmark (ONNX FP32 + QDQ INT8, model step only) ===\n");
         out.append("Device: ").append(deviceLine()).append('\n');
-        out.append(String.format(Locale.US, "Model: %d bytes, sha256=%s\n",
-                modelFile.length(), sha256(modelFile)));
+        for (Map.Entry<String, File> entry : models.entrySet()) {
+            out.append(String.format(Locale.US, "Model %-4s: %d bytes, sha256=%s\n",
+                    entry.getKey(), entry.getValue().length(), sha256(entry.getValue())));
+        }
         out.append(String.format(Locale.US, "Chunk: 2048 samples @ 44.1 kHz = %.2f ms; warmup=%d measured=%d\n",
                 CHUNK_MS, WARMUP, MEASURED));
         out.append("Note: session.run + state feedback copy only; excludes STFT/iSTFT/playback pipeline.\n");
         out.append("Thread priority: default. Keep app foreground and charging; results may vary with thermals.\n\n");
-        List<Config> configs = Arrays.asList(
-                new Config("CPU t1", 1, "cpu"),
-                new Config("CPU t2", 2, "cpu"),
-                new Config("CPU t3", 3, "cpu"),
-                new Config("CPU t4", 4, "cpu"),
-                new Config("CPU t6", 6, "cpu"),
-                new Config("XNNPACK t2", 2, "xnnpack"),
-                new Config("XNNPACK t4", 4, "xnnpack")
-        );
+
+        setStatus("FP32 vs QDQ 数值对齐检查...");
+        try {
+            out.append(parityCheck(env, models.get("FP32"), models.get("QDQ"))).append("\n\n");
+        } catch (Throwable t) {
+            Log.e(TAG, "parity check failed", t);
+            out.append("Parity check FAILED: ").append(t).append("\n\n");
+        }
+
+        List<Config> configs = new ArrayList<>();
+        for (Map.Entry<String, File> entry : models.entrySet()) {
+            for (int threads : new int[]{1, 2, 3, 4, 6}) {
+                configs.add(new Config(entry.getKey() + " CPU t" + threads, threads, "cpu", entry.getKey()));
+            }
+        }
         for (Config cfg : configs) {
             setStatus("正在测试 " + cfg.name + " ...");
             try {
-                String line = benchOne(env, modelFile, cfg);
+                String line = benchOne(env, models.get(cfg.modelKey), cfg);
                 out.append(line).append('\n');
                 Log.i(TAG, line);
             } catch (Throwable t) {
@@ -227,6 +242,127 @@ public class MainActivity extends Activity {
         }
         out.append("\nDone.\n");
         return out.toString();
+    }
+
+    private static float[] buildTestStft() {
+        int n = count(STFT_SHAPE);
+        float[] values = new float[n];
+        for (int i = 0; i < n; i++) {
+            double x = i * 0.0137;
+            values[i] = (float) (Math.sin(x) * 0.08 + Math.sin(x * 0.173) * 0.05);
+        }
+        return values;
+    }
+
+    private String parityCheck(OrtEnvironment env, File fp32File, File qdqFile) throws Exception {
+        float[] stftData = buildTestStft();
+        float[][] fp32 = runParity(env, fp32File, stftData, PARITY_CHUNKS);
+        float[][] qdq = runParity(env, qdqFile, stftData, PARITY_CHUNKS);
+        double refSum = 0.0, qSum = 0.0, errSum = 0.0, maxAbs = 0.0;
+        boolean finite = true;
+        int total = 0;
+        for (int c = 0; c < PARITY_CHUNKS; c++) {
+            for (int i = 0; i < fp32[c].length; i++) {
+                double r = fp32[c][i];
+                double q = qdq[c][i];
+                double e = q - r;
+                if (!Double.isFinite(r) || !Double.isFinite(q)) {
+                    finite = false;
+                }
+                refSum += r * r;
+                qSum += q * q;
+                errSum += e * e;
+                maxAbs = Math.max(maxAbs, Math.abs(e));
+                total++;
+            }
+        }
+        double refRms = Math.sqrt(refSum / Math.max(1, total));
+        double qRms = Math.sqrt(qSum / Math.max(1, total));
+        double errRms = Math.sqrt(errSum / Math.max(1, total));
+        double snr = 10.0 * Math.log10(Math.max(refSum, 1e-30) / Math.max(errSum, 1e-30));
+        String line = String.format(Locale.US,
+                "Parity STFT-domain (%d chunks, synthetic): FP32 rms=%.5f, QDQ rms=%.5f, "
+                        + "err_rms=%.5f (%.1f dBFS), SNR=%.1f dB, max_abs=%.4f, finite=%s",
+                PARITY_CHUNKS, refRms, qRms, errRms, 20.0 * Math.log10(Math.max(errRms, 1e-12)),
+                snr, maxAbs, finite);
+        if (!finite || snr < 10.0) {
+            line += "\n  WARNING: QDQ deviates strongly from FP32 here; fused INT8 kernel path may be inaccurate on this device.";
+        }
+        return line;
+    }
+
+    private float[][] runParity(OrtEnvironment env, File modelFile, float[] stftData, int chunkCount) throws Exception {
+        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
+        OrtSession session = null;
+        OnnxTensor stftTensor = null;
+        OnnxTensor[] stateA = new OnnxTensor[STATE_COUNT];
+        OnnxTensor[] stateB = new OnnxTensor[STATE_COUNT];
+        try {
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            options.setIntraOpNumThreads(2);
+            options.setInterOpNumThreads(1);
+            session = env.createSession(modelFile.getAbsolutePath(), options);
+            FloatBuffer stftBuf = directBuffer(stftData.length);
+            stftBuf.put(stftData);
+            stftBuf.rewind();
+            stftTensor = OnnxTensor.createTensor(env, stftBuf, STFT_SHAPE);
+            FloatBuffer[] bufA = new FloatBuffer[STATE_COUNT];
+            FloatBuffer[] bufB = new FloatBuffer[STATE_COUNT];
+            for (int i = 0; i < STATE_COUNT; i++) {
+                int n = count(STATE_SHAPES[i]);
+                bufA[i] = directBuffer(n);
+                bufB[i] = directBuffer(n);
+                stateA[i] = OnnxTensor.createTensor(env, bufA[i], STATE_SHAPES[i]);
+                stateB[i] = OnnxTensor.createTensor(env, bufB[i], STATE_SHAPES[i]);
+            }
+            Map<String, OnnxTensor> feeds = new HashMap<>();
+            feeds.put("stft", stftTensor);
+            boolean useA = true;
+            float[][] outputs = new float[chunkCount][];
+            for (int step = 0; step < chunkCount; step++) {
+                OnnxTensor[] cur = useA ? stateA : stateB;
+                FloatBuffer[] next = useA ? bufB : bufA;
+                for (int i = 0; i < STATE_COUNT; i++) {
+                    feeds.put("state_" + STATE_NAMES[i], cur[i]);
+                }
+                OrtSession.Result result = session.run(feeds);
+                try {
+                    Optional<OnnxValue> vocMaybe = result.get("vocals_stft");
+                    if (!vocMaybe.isPresent()) {
+                        throw new IllegalStateException("missing output vocals_stft");
+                    }
+                    FloatBuffer src = ((OnnxTensor) vocMaybe.get()).getFloatBuffer();
+                    src.rewind();
+                    float[] chunkOut = new float[stftData.length];
+                    src.get(chunkOut);
+                    outputs[step] = chunkOut;
+                    for (int i = 0; i < STATE_COUNT; i++) {
+                        Optional<OnnxValue> maybe = result.get("new_" + STATE_NAMES[i]);
+                        if (!maybe.isPresent()) {
+                            throw new IllegalStateException("missing output new_" + STATE_NAMES[i]);
+                        }
+                        FloatBuffer stateSrc = ((OnnxTensor) maybe.get()).getFloatBuffer();
+                        stateSrc.rewind();
+                        FloatBuffer dst = next[i];
+                        dst.clear();
+                        dst.put(stateSrc);
+                        dst.rewind();
+                    }
+                } finally {
+                    result.close();
+                }
+                useA = !useA;
+            }
+            return outputs;
+        } finally {
+            for (int i = 0; i < STATE_COUNT; i++) {
+                closeQuietly(stateA[i]);
+                closeQuietly(stateB[i]);
+            }
+            closeQuietly(stftTensor);
+            closeQuietly(session);
+            closeQuietly(options);
+        }
     }
 
     private String benchOne(OrtEnvironment env, File modelFile, Config cfg) throws Exception {
@@ -258,12 +394,9 @@ public class MainActivity extends Activity {
                 }
             }
 
-            int stftFloats = count(STFT_SHAPE);
-            FloatBuffer stftBuf = directBuffer(stftFloats);
-            for (int i = 0; i < stftFloats; i++) {
-                double x = i * 0.0137;
-                stftBuf.put((float) (Math.sin(x) * 0.08 + Math.sin(x * 0.173) * 0.05));
-            }
+            float[] stftValues = buildTestStft();
+            FloatBuffer stftBuf = directBuffer(stftValues.length);
+            stftBuf.put(stftValues);
             stftBuf.rewind();
             stftTensor = OnnxTensor.createTensor(env, stftBuf, STFT_SHAPE);
 
@@ -386,9 +519,9 @@ public class MainActivity extends Activity {
         return sorted[idx];
     }
 
-    private File prepareModel() throws Exception {
-        File dest = new File(getCacheDir(), MODEL_ASSET);
-        try (InputStream in = getAssets().open(MODEL_ASSET);
+    private File prepareModel(String assetName, String cacheName) throws Exception {
+        File dest = new File(getCacheDir(), cacheName);
+        try (InputStream in = getAssets().open(assetName);
              OutputStream out = new FileOutputStream(dest)) {
             byte[] buf = new byte[1 << 20];
             int n;
@@ -396,7 +529,7 @@ public class MainActivity extends Activity {
                 out.write(buf, 0, n);
             }
         }
-        if (dest.length() < 30_000_000L) {
+        if (dest.length() < 5_000_000L) {
             throw new IllegalStateException("model asset missing or truncated: " + dest.length());
         }
         return dest;
