@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - poc/starry-stream
+    paths:
+      - 'scripts/starry_stream_poc.py'
+      - '.github/workflows/starry-stream-poc.yml'
   workflow_dispatch:
 
 permissions:
