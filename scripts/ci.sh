@@ -25,7 +25,7 @@ else
 fi
 [ -f "$TOKEN_FILE" ] || { echo "找不到 token 文件：$TOKEN_FILE" >&2; exit 1; }
 TOKEN=$(cat "$TOKEN_FILE")
-REPO="${AMCLIENT_REPO:-Havenmab/am-client}"
+REPO="${AMCLIENT_REPO:-Havenmab/Lumison}"
 API=https://api.github.com/repos/$REPO
 
 api() { curl -sS -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" "$@"; }

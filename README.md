@@ -1,6 +1,6 @@
 # Lumison
 
-[![Build](https://github.com/Havenmab/am-client/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Havenmab/am-client/actions/workflows/build.yml)
+[![Build](https://github.com/Havenmab/Lumison/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Havenmab/Lumison/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 
 Lumison 是基于 [MeiloX](https://github.com/MeiloX/MeiloX) 改造的第三方 Apple Music Android 客户端。
@@ -53,8 +53,8 @@ Lumison 是基于 [MeiloX](https://github.com/MeiloX/MeiloX) 改造的第三方 
 ### 快速开始
 
 ```bash
-git clone https://github.com/Havenmab/am-client.git
-cd am-client
+git clone https://github.com/Havenmab/Lumison.git
+cd Lumison
 
 # 1) Glasmio 源码：默认 glasmio.source=true，要求 ../Glasmio 检出到该提交
 git clone https://github.com/NEORUAA/Glasmio.git ../Glasmio

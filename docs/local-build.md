@@ -30,8 +30,8 @@
 
 ## 1. 准备仓库
 
-    git clone https://github.com/Havenmab/am-client.git
-    cd am-client
+    git clone https://github.com/Havenmab/Lumison.git
+    cd Lumison
     git checkout feat/sing-bandscnet      # 或你想构建的分支
 
 ## 2. Glasmio 源码（必须）
