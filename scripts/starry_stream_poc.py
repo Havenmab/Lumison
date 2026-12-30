@@ -37,20 +37,30 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def synth_mix(seconds: float = 2.0) -> np.ndarray:
-    """Deterministic stereo 44.1 kHz signal (not music; only for parity/timing)."""
+def synth_mix(seconds: float = 2.0, seed: int = 20261230, variant: int = 0) -> np.ndarray:
+    """Deterministic stereo 44.1 kHz signal (not music; only for parity/timing/calibration)."""
     n = int(SR * seconds)
-    rng = np.random.default_rng(20261230)
+    rng = np.random.default_rng(seed)
     t = np.arange(n, dtype=np.float64) / SR
-    env = 0.45 + 0.55 * np.sin(2.0 * np.pi * 0.19 * t) ** 2
-    left = (0.24 * np.sin(2.0 * np.pi * 220.0 * t)
-            + 0.18 * np.sin(2.0 * np.pi * 440.0 * t + 0.3)
-            + 0.12 * np.sin(2.0 * np.pi * 880.0 * t + 0.7)
-            + 0.08 * np.sin(2.0 * np.pi * 1760.0 * t + 0.2))
-    right = (0.24 * np.sin(2.0 * np.pi * 196.0 * t + 0.5)
-             + 0.18 * np.sin(2.0 * np.pi * 392.0 * t + 0.1)
-             + 0.12 * np.sin(2.0 * np.pi * 784.0 * t + 0.4)
-             + 0.08 * np.sin(2.0 * np.pi * 1568.0 * t + 1.0))
+    if variant == 0:
+        env = 0.45 + 0.55 * np.sin(2.0 * np.pi * 0.19 * t) ** 2
+        left = (0.24 * np.sin(2.0 * np.pi * 220.0 * t)
+                + 0.18 * np.sin(2.0 * np.pi * 440.0 * t + 0.3)
+                + 0.12 * np.sin(2.0 * np.pi * 880.0 * t + 0.7)
+                + 0.08 * np.sin(2.0 * np.pi * 1760.0 * t + 0.2))
+        right = (0.24 * np.sin(2.0 * np.pi * 196.0 * t + 0.5)
+                 + 0.18 * np.sin(2.0 * np.pi * 392.0 * t + 0.1)
+                 + 0.12 * np.sin(2.0 * np.pi * 784.0 * t + 0.4)
+                 + 0.08 * np.sin(2.0 * np.pi * 1568.0 * t + 1.0))
+    else:
+        # Held-out calibration variant: vibrato harmonic stack + chirp + broadband noise.
+        env = 0.35 + 0.65 * np.abs(np.sin(2.0 * np.pi * 0.11 * t))
+        f0 = 180.0 + 40.0 * np.sin(2.0 * np.pi * 0.07 * t)
+        phase = 2.0 * np.pi * np.cumsum(f0) / SR
+        left = (0.22 * np.sin(phase) + 0.16 * np.sin(2.0 * phase + 0.2)
+                + 0.10 * np.sin(3.0 * phase + 0.5) + 0.08 * np.sin(2.0 * np.pi * 3000.0 * t))
+        right = (0.22 * np.sin(phase * 1.03 + 0.4) + 0.16 * np.sin(2.0 * phase * 1.03 + 0.7)
+                 + 0.10 * np.sin(3.0 * phase * 1.03 + 0.1) + 0.08 * np.sin(2.0 * np.pi * 2700.0 * t + 0.3))
     left += 0.04 * rng.standard_normal(n)
     right += 0.04 * rng.standard_normal(n)
     mix = np.stack([left * env, right * env]).astype(np.float32)
@@ -424,6 +434,137 @@ def main() -> int:
         traceback.print_exc()
     report["quantization"] = quant_report
 
+    # --- Static QDQ quantization with protected small layers (the actual hope for ARM int8). ---
+    from onnxruntime.quantization import (
+        CalibrationDataReader, CalibrationMethod, QuantFormat, QuantType, quantize_static,
+    )
+
+    class StaticCalibrationReader(CalibrationDataReader):
+        def __init__(self, fp32_sess, chunks):
+            self.session = fp32_sess
+            self.chunks = chunks
+            self.idx = 0
+            shapes = {i.name: tuple(i.shape) for i in fp32_sess.get_inputs()}
+            self.shapes = {nm: shapes[f"state_{nm}"] for nm in STATE_NAMES}
+            self.state = {nm: np.zeros(self.shapes[nm], dtype=np.float32) for nm in STATE_NAMES}
+
+        def get_next(self):
+            if self.idx >= len(self.chunks):
+                return None
+            chunk = self.chunks[self.idx]
+            self.idx += 1
+            feed = {"stft": chunk}
+            feed.update({f"state_{nm}": self.state[nm].copy() for nm in STATE_NAMES})
+            try:
+                outs = self.session.run(out_names, feed)
+                self.state = {
+                    nm: np.ascontiguousarray(outs[2 + i], dtype=np.float32)
+                    for i, nm in enumerate(STATE_NAMES)
+                }
+            except Exception:
+                pass
+            return feed
+
+        def rewind(self):
+            self.idx = 0
+            self.state = {nm: np.zeros(self.shapes[nm], dtype=np.float32) for nm in STATE_NAMES}
+
+    # Calibration: two different synthetic signals, 64 chunks total; states are advanced by FP32
+    # streaming so hidden-state ranges are representative.
+    calib_mixes = [
+        prepare_stream(synth_mix(2.0, seed=20261230, variant=0))[1],
+        prepare_stream(synth_mix(2.0, seed=42, variant=1))[1],
+    ]
+    calib_chunks = []
+    for mix_ext_calib in calib_mixes:
+        proc_calib = StreamingSTFTProcessor(device="cpu")
+        for pos in range(0, mix_ext_calib.shape[1], CHUNK_SAMPLES):
+            wav = torch.from_numpy(mix_ext_calib[:, pos:pos + CHUNK_SAMPLES][None, :, :])
+            calib_chunks.append(np.ascontiguousarray(proc_calib.analysis(wav).numpy(), dtype=np.float32))
+            if len(calib_chunks) >= 64:
+                break
+        if len(calib_chunks) >= 64:
+            break
+    print(f"calibration chunks: {len(calib_chunks)}", flush=True)
+
+    # Protected small layers: final mask/residual decoder, VAD head, and tiny gate/value/pointwise
+    # projections (mirrors the CoreML Protected-W8 weight_threshold idea as closely as QDQ allows).
+    qdq_exclude_substrings = (
+        "/dec1/", "/vad_head/", "/fusion/gate_conv/", "/fusion/val_conv/", "/to_gates/", "/dw_gate/",
+    )
+    qdq_excluded = [
+        n.name for n in om.graph.node
+        if any(sub in n.name for sub in qdq_exclude_substrings)
+    ]
+    report["static_qdq"] = {
+        "calibration_chunks": len(calib_chunks),
+        "excluded_nodes": len(qdq_excluded),
+        "variants": {},
+    }
+
+    # Held-out evaluation signal (different seed from calibration).
+    eval_mix = synth_mix(2.0, seed=777, variant=1)
+    eval_n, eval_ext = prepare_stream(eval_mix)
+    eval_fp32_wave, _ = run_onnx_wave(session_fp32, eval_ext, torch, StreamingSTFTProcessor, out_names)
+    eval_fp32_align = eval_fp32_wave[:, MODEL_DELAY:MODEL_DELAY + eval_n]
+
+    qdq_variants = [
+        ("qdq_conv", ["Conv"]),
+        ("qdq_conv_matmul", ["Conv", "MatMul"]),
+    ]
+    qdq_ok_paths = {}
+    for variant_name, op_types in qdq_variants:
+        qdq_path = out_dir / f"starry-stream-v1-{variant_name}.onnx"
+        try:
+            print(f"running static QDQ variant {variant_name} (ops={op_types}, exclude={len(qdq_excluded)} nodes)...", flush=True)
+            reader = StaticCalibrationReader(session_fp32, calib_chunks)
+            quantize_static(
+                str(fp32_path), str(qdq_path), reader,
+                quant_format=QuantFormat.QDQ,
+                op_types_to_quantize=op_types,
+                per_channel=True,
+                reduce_range=False,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                nodes_to_exclude=qdq_excluded,
+                calibrate_method=CalibrationMethod.MinMax,
+                extra_options={
+                    "ActivationSymmetric": False,
+                    "WeightSymmetric": True,
+                    "DedicatedQDQPair": False,
+                },
+            )
+            om_q = onnx.load(str(qdq_path))
+            onnx.checker.check_model(om_q)
+            session_q = make_session(qdq_path, threads=2)
+            q_wave, q_steps = run_onnx_wave(session_q, mix_ext, torch, StreamingSTFTProcessor, out_names)
+            q_align = q_wave[:, MODEL_DELAY:MODEL_DELAY + n]
+            eval_q_wave, _ = run_onnx_wave(session_q, eval_ext, torch, StreamingSTFTProcessor, out_names)
+            eval_q_align = eval_q_wave[:, MODEL_DELAY:MODEL_DELAY + eval_n]
+            ops_q = Counter(node.op_type for node in om_q.graph.node)
+            q_report = {
+                "ok": True,
+                "op_types_to_quantize": op_types,
+                "file_bytes": qdq_path.stat().st_size,
+                "file_mib": qdq_path.stat().st_size / (1024 * 1024),
+                "vs_fp32_waveform": diff_metrics(onnx_align, q_align),
+                "heldout_vs_fp32_waveform": diff_metrics(eval_fp32_align, eval_q_align),
+                "step_stats_2threads": stats_ms(q_steps),
+                "op_types": dict(ops_q.most_common(20)),
+            }
+            report["static_qdq"]["variants"][variant_name] = q_report
+            qdq_ok_paths[variant_name] = qdq_path
+            print(f"static QDQ {variant_name} ok:", json.dumps(q_report, indent=2), flush=True)
+        except Exception as error:
+            report["static_qdq"]["variants"][variant_name] = {
+                "ok": False,
+                "op_types_to_quantize": op_types,
+                "error": repr(error),
+                "trace": traceback.format_exc(),
+            }
+            print(f"static QDQ {variant_name} failed: {error!r}", flush=True)
+            traceback.print_exc()
+
     proc_bench = StreamingSTFTProcessor(device="cpu")
     bench_stft = [np.ascontiguousarray(proc_bench.analysis(torch.from_numpy(mix_ext[:, pos:pos + CHUNK_SAMPLES][None, :, :])).numpy(), dtype=np.float32)
                   for pos in range(0, mix_ext.shape[1], CHUNK_SAMPLES)]
@@ -433,6 +574,8 @@ def main() -> int:
         bench["onnx"][f"fp32_t{threads}"] = benchmark_onnx(fp32_path, bench_stft, out_names, threads=threads)
         if quant_report.get("ok"):
             bench["onnx"][f"int8_t{threads}"] = benchmark_onnx(int8_path, bench_stft, out_names, threads=threads)
+        for qdq_name, qdq_path in qdq_ok_paths.items():
+            bench["onnx"][f"{qdq_name}_t{threads}"] = benchmark_onnx(qdq_path, bench_stft, out_names, threads=threads)
         if has_xnnpack:
             try:
                 bench["onnx"][f"fp32_xnnpack_t{threads}"] = benchmark_onnx(fp32_path, bench_stft, out_names, threads=threads, provider="XnnpackExecutionProvider")
@@ -474,6 +617,16 @@ def main() -> int:
         ]
     else:
         lines.append(f"- Failed: `{quant_report.get('error')}`")
+    lines += ["", "## Static QDQ quantization (protected small layers, MinMax, per-channel)", ""]
+    for name, v in report["static_qdq"]["variants"].items():
+        if v.get("ok"):
+            lines += [
+                f"- **{name}** (ops={v['op_types_to_quantize']}, {v['file_mib']:.2f} MiB): "
+                f"in-domain SNR={v['vs_fp32_waveform']['snr_db']:.1f} dB (max_abs={v['vs_fp32_waveform']['max_abs']:.3e}); "
+                f"held-out SNR={v['heldout_vs_fp32_waveform']['snr_db']:.1f} dB (max_abs={v['heldout_vs_fp32_waveform']['max_abs']:.3e})",
+            ]
+        else:
+            lines.append(f"- **{name}**: FAILED `{v.get('error')}`")
     lines += ["", "## CPU benchmark (x86_64 runner, model step only)", "", "| model | threads | mean ms | p95 ms | p99 ms | rt factor p95 |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for key, s in bench["onnx"].items():
         if "mean_ms" not in s:
