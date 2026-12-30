@@ -1,0 +1,56 @@
+name: StarryStream POC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check out StarryStream at pinned revision
+        uses: actions/checkout@v7
+        with:
+          repository: MeteorProject/StarryStream
+          ref: 967b251bed9dc6a041e422c2f30b7f00a03dd9e5
+          path: .starry-stream
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install CPU PyTorch and ONNX stack
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          python -m pip install onnx==1.18.0 onnxruntime==1.31.0
+
+      - name: Run export + parity + quantization + benchmark
+        run: |
+          mkdir -p starry-poc-out
+          python scripts/starry_stream_poc.py --starry-dir .starry-stream --out-dir starry-poc-out 2>&1 | tee starry-poc-out/run.log
+
+      - name: Upload POC artifact
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: starrystream-poc
+          path: starry-poc-out/*
+          if-no-files-found: error
+
+      - name: Publish POC artifacts to prerelease
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view starrystream-poc >/dev/null 2>&1 || gh release create starrystream-poc --title "StarryStream POC artifacts" --notes "Rolling POC artifacts for the StarryStream vocal-separation evaluation." --prerelease
+          gh release upload starrystream-poc starry-poc-out/* --clobber
