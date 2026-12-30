@@ -198,6 +198,9 @@ class MusicService : MediaLibraryService(),
     internal fun incomingMixPositionMs() = autoMixController.incomingVisualPositionMs()
     private lateinit var equalizerConfigurationState: EqualizerConfigurationState
     private lateinit var soundCheckConfigurationState: SoundCheckConfigurationState
+    private val spatializerDapGainController by lazy(LazyThreadSafetyMode.NONE) {
+        SpatializerDapGainController(this, scope)
+    }
     private val soundCheckSlotStates = listOf(
         SoundCheckSlotState(),
         SoundCheckSlotState(),
@@ -1695,6 +1698,7 @@ class MusicService : MediaLibraryService(),
         if (::audioPlayer.isInitialized) audioPlayer.release()
         soundCheckControllers.forEach { it.release() }
         soundCheckConfigurationState.release()
+        spatializerDapGainController.release()
         equalizerConfigurationState.release()
         karaokeSettingsState.release()
 
@@ -1899,7 +1903,10 @@ class MusicService : MediaLibraryService(),
                         .build(),
                 )
                 .build()
-        }) { track -> outputDevices.trackCreated(deckSlot, track) }
+        }) { track ->
+            outputDevices.trackCreated(deckSlot, track)
+            spatializerDapGainController.onTrackCreated(deckSlot, track)
+        }
 
     /**
      * 唱歌开关是纯运行时开关：处理器始终以**输入格式**挂在音频链上，开关只改它内部的标志
@@ -2038,6 +2045,11 @@ class MusicService : MediaLibraryService(),
                         // keeping Gain1 -> AURemixFX -> main filters in one circuit.
                         AutoMixEffectProcessor(autoMixEffectStates[deckSlot], autoMixFilterStates[deckSlot]),
                         karaokeProcessor,
+                        // Compensates the ~4 dB DAP system-gain cut that Spatializer activation applies to
+                        // non-spatialized outputs while keeping SPATIALIZATION_BEHAVIOR_NEVER untouched.
+                        SpatialDapGainCompProcessor {
+                            spatializerDapGainController.targetGainForSlot(deckSlot)
+                        },
                     )
                 val silenceSkipping = SilenceSkippingAudioProcessor(2_000_000, 0.01f, 2_000_000, 0, 256)
                 // And-Mix time-stretches with Apple's AUNewTimePitch. Use the ported pitch

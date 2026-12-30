@@ -100,6 +100,7 @@ jobs:
             --tests 'com.ljyh.mei.playback.soundcheck.SoundCheckMp4ParserTest' \
             --tests 'com.ljyh.mei.playback.soundcheck.SoundCheckGainProcessorTest' \
             --tests 'com.ljyh.mei.playback.soundcheck.SoundCheckLoudnessCacheTest' \
+            --tests 'com.ljyh.mei.playback.SpatialDapCompensationTest' \
             --no-daemon --max-workers=1
 
       # The artifact store has a small account-wide quota and this APK is ~100 MB, so a failing upload
