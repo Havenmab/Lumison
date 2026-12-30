@@ -195,17 +195,18 @@ def run_onnx_wave(session, mix_ext: np.ndarray, torch, StreamingSTFTProcessor, o
     return np.concatenate(chunks, axis=-1), step_ms
 
 
-def make_session(path: Path, threads: int):
+def make_session(path: Path, threads: int, provider: str | None = None):
     import onnxruntime as ort
     so = ort.SessionOptions()
     so.intra_op_num_threads = threads
     so.inter_op_num_threads = 1
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
+    providers = [provider, "CPUExecutionProvider"] if provider else ["CPUExecutionProvider"]
+    return ort.InferenceSession(str(path), sess_options=so, providers=providers)
 
 
-def benchmark_onnx(path: Path, chunks: list[np.ndarray], out_names, threads: int, max_chunks: int = 24, max_seconds: float = 20.0):
-    session = make_session(path, threads)
+def benchmark_onnx(path: Path, chunks: list[np.ndarray], out_names, threads: int, max_chunks: int = 24, max_seconds: float = 20.0, provider: str | None = None):
+    session = make_session(path, threads, provider=provider)
     inputs = {i.name: i for i in session.get_inputs()}
     state = {nm: np.zeros(tuple(inputs[f"state_{nm}"].shape), dtype=np.float32) for nm in STATE_NAMES}
     def step(chunk: np.ndarray) -> None:
@@ -273,6 +274,7 @@ def main() -> int:
             "torch": torch.__version__,
             "onnx": onnx.__version__,
             "onnxruntime": ort.__version__,
+            "ort_providers": list(ort.get_available_providers()),
             "numpy": np.__version__,
             "cpu_count": os.cpu_count(),
             "cpu_model": next((ln.split(":", 1)[1].strip() for ln in open("/proc/cpuinfo", encoding="utf-8", errors="ignore") if ln.startswith("model name")), platform.processor()),
@@ -426,10 +428,18 @@ def main() -> int:
     bench_stft = [np.ascontiguousarray(proc_bench.analysis(torch.from_numpy(mix_ext[:, pos:pos + CHUNK_SAMPLES][None, :, :])).numpy(), dtype=np.float32)
                   for pos in range(0, mix_ext.shape[1], CHUNK_SAMPLES)]
     bench = {"note": "x86_64 GitHub runner, not Android", "chunk_ms": CHUNK_MS, "onnx": {}, "torch": {}}
+    has_xnnpack = "XnnpackExecutionProvider" in report["env"]["ort_providers"]
     for threads in (1, 2, 4):
         bench["onnx"][f"fp32_t{threads}"] = benchmark_onnx(fp32_path, bench_stft, out_names, threads=threads)
         if quant_report.get("ok"):
             bench["onnx"][f"int8_t{threads}"] = benchmark_onnx(int8_path, bench_stft, out_names, threads=threads)
+        if has_xnnpack:
+            try:
+                bench["onnx"][f"fp32_xnnpack_t{threads}"] = benchmark_onnx(fp32_path, bench_stft, out_names, threads=threads, provider="XnnpackExecutionProvider")
+                if quant_report.get("ok"):
+                    bench["onnx"][f"int8_xnnpack_t{threads}"] = benchmark_onnx(int8_path, bench_stft, out_names, threads=threads, provider="XnnpackExecutionProvider")
+            except Exception as error:
+                bench["onnx"][f"xnnpack_error_t{threads}"] = {"error": repr(error)}
         bench["torch"][f"unroll_t{threads}"] = benchmark_torch(model, bench_stft, torch, threads=threads, unroll_gru=True)
         bench["torch"][f"nn_gru_t{threads}"] = benchmark_torch(model, bench_stft, torch, threads=threads, unroll_gru=False)
     report["benchmark"] = bench
@@ -440,7 +450,7 @@ def main() -> int:
     lines = [
         "# StarryStream v1 POC report",
         "",
-        f"- Environment: Python {report['env']['python']}, torch {report['env']['torch']}, onnx {report['env']['onnx']}, onnxruntime {report['env']['onnxruntime']}, CPU `{report['env']['cpu_model']}` ({report['env']['cpu_count']} cores)",
+        f"- Environment: Python {report['env']['python']}, torch {report['env']['torch']}, onnx {report['env']['onnx']}, onnxruntime {report['env']['onnxruntime']}, providers={report['env']['ort_providers']}, CPU `{report['env']['cpu_model']}` ({report['env']['cpu_count']} cores)",
         f"- Pinned StarryStream commit: `{report['pinned']['starry_stream_commit']}`; checkpoint SHA-256 `{cpk_sha}` (match={report['pinned']['sha_match']})",
         f"- Chunk: {CHUNK_SAMPLES} samples at 44.1 kHz = {CHUNK_MS:.2f} ms; model delay: {MODEL_DELAY} samples",
         f"- ONNX FP32: {fp32_size / (1024*1024):.2f} MiB, {len(om.graph.node)} nodes, exporter: `{export_label}`",
@@ -466,6 +476,8 @@ def main() -> int:
         lines.append(f"- Failed: `{quant_report.get('error')}`")
     lines += ["", "## CPU benchmark (x86_64 runner, model step only)", "", "| model | threads | mean ms | p95 ms | p99 ms | rt factor p95 |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for key, s in bench["onnx"].items():
+        if "mean_ms" not in s:
+            continue
         model_name, t = key.rsplit("_t", 1)
         lines.append(f"| ONNX {model_name} | {t} | {s['mean_ms']:.2f} | {s['p95_ms']:.2f} | {s['p99_ms']:.2f} | {s['rt_factor_p95']:.2f}x |")
     for key, s in bench["torch"].items():
