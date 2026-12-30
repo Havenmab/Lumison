@@ -568,15 +568,27 @@ def main() -> int:
     }
 
     qdq_variants = [
-        ("qdq_conv", ["Conv"]),
-        ("qdq_conv_matmul", ["Conv", "MatMul"]),
+        ("qdq_conv_minmax", ["Conv"], CalibrationMethod.MinMax, {}),
+        ("qdq_conv_matmul_minmax", ["Conv", "MatMul"], CalibrationMethod.MinMax, {}),
+        ("qdq_conv_pct99", ["Conv"], CalibrationMethod.Percentile, {
+            "CalibPercentile": 99.99, "CalibTensorRangeSymmetric": False,
+        }),
+        ("qdq_conv_matmul_pct99", ["Conv", "MatMul"], CalibrationMethod.Percentile, {
+            "CalibPercentile": 99.99, "CalibTensorRangeSymmetric": False,
+        }),
     ]
     qdq_ok_paths = {}
-    for variant_name, op_types in qdq_variants:
+    for variant_name, op_types, calib_method, calib_extra in qdq_variants:
         qdq_path = out_dir / f"starry-stream-v1-{variant_name}.onnx"
         try:
-            print(f"running static QDQ variant {variant_name} (ops={op_types}, exclude={len(qdq_excluded)} nodes)...", flush=True)
+            print(f"running static QDQ variant {variant_name} (ops={op_types}, calib={calib_method.name}, exclude={len(qdq_excluded)} nodes)...", flush=True)
             reader = StaticCalibrationReader(session_fp32, calib_chunks)
+            extra_options = {
+                "ActivationSymmetric": False,
+                "WeightSymmetric": True,
+                "DedicatedQDQPair": False,
+            }
+            extra_options.update(calib_extra)
             quantize_static(
                 str(fp32_path), str(qdq_path), reader,
                 quant_format=QuantFormat.QDQ,
@@ -586,12 +598,8 @@ def main() -> int:
                 activation_type=QuantType.QUInt8,
                 weight_type=QuantType.QInt8,
                 nodes_to_exclude=qdq_excluded,
-                calibrate_method=CalibrationMethod.MinMax,
-                extra_options={
-                    "ActivationSymmetric": False,
-                    "WeightSymmetric": True,
-                    "DedicatedQDQPair": False,
-                },
+                calibrate_method=calib_method,
+                extra_options=extra_options,
             )
             om_q = onnx.load(str(qdq_path))
             onnx.checker.check_model(om_q)
@@ -605,6 +613,8 @@ def main() -> int:
             q_report = {
                 "ok": True,
                 "op_types_to_quantize": op_types,
+                "calibration_method": calib_method.name,
+                "calibration_extra": calib_extra,
                 "file_bytes": qdq_path.stat().st_size,
                 "file_mib": qdq_path.stat().st_size / (1024 * 1024),
                 "eval_results": eval_results,
@@ -617,6 +627,8 @@ def main() -> int:
             report["static_qdq"]["variants"][variant_name] = {
                 "ok": False,
                 "op_types_to_quantize": op_types,
+                "calibration_method": calib_method.name,
+                "calibration_extra": calib_extra,
                 "error": repr(error),
                 "trace": traceback.format_exc(),
             }
@@ -676,12 +688,12 @@ def main() -> int:
         lines.append(f"- Failed: `{quant_report.get('error')}`")
     lines += [
         "",
-        f"## Static QDQ quantization (protected small layers, MinMax, per-channel; calibration={report['static_qdq']['calibration_source']}, eval={report['static_qdq']['eval_kind']})",
+        f"## Static QDQ quantization (protected small layers, per-channel; calibration={report['static_qdq']['calibration_source']}, eval={report['static_qdq']['eval_kind']})",
         "",
     ]
     for name, v in report["static_qdq"]["variants"].items():
         if v.get("ok"):
-            lines.append(f"- **{name}** (ops={v['op_types_to_quantize']}, {v['file_mib']:.2f} MiB):")
+            lines.append(f"- **{name}** (ops={v['op_types_to_quantize']}, calib={v.get('calibration_method')}, {v['file_mib']:.2f} MiB):")
             for clip, m in v["eval_results"].items():
                 lines.append(
                     f"  - {clip}: SNR={m['snr_db']:.1f} dB, max_abs={m['max_abs']:.3e}, "
