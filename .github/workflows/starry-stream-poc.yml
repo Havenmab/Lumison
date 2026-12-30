@@ -1,6 +1,9 @@
 name: StarryStream POC
 
 on:
+  push:
+    branches:
+      - poc/starry-stream
   workflow_dispatch:
 
 permissions:
