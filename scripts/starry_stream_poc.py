@@ -96,10 +96,16 @@ def snr_db(ref: np.ndarray, test: np.ndarray) -> float:
 
 def diff_metrics(ref: np.ndarray, test: np.ndarray) -> dict:
     diff = np.abs(ref.astype(np.float64) - test.astype(np.float64))
+    err = test.astype(np.float64) - ref.astype(np.float64)
+    ref_rms = float(np.sqrt(np.mean(ref.astype(np.float64) ** 2))) if ref.size else 0.0
+    err_rms = float(np.sqrt(np.mean(err ** 2))) if err.size else 0.0
     return {
         "max_abs": float(np.max(diff)) if diff.size else 0.0,
         "mean_abs": float(np.mean(diff)) if diff.size else 0.0,
         "snr_db": snr_db(ref, test),
+        "ref_rms": ref_rms,
+        "err_rms": err_rms,
+        "err_rms_dbfs": float(20.0 * np.log10(max(err_rms, 1e-12))),
     }
 
 
@@ -267,6 +273,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--starry-dir", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--audio-dir", type=Path, default=None)
     args = ap.parse_args()
     starry_dir = args.starry_dir.resolve()
     out_dir = args.out_dir.resolve()
@@ -469,23 +476,59 @@ def main() -> int:
             self.idx = 0
             self.state = {nm: np.zeros(self.shapes[nm], dtype=np.float32) for nm in STATE_NAMES}
 
-    # Calibration: two different synthetic signals, 64 chunks total; states are advanced by FP32
-    # streaming so hidden-state ranges are representative.
-    calib_mixes = [
-        prepare_stream(synth_mix(2.0, seed=20261230, variant=0))[1],
-        prepare_stream(synth_mix(2.0, seed=42, variant=1))[1],
-    ]
+    # Real music clips for calibration/evaluation (44.1 kHz stereo MP3s fetched by the POC workflow).
+    real_clips = {}
+    clip_info = {}
+    if args.audio_dir and args.audio_dir.is_dir():
+        try:
+            import soundfile as sf
+            for name, fname in (("demucs_test", "demucs_test.mp3"), ("spleeter_example", "spleeter_audio_example.mp3")):
+                p = args.audio_dir / fname
+                if not p.is_file():
+                    continue
+                data, sr = sf.read(str(p), dtype="float32", always_2d=True)
+                if sr != SR:
+                    print(f"skipping {fname}: sample rate {sr} != {SR}", flush=True)
+                    continue
+                clip = np.ascontiguousarray(data.T.astype(np.float32))
+                if clip.shape[1] > 30 * SR:
+                    clip = clip[:, : 30 * SR]
+                real_clips[name] = clip
+                clip_info[name] = {"sha256": sha256_file(p), "samples": int(clip.shape[1]), "seconds": float(clip.shape[1] / SR)}
+        except Exception as error:
+            print("real clip loading failed:", repr(error), flush=True)
+
     calib_chunks = []
-    for mix_ext_calib in calib_mixes:
-        proc_calib = StreamingSTFTProcessor(device="cpu")
-        for pos in range(0, mix_ext_calib.shape[1], CHUNK_SAMPLES):
-            wav = torch.from_numpy(mix_ext_calib[:, pos:pos + CHUNK_SAMPLES][None, :, :])
-            calib_chunks.append(np.ascontiguousarray(proc_calib.analysis(wav).numpy(), dtype=np.float32))
+    if real_clips:
+        calib_source = "real_music_head_32_chunks_each"
+        for name, clip in real_clips.items():
+            head = clip[:, : min(clip.shape[1], int(3 * SR))]
+            _, head_ext = prepare_stream(head)
+            proc_calib = StreamingSTFTProcessor(device="cpu")
+            taken = 0
+            for pos in range(0, head_ext.shape[1], CHUNK_SAMPLES):
+                wav = torch.from_numpy(head_ext[:, pos:pos + CHUNK_SAMPLES][None, :, :])
+                calib_chunks.append(np.ascontiguousarray(proc_calib.analysis(wav).numpy(), dtype=np.float32))
+                taken += 1
+                if len(calib_chunks) >= 64 or taken >= 32:
+                    break
             if len(calib_chunks) >= 64:
                 break
-        if len(calib_chunks) >= 64:
-            break
-    print(f"calibration chunks: {len(calib_chunks)}", flush=True)
+    else:
+        calib_source = "synthetic"
+        for mix_ext_calib in (
+            prepare_stream(synth_mix(2.0, seed=20261230, variant=0))[1],
+            prepare_stream(synth_mix(2.0, seed=42, variant=1))[1],
+        ):
+            proc_calib = StreamingSTFTProcessor(device="cpu")
+            for pos in range(0, mix_ext_calib.shape[1], CHUNK_SAMPLES):
+                wav = torch.from_numpy(mix_ext_calib[:, pos:pos + CHUNK_SAMPLES][None, :, :])
+                calib_chunks.append(np.ascontiguousarray(proc_calib.analysis(wav).numpy(), dtype=np.float32))
+                if len(calib_chunks) >= 64:
+                    break
+            if len(calib_chunks) >= 64:
+                break
+    print(f"calibration chunks: {len(calib_chunks)} source={calib_source}", flush=True)
 
     # Protected small layers: final mask/residual decoder, VAD head, and tiny gate/value/pointwise
     # projections (mirrors the CoreML Protected-W8 weight_threshold idea as closely as QDQ allows).
@@ -496,17 +539,33 @@ def main() -> int:
         n.name for n in om.graph.node
         if any(sub in n.name for sub in qdq_exclude_substrings)
     ]
+
+    # Evaluation clips: held-out tail (last 6 s) of each real clip; calibration only saw the first <=3 s.
+    eval_sets = []
+    if real_clips:
+        eval_kind = "real_music_heldout_tail_6s"
+        for name, clip in real_clips.items():
+            tail = clip[:, max(0, clip.shape[1] - int(6 * SR)):]
+            ev_n, ev_ext = prepare_stream(tail)
+            eval_sets.append((name, ev_n, ev_ext))
+    else:
+        eval_kind = "synthetic_heldout"
+        ev_n, ev_ext = prepare_stream(synth_mix(2.0, seed=777, variant=1))
+        eval_sets.append(("synthetic", ev_n, ev_ext))
+
+    eval_fp32 = {}
+    for name, ev_n, ev_ext in eval_sets:
+        w, _ = run_onnx_wave(session_fp32, ev_ext, torch, StreamingSTFTProcessor, out_names)
+        eval_fp32[name] = w[:, MODEL_DELAY:MODEL_DELAY + ev_n]
+
     report["static_qdq"] = {
+        "calibration_source": calib_source,
         "calibration_chunks": len(calib_chunks),
         "excluded_nodes": len(qdq_excluded),
+        "clips": clip_info,
+        "eval_kind": eval_kind,
         "variants": {},
     }
-
-    # Held-out evaluation signal (different seed from calibration).
-    eval_mix = synth_mix(2.0, seed=777, variant=1)
-    eval_n, eval_ext = prepare_stream(eval_mix)
-    eval_fp32_wave, _ = run_onnx_wave(session_fp32, eval_ext, torch, StreamingSTFTProcessor, out_names)
-    eval_fp32_align = eval_fp32_wave[:, MODEL_DELAY:MODEL_DELAY + eval_n]
 
     qdq_variants = [
         ("qdq_conv", ["Conv"]),
@@ -537,19 +596,18 @@ def main() -> int:
             om_q = onnx.load(str(qdq_path))
             onnx.checker.check_model(om_q)
             session_q = make_session(qdq_path, threads=2)
-            q_wave, q_steps = run_onnx_wave(session_q, mix_ext, torch, StreamingSTFTProcessor, out_names)
-            q_align = q_wave[:, MODEL_DELAY:MODEL_DELAY + n]
-            eval_q_wave, _ = run_onnx_wave(session_q, eval_ext, torch, StreamingSTFTProcessor, out_names)
-            eval_q_align = eval_q_wave[:, MODEL_DELAY:MODEL_DELAY + eval_n]
+            eval_results = {}
+            for name, ev_n, ev_ext in eval_sets:
+                qw, _ = run_onnx_wave(session_q, ev_ext, torch, StreamingSTFTProcessor, out_names)
+                qa = qw[:, MODEL_DELAY:MODEL_DELAY + ev_n]
+                eval_results[name] = diff_metrics(eval_fp32[name], qa)
             ops_q = Counter(node.op_type for node in om_q.graph.node)
             q_report = {
                 "ok": True,
                 "op_types_to_quantize": op_types,
                 "file_bytes": qdq_path.stat().st_size,
                 "file_mib": qdq_path.stat().st_size / (1024 * 1024),
-                "vs_fp32_waveform": diff_metrics(onnx_align, q_align),
-                "heldout_vs_fp32_waveform": diff_metrics(eval_fp32_align, eval_q_align),
-                "step_stats_2threads": stats_ms(q_steps),
+                "eval_results": eval_results,
                 "op_types": dict(ops_q.most_common(20)),
             }
             report["static_qdq"]["variants"][variant_name] = q_report
@@ -564,7 +622,6 @@ def main() -> int:
             }
             print(f"static QDQ {variant_name} failed: {error!r}", flush=True)
             traceback.print_exc()
-
     proc_bench = StreamingSTFTProcessor(device="cpu")
     bench_stft = [np.ascontiguousarray(proc_bench.analysis(torch.from_numpy(mix_ext[:, pos:pos + CHUNK_SAMPLES][None, :, :])).numpy(), dtype=np.float32)
                   for pos in range(0, mix_ext.shape[1], CHUNK_SAMPLES)]
@@ -617,14 +674,19 @@ def main() -> int:
         ]
     else:
         lines.append(f"- Failed: `{quant_report.get('error')}`")
-    lines += ["", "## Static QDQ quantization (protected small layers, MinMax, per-channel)", ""]
+    lines += [
+        "",
+        f"## Static QDQ quantization (protected small layers, MinMax, per-channel; calibration={report['static_qdq']['calibration_source']}, eval={report['static_qdq']['eval_kind']})",
+        "",
+    ]
     for name, v in report["static_qdq"]["variants"].items():
         if v.get("ok"):
-            lines += [
-                f"- **{name}** (ops={v['op_types_to_quantize']}, {v['file_mib']:.2f} MiB): "
-                f"in-domain SNR={v['vs_fp32_waveform']['snr_db']:.1f} dB (max_abs={v['vs_fp32_waveform']['max_abs']:.3e}); "
-                f"held-out SNR={v['heldout_vs_fp32_waveform']['snr_db']:.1f} dB (max_abs={v['heldout_vs_fp32_waveform']['max_abs']:.3e})",
-            ]
+            lines.append(f"- **{name}** (ops={v['op_types_to_quantize']}, {v['file_mib']:.2f} MiB):")
+            for clip, m in v["eval_results"].items():
+                lines.append(
+                    f"  - {clip}: SNR={m['snr_db']:.1f} dB, max_abs={m['max_abs']:.3e}, "
+                    f"err_rms={m['err_rms_dbfs']:.1f} dBFS (ref_rms={m['ref_rms']:.4f})"
+                )
         else:
             lines.append(f"- **{name}**: FAILED `{v.get('error')}`")
     lines += ["", "## CPU benchmark (x86_64 runner, model step only)", "", "| model | threads | mean ms | p95 ms | p99 ms | rt factor p95 |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
