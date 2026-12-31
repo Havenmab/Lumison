@@ -1,0 +1,84 @@
+name: StarryStream TFLite Bench APK
+
+on:
+  push:
+    branches:
+      - poc/starry-stream
+    paths:
+      - 'poc/tflite-bench-app/**'
+      - '.github/workflows/starry-tflite-bench-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-37.1" "platforms;android-37.2" "build-tools;37.0.0"
+
+      - name: Download TFLite POC models and parity chunks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p poc/tflite-bench-app/app/src/main/assets
+          gh release download starrystream-litert-poc \
+            --pattern starry-stream-v1-fp32.tflite \
+            --pattern starry-stream-v1-fp32_dynamic_int8.tflite \
+            --pattern starry-stream-v1-fp32_conv_int8.tflite \
+            --pattern parity_chunks_fp32.bin \
+            -D poc/tflite-bench-app/app/src/main/assets
+          ls -l poc/tflite-bench-app/app/src/main/assets/
+          sha256sum poc/tflite-bench-app/app/src/main/assets/*
+          test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/starry-stream-v1-fp32.tflite)" -gt 30000000
+          test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/starry-stream-v1-fp32_dynamic_int8.tflite)" -gt 9000000
+          test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/starry-stream-v1-fp32_conv_int8.tflite)" -gt 9000000
+          test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/parity_chunks_fp32.bin)" -gt 500000
+
+      - name: Build TFLite benchmark APK
+        run: |
+          cd poc/tflite-bench-app
+          ../../gradlew :app:assembleDebug --no-daemon --build-cache
+
+      - name: Rename APK
+        run: |
+          cp poc/tflite-bench-app/app/build/outputs/apk/debug/app-debug.apk starry-tflite-bench-arm64.apk
+          ls -lh starry-tflite-bench-arm64.apk
+
+      - name: Upload benchmark APK artifact
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: starry-tflite-bench-apk
+          path: starry-tflite-bench-arm64.apk
+          if-no-files-found: error
+
+      - name: Publish benchmark APK to prerelease
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -f starry-tflite-bench-arm64.apk ]; then
+            gh release view starry-tflite-bench >/dev/null 2>&1 || gh release create starry-tflite-bench --title "StarryStream TFLite benchmark APK" --notes "Standalone arm64 LiteRT/TFLite benchmark APK for StarryStream v1 FP32 + int8 conversions (model step only)." --prerelease
+            gh release upload starry-tflite-bench starry-tflite-bench-arm64.apk --clobber
+          fi
