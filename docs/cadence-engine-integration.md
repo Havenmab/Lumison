@@ -1,4 +1,6 @@
-# Cadence 引擎接入（整首播放的解密后端）
+# Cadence 引擎接入（整首播放的解密后端）[已取代]
+
+> **2026-12-31 已由 `docs/hiro-backend-integration.md` 取代。** 当前分支使用 Kotlin Hiro 协议实现（无 Apple 二进制）进行登录与解密；本文仅保留历史记录。
 
 状态：2026-12-06，P0–P4 代码落地并本地 `:app:assembleDebug` 通过；P5 与真机验证待做。
 上游 `dstdoll/cadence` @ `63cdde0d682d86605dbe36b958a6d5481ca6af31`（2026-12-02，MIT）。

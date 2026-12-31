@@ -22,9 +22,9 @@ import com.ljyh.mei.R
 import com.ljyh.mei.source.apple.engine.NativeSignInState
 
 /**
- * The Apple ID form the native sign-in needs: StoreServices exchanges the account's own credentials for
- * the session that FairPlay keys are issued against (docs/cadence-engine-integration.md §4), and asks for
- * a six-digit code when the account has a second factor.
+ * The Apple ID form the Hiro sign-in needs: the store protocol exchanges the account's own credentials
+ * for the session that FairPlay keys are issued against, and asks for a six-digit code when the account
+ * has a second factor.
  *
  * Stateless apart from the fields it owns: the phase and the callbacks come from the view model.
  */

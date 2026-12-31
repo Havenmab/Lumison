@@ -5,7 +5,7 @@ import com.ljyh.mei.source.apple.AppleMusicBackend
 import com.ljyh.mei.source.apple.AppleMusicProvider
 import com.ljyh.mei.source.apple.AppleMusicSession
 import com.ljyh.mei.source.apple.engine.DecryptingAppleMusicBackend
-import com.ljyh.mei.source.apple.engine.NativeAppleMusicSession
+import com.ljyh.mei.source.apple.engine.HiroAppleMusicSession
 import com.ljyh.mei.source.local.LocalProvider
 import dagger.Module
 import dagger.Provides
@@ -38,10 +38,10 @@ object SourceModule {
     fun provideAppleMusicBackend(backend: DecryptingAppleMusicBackend): AppleMusicBackend = backend
 
     /**
-     * Sign-in runs through Apple's StoreServices libraries (the credentials FairPlay needs), so the
-     * session is the native one; the backend above reads through the same instance.
+     * Sign-in runs through the ported Hiro store protocol (pure Kotlin), which also owns the device
+     * identity and FairPlay key material; the backend above reads through the same session.
      */
     @Provides
     @Singleton
-    fun provideAppleMusicSession(session: NativeAppleMusicSession): AppleMusicSession = session
+    fun provideAppleMusicSession(session: HiroAppleMusicSession): AppleMusicSession = session
 }

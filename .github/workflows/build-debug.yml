@@ -50,17 +50,15 @@ jobs:
         with:
           cache-read-only: false
 
-      # Apple's FairPlay/StoreServices libraries are not redistributed here; the pinned Cadence
-      # commit is fetched and hash-checked so the engine is included in the artifact. The key follows
-      # the manifest and the script, so a new pinned commit or hash stages again.
-      - name: Cache the Cadence engine libraries
-        uses: actions/cache@v4
+      # ALAC/E-AC-3 decoding uses libcadence-codecs.so, built from the vendored MIT Rust crates
+      # (native/cadence-alac, native/cadence-eac3) with the NDK; no Apple libraries are staged.
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          path: app/src/main/jniLibs/arm64-v8a
-          key: cadence-native-v1-${{ runner.os }}-${{ hashFiles('scripts/cadence-native.sha256', 'scripts/fetch-cadence-native.sh') }}
+          targets: aarch64-linux-android
 
-      - name: Stage the Cadence engine libraries
-        run: scripts/fetch-cadence-native.sh
+      - name: Build the codec JNI library
+        run: scripts/build-codecs-native.sh
 
       # --build-cache: the local build cache lives in the Gradle User Home that setup-gradle saves, so
       # modules nobody touched (Glasmio, lyrics, resources) come from it instead of compiling again.

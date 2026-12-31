@@ -33,6 +33,6 @@ agent-notes/
 *.jks
 *.keystore
 
-# Cadence engine: Apple StoreServices/FairPlay binaries staged by scripts/fetch-cadence-native.sh
+# Native libraries staged by scripts/build-codecs-native.sh (and the CMake build)
 /app/src/main/jniLibs/
 design-refs/

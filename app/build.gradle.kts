@@ -85,16 +85,6 @@ val ciRunAttempt = if (isCanonicalCi) providers.gradleProperty("mei.ciRunAttempt
         require(if (ciRunNumber > 0) it > 0 else it == 0) { "CI run attempt must match the run number." }
     } else 0
 
-/**
- * The Cadence engine behind full-track playback carries Apple's own StoreServices/FairPlay
- * libraries, which this repository does not redistribute: scripts/fetch-cadence-native.sh stages
- * them into the git-ignored jniLibs directory. The build only switches to the engine's packaging
- * and dependency shape once that directory is populated, so a checkout without it builds as before.
- */
-val cadenceEngineMarker = "libcadence-native.so"
-val cadenceEngineStaged = layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a")
-    .asFile.listFiles().orEmpty().any { it.name == cadenceEngineMarker }
-
 // ── 发布签名 ────────────────────────────────────────────────────────────────
 // 本地：.secrets/release-keystore.properties（storeFile/alias/storePassword/keyPassword，已 git-ignore）。
 // CI：四个 MEI_RELEASE_* 环境变量，keystore 由 secret 解出来落到 .secrets/。
@@ -216,18 +206,10 @@ android {
     packaging {
         // Direct-distribution APKs prioritize download size. Android extracts these
         // entries at install time instead of mmap'ing them directly from the APK.
-        // With the Cadence engine staged, upstream's validated layout wins instead: Apple's
-        // StoreServices/FairPlay stack is loaded straight out of the APK, and extracting it
-        // changes the library paths its key path observes (docs/cadence-engine-integration.md).
-        //
-        // -Pmei.extractNativeLibs=true compresses the staged engine into the APK and lets Android
-        // extract it at install instead (95 MB -> ~55 MB). Upstream warns Key Delivery observes the
-        // library path, so that variant exists only to be verified on a device.
-        // 默认压缩（真机已验 KD 正常：加密曲目/Atmos/ALAC 都能播）；-Pmei.extractNativeLibs=false 可回到不压缩。
+        // -Pmei.extractNativeLibs=false keeps the native libraries uncompressed in the APK.
         val extractNativeLibs = providers.gradleProperty("mei.extractNativeLibs").orNull
         jniLibs.useLegacyPackaging = extractNativeLibs?.toBoolean() ?: true
-        // The staged engine set carries the toolchain's libc++_shared.so and the CMake build emits the
-        // same library, so the merger sees it twice and fails. One copy is enough.
+        // The Rust codec build and the CMake build can both carry libc++_shared.so; one copy is enough.
         jniLibs.pickFirsts += "**/libc++_shared.so"
         dex.useLegacyPackaging = true
     }
@@ -264,14 +246,9 @@ dependencies {
     implementation("io.github.neoruaa.glasmio:glasmio-scaffold:${glasmioVersion.get()}")
     implementation("io.github.neoruaa.glasmio:glasmio-preference:${glasmioVersion.get()}")
 
-    // Apple's libandroidappmusic.so is a JavaCPP build and resolves org.bytedeco.javacpp.* while
-    // it loads; without those classes the load leaves a fatal pending exception behind.
-    if (cadenceEngineStaged) {
-        implementation("org.bytedeco:javacpp:1.5.11")
-    }
-
-    // Vendored Cadence engine (app/cadence/backend/**, see docs/cadence-engine-integration.md):
-    // its models are @Serializable and its publish step writes through SAF documents.
+    // Retained MIT Cadence helpers (stream cache/HLS parsing/codec wrappers, see
+    // docs/hiro-backend-integration.md); their models are @Serializable and the publish step
+    // writes through SAF documents.
     implementation(libs.kotlinx.serialization.json)
     implementation(project(":automix"))
     implementation(libs.androidx.documentfile)

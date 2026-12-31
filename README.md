@@ -49,7 +49,7 @@ Lumison 是基于 [MeiloX](https://github.com/MeiloX/MeiloX) 改造的第三方 
 | JDK | 21 |
 | Android SDK | `platforms;android-37.1`、`platforms;android-37.2`、`build-tools;37.0.0`、`ndk;27.1.12297006`、`cmake;3.22.1` |
 | Glasmio | 默认从源码构建，需要固定提交的 Glasmio 源码（见下） |
-| Cadence 引擎库 | 首次构建前运行 `scripts/fetch-cadence-native.sh` 拉取并校验 |
+| Rust 工具链 | stable + `aarch64-linux-android` target；首次构建前运行 `scripts/build-codecs-native.sh` |
 
 ### 快速开始
 
@@ -62,8 +62,9 @@ git clone https://github.com/NEORUAA/Glasmio.git ../Glasmio
 (cd ../Glasmio && git checkout 7dcec5a4e0170f0fd78aa5aa8fc0155b735a5c7d)
 # 也可复制到其他位置并用 -Pglasmio.sourceDir=/绝对路径/Glasmio 指定
 
-# 2) 拉取并校验 Cadence/Apple 预编译库
-scripts/fetch-cadence-native.sh
+# 2) 构建 ALAC / E-AC-3 解码 JNI 库（MIT Rust crates）
+rustup target add aarch64-linux-android
+scripts/build-codecs-native.sh
 
 # 3) 指向 Android SDK（放在仓库根目录的 local.properties）
 echo "sdk.dir=/path/to/Android/Sdk" > local.properties
@@ -95,13 +96,15 @@ app/                     Android 应用模块
     playback/soundcheck/   音量平衡响度分析、增益处理与缓存
     sing/                  唱歌
     source/apple/          Apple Music 登录、amp-api 与播放解析
-    source/apple/engine/   Cadence 整首播放引擎接线
+    source/apple/engine/   Hiro 登录/密钥/流式解密接线
     source/lyrics/         歌词来源与解析
     ui/                    Compose 界面
     widget/                桌面小组件
     mcp/                   本地 MCP 服务
-  src/main/java/app/cadence/backend/   vendored Cadence 后端
+  src/main/java/app/cadence/backend/   保留的 Cadence MIT 流式/容器工具与解码包装
+  src/main/java/com/ljyh/mei/source/apple/hiro/   Hiro/Kotone 协议 Kotlin 移植
   src/main/cpp/            StarryStream DSP / 多声道掩码、kissfft 与 native 音频输出
+native/                  ALAC / E-AC-3 解码 Rust 源码与 JNI 包装（MIT）
 automix/                 自动过渡决策、规划与调度模块
 lyrics/                  LyricKt 歌词模块
 docs/                    接入记录、实测报告与排障文档
@@ -118,7 +121,8 @@ Lumison 的诞生离不开以下开源项目与贡献者（排名不分先后）
 - [Glasmio](https://github.com/NEORUAA/Glasmio)：液态玻璃材质、组件与动效框架；
 - [LyricKt](https://github.com/Zennmn/LyricKt)：歌词渲染与歌词模型；
 - [amll-ttml-db](https://github.com/amll-dev/amll-ttml-db)：高质量逐字歌词数据；
-- [Cadence](https://github.com/dstdoll/cadence)：Apple 账户登录、整首播放所需的容器处理、密钥获取与解密后端；
+- [Hiro](https://github.com/SyngUp/Hiro) / [Kotone](https://github.com/SyngUp/Kotone)：Apple Music 登录、设备供应、FairPlay 密钥交换与 fMP4 解密协议（经 Fantastic-Android 的 Kotlin/JCA 移植引入）；
+- [Cadence](https://github.com/dstdoll/cadence)：保留的流式缓存/容器工具与 ALAC/E-AC-3 解码器（MIT）；
 - [And-Mix](https://github.com/yuanxiaona09/And-Mix)：自动过渡的决策表、过渡样式与 DSP 参考实现；
 - [StarryStream](https://github.com/MeteorProject/StarryStream)：内置唱歌人声分离模型与流式 STFT/iSTFT 参考实现（Powered by StarryStream by Mrs4s）；
 - [kissfft](https://github.com/mborgerding/kissfft)：唱歌模型所使用的快速傅里叶变换实现；
@@ -130,6 +134,6 @@ Lumison 的诞生离不开以下开源项目与贡献者（排名不分先后）
 
 - 本项目以 **AGPL-3.0-only** 发布，见 [LICENSE](LICENSE)。基于 [MeiloX](https://github.com/MeiloX/MeiloX) 的衍生代码同时按 GPL-3.0 提供，见 [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt)。分发 APK 时须按 AGPL 提供完整对应源码，包括 `lyrics/` 的源码与改动说明。
 - 第三方组件、字体与素材的版权和许可声明见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
-- **Apple 二进制**：Apple FairPlay / StoreServices 等预编译库不随本仓库分发。`scripts/fetch-cadence-native.sh` 会从固定 Cadence 提交拉取并校验；使用或分发这些二进制须遵守 Apple 自身条款。
+- **解密与 Apple 条款**：当前实现不再分发 Apple FairPlay / StoreServices 预编译库；登录/密钥/解密由 `source/apple/hiro/` 的纯 Kotlin Hiro 协议移植完成，ALAC/E-AC-3 解码由仓库内 MIT Rust 解码器构建。绕过 FairPlay 与使用 Apple 私有接口仍可能受 Apple 服务条款及反规避规定约束，使用或分发前请自行评估。
 - **Apple 字体与素材**：SF Pro 字体、Apple Music Sing 图标等 Apple 资产仅供个人研究、学习之用，公开分发前请自行复核 Apple 的许可条款。
 - 本项目与 Apple 无关联，不是 Apple 官方客户端，仅供学习、研究与个人使用；请自行确保使用行为符合 Apple 服务条款与当地法律。

@@ -166,7 +166,7 @@ cmd_release() {
     case "$1" in
       --branch) branch="$2"; shift 2;;
       --timeout) timeout="$2"; shift 2;;
-      # 压缩版：staged 的 Cadence/Apple .so 压进 APK、安装时解压（95 MB -> ~55 MB），用于真机验 KD
+      # 压缩版：native 库压进 APK、安装时解压；默认已开启
       --compressed) payload=',"inputs":{"extract_native_libs":"true"}'; shift 1;;
       *) die "未知参数 $1";;
     esac

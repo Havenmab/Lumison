@@ -20,7 +20,6 @@ import app.cadence.backend.engine.stream.ClearStream
 import app.cadence.backend.engine.stream.ClearStreamReader
 import app.cadence.backend.engine.stream.HlsMedia
 import app.cadence.backend.engine.stream.HlsMediaParser
-import app.cadence.backend.engine.stream.NativeSegmentSource
 import app.cadence.backend.engine.stream.StreamCache
 import app.cadence.backend.engine.stream.StreamConfig
 import app.cadence.backend.engine.stream.StreamResolver
@@ -58,15 +57,15 @@ import timber.log.Timber
 @Singleton
 class AppleStreaming @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val engine: CadenceEngine,
+    private val engine: HiroEngine,
     private val http: AppleMusicHttp,
     private val soundCheckLoudness: SoundCheckLoudnessRepository,
 ) {
     /** The quality the window prefetch resolves for; the host declares it together with the window. */
     @Volatile private var windowQuality: String = DEFAULT_QUALITY
 
-    /** One native bridge for this cache: it owns the FairPlay contexts and the shared prefetch key. */
-    private val segments = NativeSegmentSource(context.applicationContext)
+    /** One Kotlin CBCS bridge for this cache: it owns the parsed init metadata and the content-key cache. */
+    private val segments = HiroSegmentSource(context.applicationContext, engine)
 
     /**
      * The cache playback reads and the window prefetch fills. It is this class's own instance rather than
@@ -87,7 +86,7 @@ class AppleStreaming @Inject constructor(
     private val catalog = ConcurrentHashMap<String, CatalogEntry>()
 
     /** The master a preparation already read, for the same reason. */
-    private val masters = ConcurrentHashMap<String, MasterEntry>()
+    private val masters = ConcurrentHashMap<String, StreamMaster>()
 
     /** Tracks this storefront cannot stream at all: logged once instead of once per attempt. */
     private val unstreamable = ConcurrentHashMap.newKeySet<String>()
@@ -107,36 +106,18 @@ class AppleStreaming @Inject constructor(
         if (!engine.ensureStarted()) {
             throw SourceException(SourceErrorCode.UNAVAILABLE, "The Apple Music engine did not start")
         }
-        val attributes = AppleCatalog.attributes(http, trackId)
-        rememberCatalog(trackId, attributes)
-        val hls = AppleCatalog.enhancedHls(attributes)
-        if (hls == null) {
-            // Apple serves a few tracks as plain lossy AAC only; the landed-file path plays those, so it
-            // still gets the chance to. Without either asset the track cannot be played at all, and every
-            // retry only rebuilds the queue and skips (2026-12-10: an album's tracks had neither).
-            val lossy = AppleCatalog.lossyUrl(attributes) != null
-            if (!lossy && unstreamable.add(trackId)) {
-                Timber.tag(TAG).w(
-                    "track %s is not streamable in this storefront: no encrypted master and no lossy asset",
-                    trackId,
-                )
-            }
-            throw SourceException(
-                if (lossy) SourceErrorCode.UNAVAILABLE else SourceErrorCode.UNSUPPORTED,
-                if (lossy) "Track has no encrypted master" else "Track is not streamable in this storefront",
-            )
-        }
+        val manifest = manifestFor(trackId)
         // The master is read here, once, and kept for the open: choosing the rendition and opening the
         // stream must not each fetch it.
         val master = try {
-            withContext(Dispatchers.IO) { WrapperKeyClient.readMaster(hls) }
+            withContext(Dispatchers.IO) { WrapperKeyClient.readMaster(manifest) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failed: Exception) {
             throw SourceException(SourceErrorCode.UNAVAILABLE, "The encrypted master could not be read")
                 .apply { initCause(failed) }
         }
-        rememberMaster(trackId, master)
+        rememberMaster(trackId, master, manifest)
         val rendition = try {
             AppleCatalog.preview(master, quality)
         } catch (failed: IOException) {
@@ -155,13 +136,57 @@ class AppleStreaming @Inject constructor(
     }
 
     /**
+     * The HLS master URL for [trackId]: Hiro's playback endpoint first (`manifestUrl`), then the
+     * catalogue's `enhancedHls` if that did not answer. The catalogue is only asked when Hiro's
+     * endpoint fails, so the normal start path makes one playback request; a track with neither
+     * source is reported the way it always was (lossy-only is left to the landed-file path).
+     */
+    private suspend fun manifestFor(trackId: String): String {
+        val adamId = trackId.toLongOrNull()
+        var failure: Exception? = if (adamId == null) IOException("Track $trackId has no numeric Apple Music id") else null
+        if (adamId != null) {
+            try {
+                return withContext(Dispatchers.IO) { engine.manifestUrl(adamId) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Exception) {
+                failure = failed
+                Timber.tag(TAG).w(failed, "Hiro manifest lookup failed for %s; asking the catalogue", trackId)
+            }
+        }
+        val attributes = try {
+            AppleCatalog.attributes(http, trackId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Exception) {
+            throw SourceException(SourceErrorCode.UNAVAILABLE, "The encrypted master could not be resolved")
+                .apply { initCause(failure ?: failed) }
+        }
+        rememberCatalog(trackId, attributes)
+        val hls = AppleCatalog.enhancedHls(attributes)
+        if (hls != null) return hls
+        // Apple serves a few tracks as plain lossy AAC only; the landed-file path plays those, so it
+        // still gets the chance to. Without either asset the track cannot be played at all, and every
+        // retry only rebuilds the queue and skips (2026-12-10: an album's tracks had neither).
+        val lossy = AppleCatalog.lossyUrl(attributes) != null
+        if (!lossy && unstreamable.add(trackId)) {
+            Timber.tag(TAG).w(
+                "track %s is not streamable in this storefront: no encrypted master and no lossy asset",
+                trackId,
+            )
+        }
+        throw SourceException(
+            if (lossy) SourceErrorCode.UNAVAILABLE else SourceErrorCode.UNSUPPORTED,
+            if (lossy) "Track has no encrypted master" else "Track is not streamable in this storefront",
+        )
+    }
+
+    /**
      * Declares the tracks around the playback position. The cache then fetches, in this order and off the
      * player's loader thread, the first segment of the current track, the opening of the next one, the
      * rest of the current track and the opening of the previous one, and trims what no longer fits.
      */
     fun setWindow(current: String?, next: String?, previous: String?, quality: String) {
-        // The engine's libraries are 4 KB aligned: on a 16 KB page device nothing can be fetched.
-        if (devicePageSizeBytes() >= LARGE_PAGE_BYTES) return
         windowQuality = quality
         cache.setWindow(current, next, previous, StreamConfig())
     }
@@ -185,7 +210,7 @@ class AppleStreaming @Inject constructor(
         AppleStreamDataSource(cache, { quality -> resolver(quality) }, verbose, soundCheckLoudness)
 
     private fun resolver(quality: String): StreamResolver =
-        AppleStreamResolver(context, http, quality, ::knownCatalog, ::knownMaster)
+        AppleStreamResolver(engine, http, quality, ::knownCatalog, ::knownMaster)
 
     /** The lookup is reused only while it is fresh: the master URL it carries is tokenised and expires. */
     private fun knownCatalog(trackId: String): JsonObject? =
@@ -196,17 +221,15 @@ class AppleStreaming @Inject constructor(
         catalog[trackId] = CatalogEntry(attributes, System.currentTimeMillis())
     }
 
-    private fun knownMaster(trackId: String): MasterPlaylist? =
-        masters[trackId]?.takeIf { System.currentTimeMillis() - it.fetchedAtMs < MASTER_TTL_MS }?.playlist
+    private fun knownMaster(trackId: String): StreamMaster? =
+        masters[trackId]?.takeIf { System.currentTimeMillis() - it.fetchedAtMs < MASTER_TTL_MS }
 
-    private fun rememberMaster(trackId: String, playlist: MasterPlaylist) {
+    private fun rememberMaster(trackId: String, playlist: MasterPlaylist, manifestUrl: String) {
         if (masters.size >= MAX_CATALOG_ENTRIES) masters.clear()
-        masters[trackId] = MasterEntry(playlist, System.currentTimeMillis())
+        masters[trackId] = StreamMaster(playlist, manifestUrl, System.currentTimeMillis())
     }
 
     private data class CatalogEntry(val attributes: JsonObject, val fetchedAtMs: Long)
-
-    private data class MasterEntry(val playlist: MasterPlaylist, val fetchedAtMs: Long)
 
     companion object {
         private const val TAG = "AppleMusicEngine"
@@ -248,38 +271,68 @@ internal object AudioRoute {
     }.getOrDefault(false)
 }
 
+/** A master playlist read at [manifestUrl], cached briefly for the stream open that follows a preparation. */
+internal data class StreamMaster(val playlist: MasterPlaylist, val manifestUrl: String, val fetchedAtMs: Long)
+
 /**
  * Resolves a track for the stream cache at one quality: the rendition from the master, then its media
  * playlist. The cache keys its streams by [variant], so the same track streamed at two qualities does
  * not mix.
  */
 internal class AppleStreamResolver(
-    private val context: Context,
+    private val engine: HiroEngine,
     private val http: AppleMusicHttp,
     private val quality: String,
     private val knownAttributes: (String) -> JsonObject? = { null },
-    private val knownMaster: (String) -> MasterPlaylist? = { null },
+    private val knownMaster: (String) -> StreamMaster? = { null },
 ) : StreamResolver {
     override val variant: String get() = quality
 
     override fun media(trackId: String): HlsMedia = runBlocking {
-        // A preparation already looked the track up, so the stream opens without a second request. A
-        // master that stopped working is answered by asking again, the way the engine's own resolver does.
-        val known = knownAttributes(trackId)
-        val fromKnown = known?.let { attributes -> runCatching { resolve(trackId, attributes) }.getOrNull() }
-        fromKnown ?: resolve(trackId, AppleCatalog.attributes(http, trackId))
+        // A preparation already read the master, so the stream opens without a playback request. A
+        // master that stopped working is answered by resolving it afresh, the way the engine does.
+        val known = knownMaster(trackId)
+        val fromKnown = known?.let { entry -> runCatching { resolve(trackId, entry) }.getOrNull() }
+        fromKnown ?: resolve(trackId, freshMaster(trackId))
     }
 
-    private suspend fun resolve(trackId: String, attributes: JsonObject): HlsMedia {
-        val hls = AppleCatalog.enhancedHls(attributes)
-            ?: throw IOException("Track $trackId has no encrypted master")
-        // A preparation already read the master to name the rendition; reading it again here would
-        // only add a request to the start path.
-        val master = knownMaster(trackId) ?: withContext(Dispatchers.IO) { WrapperKeyClient.readMaster(hls) }
+    private suspend fun freshMaster(trackId: String): StreamMaster {
+        val manifestUrl = manifestUrlFor(trackId)
+        val master = withContext(Dispatchers.IO) { WrapperKeyClient.readMaster(manifestUrl) }
+        return StreamMaster(master, manifestUrl, System.currentTimeMillis())
+    }
+
+    /** Hiro's playback endpoint first, then the catalogue's `enhancedHls`; see [AppleStreaming.manifestFor]. */
+    private suspend fun manifestUrlFor(trackId: String): String {
+        val adamId = trackId.toLongOrNull()
+        var failure: Exception? = if (adamId == null) IOException("Track $trackId has no numeric Apple Music id") else null
+        if (adamId != null) {
+            try {
+                return withContext(Dispatchers.IO) { engine.manifestUrl(adamId) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Exception) {
+                failure = failed
+            }
+        }
+        val attributes = try {
+            AppleCatalog.attributes(http, trackId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Exception) {
+            throw SourceException(SourceErrorCode.UNAVAILABLE, "The encrypted master could not be resolved")
+                .apply { initCause(failure ?: failed) }
+        }
+        return AppleCatalog.enhancedHls(attributes)
+            ?: throw SourceException(SourceErrorCode.UNAVAILABLE, "Track $trackId has no encrypted master")
+                .apply { initCause(failure) }
+    }
+
+    private suspend fun resolve(trackId: String, master: StreamMaster): HlsMedia {
         val plan = WrapperKeyClient.resolve(
-            AppleCatalog.track(attributes, trackId, hls),
+            AppleCatalog.track(knownAttributes(trackId) ?: JsonObject(), trackId, master.manifestUrl),
             AppleCatalog.policy(quality),
-            master,
+            master.playlist,
         )
         val playlist = plan.mediaPlaylist.ifBlank { Http.text(plan.mediaUrl) }
         return HlsMediaParser.parse(playlist, plan.mediaUrl).copy(

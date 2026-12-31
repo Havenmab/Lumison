@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 
 internal object NativeAlac {
     init {
-        NativeLibrary.loadOrThrow("cadence-native")
+        NativeLibrary.loadOrThrow("cadence-codecs")
     }
 
     external fun create(cookie: ByteArray): Long

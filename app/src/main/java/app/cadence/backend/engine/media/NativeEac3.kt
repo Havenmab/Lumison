@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 
 internal object NativeEac3 {
     init {
-        NativeLibrary.loadOrThrow("cadence-native")
+        NativeLibrary.loadOrThrow("cadence-codecs")
     }
 
     external fun create(sampleRate: Int, channels: Int): Long

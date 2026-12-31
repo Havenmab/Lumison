@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "cadence-codecs-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "JNI bridge for the pure-Rust cadence-alac and cadence-eac3 decoders"
+
+[lib]
+name = "cadence_codecs"
+crate-type = ["cdylib"]
+
+[dependencies]
+cadence-alac = { path = "../cadence-alac" }
+cadence-eac3 = { path = "../cadence-eac3" }
+jni = "0.21"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

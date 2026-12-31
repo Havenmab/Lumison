@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       extract_native_libs:
-        description: "Compress the staged Cadence/Apple .so into the APK (Android extracts at install). On by default: verified on device (Key Delivery, Atmos, ALAC)."
+        description: "Compress the native libraries into the APK (Android extracts them at install). On by default to keep the APK smaller."
         type: boolean
         default: true
 
@@ -60,17 +60,15 @@ jobs:
 
       # R8 + 资源压缩 + debug 签名：只用于和正式包对比体积与流畅度，不可分发。
       # 排除 lintVital：它和 R8 并行时内存峰值高，两次都在这个阶段被 runner 关闭。
-      # Apple's FairPlay/StoreServices libraries are not redistributed here; the pinned Cadence
-      # commit is fetched and hash-checked so the engine is included in the artifact. The key follows
-      # the manifest and the script, so a new pinned commit or hash stages again.
-      - name: Cache the Cadence engine libraries
-        uses: actions/cache@v4
+      # ALAC/E-AC-3 decoding uses libcadence-codecs.so, built from the vendored MIT Rust crates
+      # (native/cadence-alac, native/cadence-eac3) with the NDK; no Apple libraries are staged.
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          path: app/src/main/jniLibs/arm64-v8a
-          key: cadence-native-v1-${{ runner.os }}-${{ hashFiles('scripts/cadence-native.sha256', 'scripts/fetch-cadence-native.sh') }}
+          targets: aarch64-linux-android
 
-      - name: Stage the Cadence engine libraries
-        run: scripts/fetch-cadence-native.sh
+      - name: Build the codec JNI library
+        run: scripts/build-codecs-native.sh
 
       # 正式签名：keystore 与口令只存在仓库 secret 里（这是公开仓库，keystore 不能提交）。
       # 没有 secret 时退回 debug key，仅用于体积/性能对比。

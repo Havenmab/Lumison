@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ljyh.mei.source.api.SourceErrorCode
 import com.ljyh.mei.source.apple.AppleMusicSessionState
-import com.ljyh.mei.source.apple.engine.NativeAppleMusicSession
+import com.ljyh.mei.source.apple.engine.HiroAppleMusicSession
 import com.ljyh.mei.source.apple.engine.NativeSignInState
 import com.ljyh.mei.source.core.ProviderRegistry
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -22,7 +22,7 @@ import timber.log.Timber
 /**
  * Public because [AppleMusicAccountViewModel] surfaces it through a public property; Compose reads it.
  *
- * [phase] drives the form: the native sign-in needs an Apple ID and a password, then maybe a six-digit
+ * [phase] drives the form: the Hiro sign-in needs an Apple ID and a password, then maybe a six-digit
  * code, and the screen cannot infer which step it is on from the signed-in flag alone.
  */
 data class AppleMusicAccountState(
@@ -34,7 +34,7 @@ data class AppleMusicAccountState(
 
 @HiltViewModel
 class AppleMusicAccountViewModel @Inject constructor(
-    private val session: NativeAppleMusicSession,
+    private val session: HiroAppleMusicSession,
     private val registry: ProviderRegistry,
 ) : ViewModel() {
     private val busy = MutableStateFlow(false)
@@ -61,7 +61,7 @@ class AppleMusicAccountViewModel @Inject constructor(
         }
     }
 
-    /** Starts the native sign-in; it returns when Apple either asks for a code or the attempt is over. */
+    /** Starts the Hiro sign-in; it returns when Apple either asks for a code or the attempt is over. */
     fun signIn(email: String, password: String) = changeSession { session.startSignIn(email, password) }
 
     fun submitCode(code: String) = changeSession { session.submitCode(code) }

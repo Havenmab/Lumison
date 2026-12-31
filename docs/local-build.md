@@ -6,10 +6,11 @@
 
 | 项 | 要求 |
 | --- | --- |
-| 磁盘 | 至少 10 GB 空闲（依赖缓存约 2 GB + 构建产物 1–2 GB + 引擎 76 MB） |
+| 磁盘 | 至少 10 GB 空闲（依赖缓存约 2 GB + 构建产物 1–2 GB + Rust 工具链/目标缓存） |
 | 内存 | 8 GB 起步，16 GB 更稳（R8 压缩 release 很吃内存） |
 | JDK | **21**（CI 用的 temurin 21；Gradle 9.6.0 也支持 17） |
 | Android SDK | platforms;android-37.1、platforms;android-37.2、build-tools;37.0.0、ndk;27.1.12297006、cmake;3.22.1 |
+| Rust | stable 工具链 + `aarch64-linux-android` target（构建 ALAC/E-AC-3 解码 JNI 库） |
 
 用 Android Studio 的话：Settings → SDK Manager 勾上上面四个包即可；命令行则用 sdkmanager。
 
@@ -32,7 +33,7 @@
 
     git clone https://github.com/Havenmab/Lumison.git
     cd Lumison
-    git checkout feat/sing-bandscnet      # 或你想构建的分支
+    git checkout main                     # 或你想构建的分支
 
 ## 2. Glasmio 源码（必须）
 
@@ -50,14 +51,15 @@ gradle/patches 里的动效补丁，外观会和 CI 产物有差异。
 
 ## 3. 引擎 native 库（必须）
 
-Apple 的 FairPlay/StoreServices 等 20 个 so 不随仓库分发，首次构建要按 pinned commit 拉取并校验：
+解密/登录已改为仓库内的 Kotlin Hiro 实现，不再分发 Apple 的 FairPlay/StoreServices 二进制。
+ALAC/E-AC-3 解码走独立的 MIT Rust 库，首次构建前编译并放到 `app/src/main/jniLibs/arm64-v8a/`：
 
-    scripts/fetch-cadence-native.sh
+    rustup target add aarch64-linux-android
+    scripts/build-codecs-native.sh
 
-脚本会下载 dstdoll/cadence 的固定提交（约 76 MB）到 app/src/main/jniLibs/arm64-v8a，并逐个核对
-scripts/cadence-native.sha256。已有本地 cadence 检出的可以用 CADENCE_DIR=/path/to/cadence 复用。
-
-Windows 上请在 Git Bash / WSL 里跑这个脚本。
+脚本用 NDK 27 编译 `native/cadence-codecs-rs`（依赖 `native/cadence-alac` 与 `native/cadence-eac3`），
+产出 16 KB 页对齐的 `libcadence-codecs.so`。需要 `cargo`、`rustup` 与 `ANDROID_NDK_HOME`（或
+`$ANDROID_HOME/ndk/27.1.12297006`）。Windows 上请在 Git Bash / WSL 里跑。
 
 ## 4. SDK 路径
 
