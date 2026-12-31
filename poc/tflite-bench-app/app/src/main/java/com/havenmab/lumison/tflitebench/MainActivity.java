@@ -48,8 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class MainActivity extends Activity {
     private static final String TAG = "StarryTfliteBench";
     private static final String MODEL_FP32 = "starry-stream-v1-fp32.tflite";
-    private static final String MODEL_DYNAMIC = "starry-stream-v1-fp32_dynamic_int8.tflite";
-    private static final String MODEL_CONV = "starry-stream-v1-fp32_conv_int8.tflite";
+    private static final String MODEL_MIXED = "starry-stream-v1-fp32_dyn_bottleneck_int8.tflite";
     private static final String PARITY_CHUNKS_ASSET = "parity_chunks_fp32.bin";
     private static final String NL = System.lineSeparator();
     private static final String[] STATE_NAMES = {
@@ -226,8 +225,8 @@ public class MainActivity extends Activity {
 
         TextView intro = new TextView(this);
         intro.setText("StarryStream v1 TFLite 基准测试（LiteRT 2.5.0 / XNNPACK）" + NL
-                + "模型：FP32 + 动态 INT8 + 仅卷积 INT8；测单块推理（2048 样本 = 46.44 ms），不含 STFT/iSTFT 与播放管线。" + NL
-                + "并检查量化模型与 FP32 在真实音频 STFT chunk 上的数值对齐。依次测 1/2/3/4/6 线程；请保持前台、勿切换应用。");
+                + "模型：FP32 + 混合 INT8（仅 bottleneck 卷积动态 int8，encoder/decoder 保持 FP32）；测单块推理（2048 样本 = 46.44 ms），不含 STFT/iSTFT 与播放管线。" + NL
+                + "并检查混合 INT8 与 FP32 在真实音频 STFT chunk 上的数值对齐。依次测 1/2/3/4/6 线程；请保持前台、勿切换应用。");
         intro.setTextColor(Color.rgb(40, 40, 45));
         intro.setTextSize(13f);
         root.addView(intro);
@@ -314,8 +313,7 @@ public class MainActivity extends Activity {
         setStatus("复制模型到缓存...");
         Map<String, File> models = new LinkedHashMap<>();
         models.put("FP32", prepareModel(MODEL_FP32));
-        models.put("DYN_INT8", prepareModel(MODEL_DYNAMIC));
-        models.put("CONV_INT8", prepareModel(MODEL_CONV));
+        models.put("MIXED_INT8", prepareModel(MODEL_MIXED));
         StringBuilder out = new StringBuilder();
         out.append("=== StarryStream v1 TFLite benchmark (LiteRT 2.5.0, XNNPACK, arm64-v8a) ===").append(NL);
         out.append("Device: ").append(deviceLine()).append(NL);
@@ -339,8 +337,12 @@ public class MainActivity extends Activity {
             setStatus("数值对齐检查...");
             try {
                 ParityOut ref = runParity(models.get("FP32"), parityChunks);
-                out.append(parityLine("DYN_INT8 vs FP32", ref, runParity(models.get("DYN_INT8"), parityChunks), parityChunks.length)).append(NL);
-                out.append(parityLine("CONV_INT8 vs FP32", ref, runParity(models.get("CONV_INT8"), parityChunks), parityChunks.length)).append(NL);
+                for (String key : models.keySet()) {
+                    if ("FP32".equals(key)) {
+                        continue;
+                    }
+                    out.append(parityLine(key + " vs FP32", ref, runParity(models.get(key), parityChunks), parityChunks.length)).append(NL);
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "parity check failed", t);
                 out.append("Parity check FAILED: " + Log.getStackTraceString(t)).append(NL);
