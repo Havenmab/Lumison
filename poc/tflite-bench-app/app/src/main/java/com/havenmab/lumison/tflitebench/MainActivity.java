@@ -49,6 +49,8 @@ public class MainActivity extends Activity {
     private static final String TAG = "StarryTfliteBench";
     private static final String MODEL_FP32 = "starry-stream-v1-fp32.tflite";
     private static final String MODEL_MIXED = "starry-stream-v1-fp32_dyn_bottleneck_int8.tflite";
+    private static final String E2E_PCM_ASSET = "e2e_pcm_spleeter_tail2s.f32";
+    private static final int E2E_PARITY_CHUNKS = 16;
     private static final String PARITY_CHUNKS_ASSET = "parity_chunks_fp32.bin";
     private static final String NL = System.lineSeparator();
     private static final String[] STATE_NAMES = {
@@ -193,13 +195,17 @@ public class MainActivity extends Activity {
 
         float[] readOutput(ByteBuffer buffer, int floats) {
             float[] out = new float[floats];
+            readOutputInto(buffer, out);
+            return out;
+        }
+
+        void readOutputInto(ByteBuffer buffer, float[] out) {
             // After TFLite copies an output into a direct ByteBuffer, its position is at the end.
             // asFloatBuffer() would then yield limit=0, so clear a duplicate first.
             ByteBuffer dup = buffer.duplicate().order(ByteOrder.nativeOrder());
             dup.clear();
             FloatBuffer fb = dup.asFloatBuffer();
             fb.get(out);
-            return out;
         }
 
         @Override
@@ -224,9 +230,10 @@ public class MainActivity extends Activity {
         });
 
         TextView intro = new TextView(this);
-        intro.setText("StarryStream v1 TFLite 基准测试（LiteRT 2.5.0 / XNNPACK）" + NL
-                + "模型：FP32 + 混合 INT8（仅 bottleneck 卷积动态 int8，encoder/decoder 保持 FP32）；测单块推理（2048 样本 = 46.44 ms），不含 STFT/iSTFT 与播放管线。" + NL
-                + "并检查混合 INT8 与 FP32 在真实音频 STFT chunk 上的数值对齐。依次测 1/2/3/4/6 线程；请保持前台、勿切换应用。");
+        intro.setText("StarryStream v1 TFLite 端到端基准（LiteRT 2.5.0 / XNNPACK）" + NL
+                + "模型：FP32 + 混合 INT8（仅 bottleneck 卷积动态 int8，encoder/decoder 保持 FP32）；单块 2048 样本 = 46.44 ms。" + NL
+                + "1) 仅模型：STFT 域对齐 + 耗时；2) 端到端流式：真实 44.1 kHz PCM -> native kissfft STFT -> 模型 -> iSTFT -> PCM，输出 STFT/模型/iSTFT 分项耗时。" + NL
+                + "依次测 1/2/3/4/6 线程；请保持前台、勿切换应用（全程约 1–2 分钟）。");
         intro.setTextColor(Color.rgb(40, 40, 45));
         intro.setTextSize(13f);
         root.addView(intro);
@@ -368,8 +375,176 @@ public class MainActivity extends Activity {
                 Log.e(TAG, err, t);
             }
         }
+        // End-to-end streaming: real 44.1 kHz PCM -> native STFT -> TFLite model -> native iSTFT -> PCM.
+        out.append(NL).append("=== E2E streaming (real 44.1 kHz PCM, native kissfft STFT/iSTFT + TFLite) ===").append(NL);
+        float[] e2ePcm = null;
+        try {
+            e2ePcm = readE2ePcm();
+            int chunksAvailable = e2ePcm.length / StarryDsp.PCM_SAMPLES;
+            out.append(String.format(Locale.US, "E2E PCM: %d full 2048-frame chunks available; warmup=%d measured=%d, parity=%d", chunksAvailable, WARMUP, MEASURED, E2E_PARITY_CHUNKS)).append(NL);
+            if (chunksAvailable < WARMUP + MEASURED || chunksAvailable < E2E_PARITY_CHUNKS) {
+                throw new IllegalStateException("E2E PCM too short: " + chunksAvailable + " chunks");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "e2e pcm unavailable", t);
+            out.append("E2E PCM unavailable: " + t).append(NL);
+        }
+        if (e2ePcm != null) {
+            setStatus("端到端对齐检查...");
+            try {
+                float[][] e2eRef = runE2ePcm(models.get("FP32"), e2ePcm, E2E_PARITY_CHUNKS, 2);
+                for (String key : models.keySet()) {
+                    if ("FP32".equals(key)) {
+                        continue;
+                    }
+                    float[][] e2eTest = runE2ePcm(models.get(key), e2ePcm, E2E_PARITY_CHUNKS, 2);
+                    out.append(e2eParityLine(key + " vs FP32", e2eRef, e2eTest, E2E_PARITY_CHUNKS)).append(NL);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "e2e parity failed", t);
+                out.append("E2E parity FAILED: " + Log.getStackTraceString(t)).append(NL);
+            }
+            for (Config cfg : configs) {
+                setStatus("端到端测试 " + cfg.name + " ...");
+                try {
+                    String line = benchOneE2e(models.get(cfg.modelKey), cfg, e2ePcm);
+                    out.append(line).append(NL);
+                    Log.i(TAG, line);
+                } catch (Throwable t) {
+                    String err = "E2E " + cfg.name + ": FAILED " + t;
+                    out.append(err).append(NL);
+                    Log.e(TAG, err, t);
+                }
+            }
+        }
         out.append(NL).append("Done.").append(NL);
         return out.toString();
+    }
+
+    private float[] readE2ePcm() throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (InputStream in = getAssets().open(E2E_PCM_ASSET)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+        }
+        byte[] data = bos.toByteArray();
+        if (data.length % Float.BYTES != 0) {
+            throw new IllegalStateException("e2e PCM asset length not a multiple of 4: " + data.length);
+        }
+        if (data.length < (WARMUP + MEASURED) * StarryDsp.PCM_SAMPLES * Float.BYTES) {
+            throw new IllegalStateException("e2e PCM asset too short: " + data.length + " bytes");
+        }
+        ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        FloatBuffer fb = bb.asFloatBuffer();
+        float[] pcm = new float[data.length / Float.BYTES];
+        fb.get(pcm);
+        return pcm;
+    }
+
+    private float[][] runE2ePcm(File modelFile, float[] pcmAll, int chunkCount, int threads) throws Exception {
+        try (IoBuffers io = new IoBuffers(modelFile, threads); StarryDsp dsp = new StarryDsp()) {
+            float[] pcmIn = new float[StarryDsp.PCM_SAMPLES];
+            float[] stftIn = new float[StarryDsp.TENSOR_SIZE];
+            float[] vocOut = new float[StarryDsp.TENSOR_SIZE];
+            float[] pcmOut = new float[StarryDsp.PCM_SAMPLES];
+            float[][] outputs = new float[chunkCount][];
+            boolean useA = true;
+            for (int c = 0; c < chunkCount; c++) {
+                System.arraycopy(pcmAll, c * StarryDsp.PCM_SAMPLES, pcmIn, 0, StarryDsp.PCM_SAMPLES);
+                dsp.analyze(pcmIn, stftIn);
+                io.setStft(stftIn);
+                io.beginStep(useA);
+                io.run();
+                io.readOutputInto(io.outVocals, vocOut);
+                dsp.synthesize(vocOut, pcmOut);
+                outputs[c] = Arrays.copyOf(pcmOut, pcmOut.length);
+                useA = !useA;
+            }
+            return outputs;
+        }
+    }
+
+    private String e2eParityLine(String label, float[][] ref, float[][] test, int chunkCount) {
+        double refSum = 0.0, errSum = 0.0, maxAbs = 0.0;
+        boolean finite = true;
+        long samples = 0;
+        for (int c = 0; c < chunkCount; c++) {
+            for (int i = 0; i < ref[c].length; i++) {
+                double r = ref[c][i];
+                double q = test[c][i];
+                double e = q - r;
+                if (!Double.isFinite(r) || !Double.isFinite(q)) {
+                    finite = false;
+                }
+                refSum += r * r;
+                errSum += e * e;
+                maxAbs = Math.max(maxAbs, Math.abs(e));
+                samples++;
+            }
+        }
+        double snr = 10.0 * Math.log10(Math.max(refSum, 1e-30) / Math.max(errSum, 1e-30));
+        double refRms = Math.sqrt(refSum / Math.max(1.0, (double) samples));
+        double errRms = Math.sqrt(errSum / Math.max(1.0, (double) samples));
+        return String.format(Locale.US,
+                "E2E parity %s (%d chunks real PCM, zero init state): PCM SNR=%.1f dB, err_rms=%.4g, max_abs=%.4g, ref_rms=%.4g, finite=%s",
+                label, chunkCount, snr, errRms, maxAbs, refRms, finite);
+    }
+
+    private String benchOneE2e(File modelFile, Config cfg, float[] pcmAll) throws Exception {
+        long createStart = System.nanoTime();
+        try (IoBuffers io = new IoBuffers(modelFile, cfg.threads); StarryDsp dsp = new StarryDsp()) {
+            double createMs = (System.nanoTime() - createStart) / 1e6;
+            float[] pcmIn = new float[StarryDsp.PCM_SAMPLES];
+            float[] stftIn = new float[StarryDsp.TENSOR_SIZE];
+            float[] vocOut = new float[StarryDsp.TENSOR_SIZE];
+            float[] pcmOut = new float[StarryDsp.PCM_SAMPLES];
+            long[] analyzeNs = new long[MEASURED];
+            long[] modelNs = new long[MEASURED];
+            long[] synthNs = new long[MEASURED];
+            long[] totalNs = new long[MEASURED];
+            long[] nativeNs = new long[MEASURED];
+            int nativeCount = 0;
+            boolean useA = true;
+            for (int step = 0; step < WARMUP + MEASURED; step++) {
+                System.arraycopy(pcmAll, step * StarryDsp.PCM_SAMPLES, pcmIn, 0, StarryDsp.PCM_SAMPLES);
+                long t0 = System.nanoTime();
+                dsp.analyze(pcmIn, stftIn);
+                long t1 = System.nanoTime();
+                io.setStft(stftIn);
+                io.beginStep(useA);
+                io.run();
+                io.readOutputInto(io.outVocals, vocOut);
+                Long nativeDuration = io.interp.getLastNativeInferenceDurationNanoseconds();
+                long t2 = System.nanoTime();
+                dsp.synthesize(vocOut, pcmOut);
+                long t3 = System.nanoTime();
+                useA = !useA;
+                if (step >= WARMUP) {
+                    int slot = step - WARMUP;
+                    analyzeNs[slot] = t1 - t0;
+                    modelNs[slot] = t2 - t1;
+                    synthNs[slot] = t3 - t2;
+                    totalNs[slot] = t3 - t0;
+                    if (nativeDuration != null) {
+                        nativeNs[nativeCount++] = nativeDuration;
+                    }
+                }
+            }
+            double[] totalMs = toMs(totalNs);
+            double meanMs = mean(totalMs);
+            double p95Ms = percentile(totalMs, 95);
+            String nativeStr = "n/a";
+            if (nativeCount > 0) {
+                nativeStr = String.format(Locale.US, "%.1f", mean(toMs(Arrays.copyOf(nativeNs, nativeCount))));
+            }
+            return String.format(Locale.US,
+                    "E2E %s: create %.0f ms | total mean %.1f ms | p50 %.1f | p95 %.1f | p99 %.1f | rt(mean) %.2fx | rt(p95) %.2fx | analyze %.1f | model %.1f | synth %.1f | native %s ms",
+                    cfg.name, createMs, meanMs, percentile(totalMs, 50), p95Ms, percentile(totalMs, 99),
+                    CHUNK_MS / meanMs, CHUNK_MS / p95Ms, mean(toMs(analyzeNs)), mean(toMs(modelNs)), mean(toMs(synthNs)), nativeStr);
+        }
     }
 
     private String parityLine(String label, ParityOut ref, ParityOut test, int chunkCount) {

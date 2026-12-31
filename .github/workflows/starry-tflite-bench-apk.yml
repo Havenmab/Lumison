@@ -33,7 +33,7 @@ jobs:
           packages: platform-tools
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-37.1" "platforms;android-37.2" "build-tools;37.0.0"
+        run: sdkmanager "platforms;android-37.1" "platforms;android-37.2" "build-tools;37.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
 
       - name: Download TFLite POC models and parity chunks
         env:
@@ -45,12 +45,14 @@ jobs:
             --pattern starry-stream-v1-fp32.tflite \
             --pattern starry-stream-v1-fp32_dyn_bottleneck_int8.tflite \
             --pattern parity_chunks_fp32.bin \
+            --pattern e2e_pcm_spleeter_tail2s.f32 \
             -D poc/tflite-bench-app/app/src/main/assets
           ls -l poc/tflite-bench-app/app/src/main/assets/
           sha256sum poc/tflite-bench-app/app/src/main/assets/*
           test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/starry-stream-v1-fp32.tflite)" -gt 30000000
           test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/starry-stream-v1-fp32_dyn_bottleneck_int8.tflite)" -gt 10000000
           test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/parity_chunks_fp32.bin)" -gt 500000
+          test "$(stat -c%s poc/tflite-bench-app/app/src/main/assets/e2e_pcm_spleeter_tail2s.f32)" -gt 600000
 
       - name: Build TFLite benchmark APK
         run: |
