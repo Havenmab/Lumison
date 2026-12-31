@@ -1,0 +1,62 @@
+name: StarryStream TFLite POC
+
+on:
+  push:
+    branches:
+      - poc/starry-stream
+    paths:
+      - 'scripts/starry_stream_tflite_poc.py'
+      - '.github/workflows/starry-stream-tflite-poc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check out StarryStream at pinned revision
+        uses: actions/checkout@v7
+        with:
+          repository: MeteorProject/StarryStream
+          ref: 967b251bed9dc6a041e422c2f30b7f00a03dd9e5
+          path: .starry-stream
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyTorch CPU and LiteRT Torch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          python -m pip install litert-torch==0.12.0 ai-edge-litert==2.5.0
+
+      - name: Convert to TFLite and verify parity
+        run: |
+          mkdir -p tflite-poc-out
+          python scripts/starry_stream_tflite_poc.py --starry-dir .starry-stream --out-dir tflite-poc-out 2>&1 | tee tflite-poc-out/run.log
+
+      - name: Upload POC artifact
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: starrystream-tflite-poc
+          path: tflite-poc-out/*
+          if-no-files-found: error
+
+      - name: Publish POC artifacts to prerelease
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view starrystream-tflite-poc >/dev/null 2>&1 || gh release create starrystream-tflite-poc --title "StarryStream TFLite POC artifacts" --notes "TFLite/XNNPACK POC for StarryStream v1." --prerelease
+          gh release upload starrystream-tflite-poc tflite-poc-out/* --clobber
