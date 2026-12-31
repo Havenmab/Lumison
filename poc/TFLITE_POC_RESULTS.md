@@ -106,8 +106,10 @@ StarryStream profile 差异：44.1 kHz、每步 2048 帧（46.44 ms）、9 个�
 ## 生产接入（分支实现）
 
 - `poc/starry-stream` 已完成替换：移除 Band-SCNet（`BandscnetDsp/Model`、native `bandscnet_dsp`/`mask_dsp`、`MaskDsp`）与 ONNX Runtime 依赖/ProGuard；仅保留 StarryStream 单引擎。
-- 模型内置：`app/src/main/assets/starry-stream-v1-fp32_dyn_bottleneck_int8.tflite`（缓存到 `files/karaoke/starry_stream_v1_mixed.tflite`）；`KaraokeVocalProcessor` 改为 44.1 kHz / 2048 帧 / 延迟 6144 样本，立体声；多声道旁路。
+- 模型内置：`app/src/main/assets/starry-stream-v1-fp32_dyn_bottleneck_int8.tflite`（缓存到 `files/karaoke/starry_stream_v1_mixed.tflite`）；`KaraokeVocalProcessor` 改为 44.1 kHz / 2048 帧 / 延迟 6144 样本。
+- 多声道（Dolby Atmos）已支持：立体声走原路径；3–16 声道由 `StarryMaskDsp` + `StarryMaskResampler` + BS.775 下混处理（模型只看立体声下混，标量 mask 套每个声道；12ch 48k↔44.1k 往返 SNR 104.3 dB，host mask 恒等/对齐 136–137 dB）。旧 12ch `ringMask` 非 2 的幂问题一并修正。
+- 速度修复：Media3 sink 无输入反压时 ring 溢出丢帧导致“加速/追赶”；增加 ring 有界背压（2 s 水位）+ arm 500 ms 宽限 + EOS/buildTail 与 96/192k Long 运算修复。JVM harness：44.1k 逐样本一致、48/96/192k 帧数 1:1、drops/unemitted=0。
 - 新增 native `starry_stream_dsp`（kissfft STFT/iSTFT + JNI）、Kotlin `StarryStreamDsp` / `StarryStreamModel`（LiteRT，XNNPACK 单线程，9 状态双缓冲/reset）；`KaraokeSettingsScreen` 改为内置模型信息并展示 “Powered by StarryStream by Mrs4s”。
 - 说明见 `docs/sing-starry-stream-integration.md`。
 - 独立 applicationId 的集成测试 APK：`com.havenmab.amclient.starrypoc`，发布在 `starry-integration` 预发布（`starry-integration-poc-arm64.apk`，sha256 `f782e583e0b68a30820e81c88ff35dc1ad176c92717772f891fcacbd9745c8b1`），与主应用并存安装。
-- 仍待真机验证：生产 `KaraokeVocalProcessor` 播放链路（resampler/ring/Media3）、听感、185.8 ms 延迟的歌词同步体验、整曲长时稳定性。
+- 仍待真机验证：生产 `KaraokeVocalProcessor` 播放链路（resampler/ring/Media3）、听感、185.8 ms 延迟的歌词同步体验、整曲长时稳定性；Atmos 多声道 12ch 重采样 CPU/发热与真实听感；速度修复后 `ring full`/`drops` 是否消失。

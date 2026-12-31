@@ -192,3 +192,6 @@
 
 # StarryStream JNI：native 方法名必须与 libstarry_stream_dsp.so 的符号一致。
 -keep class com.ljyh.mei.sing.StarryStreamDsp { *; }
+
+# StarryStream 多声道 mask JNI：native 方法名必须与 libstarry_mask_dsp.so 符号一致。
+-keep class com.ljyh.mei.sing.StarryMaskDsp { *; }
