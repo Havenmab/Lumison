@@ -464,6 +464,21 @@ def main() -> int:
         report["models"]["dynamic_int8"] = evaluate_model("dynamic_int8", dyn_path, refs, songs, stft_np)
         print("dynamic_int8 done", flush=True)
         del q_dyn, res_dyn
+        selective = (("dyn_bottleneck_int8", ".*HybridStreamingDualPathBlock.*"), ("dyn_ffn_int8", ".*SwiGLU.*FFN.*"), ("dyn_attn_int8", ".*StaticRoPECrossBa.*"))
+        report["selective_patterns"] = {name: pat for name, pat in selective}
+        for label, pat in selective:
+            rm_sel = recipe_manager.RecipeManager()
+            for op_name in (qtyping.TFLOperationName.CONV_2D, qtyping.TFLOperationName.DEPTHWISE_CONV_2D):
+                rm_sel.add_dynamic_config(regex=pat, operation_name=op_name, num_bits=8, granularity=qtyping.QuantGranularity.CHANNELWISE, algorithm_key=algorithm_manager.AlgorithmName.MIN_MAX_UNIFORM_QUANT)
+            q_sel = Quantizer(str(tflite_path), rm_sel.get_quantization_recipe())
+            t0 = time.perf_counter()
+            res_sel = q_sel.quantize()
+            sel_path = out_dir / f"starry-stream-v1-fp32_{label}.tflite"
+            res_sel.export_model(sel_path, overwrite=True)
+            report["quantization"][label] = model_meta(sel_path, time.perf_counter() - t0)
+            report["models"][label] = evaluate_model(label, sel_path, refs, songs, stft_np)
+            print(f"{label} done", flush=True)
+            del q_sel, res_sel
         q_static = Quantizer(str(tflite_path), recipe.static_wi8_ai8())
         rm = recipe_manager.RecipeManager()
         rm.load_quantization_recipe(q_static.get_quantization_recipe())
