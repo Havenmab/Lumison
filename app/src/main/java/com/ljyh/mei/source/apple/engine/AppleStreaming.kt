@@ -136,14 +136,26 @@ class AppleStreaming @Inject constructor(
     }
 
     /**
-     * The HLS master URL for [trackId]: Hiro's playback endpoint first (`manifestUrl`), then the
-     * catalogue's `enhancedHls` if that did not answer. The catalogue is only asked when Hiro's
-     * endpoint fails, so the normal start path makes one playback request; a track with neither
-     * source is reported the way it always was (lossy-only is left to the landed-file path).
+     * The HLS master URL for [trackId]: the catalogue's `enhancedHls` first (the same asset path the
+     * previous engine used and which is already known to work in every storefront), then Hiro's
+     * playback endpoint as a fallback. The webPlayback endpoint has been seen to reject valid tokens
+     * on some regions; it must not be on the critical path when the catalogue already answered.
      */
     private suspend fun manifestFor(trackId: String): String {
+        var failure: Exception? = null
+        val attributes = try {
+            AppleCatalog.attributes(http, trackId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Exception) {
+            failure = failed
+            null
+        }
+        if (attributes != null) {
+            rememberCatalog(trackId, attributes)
+            AppleCatalog.enhancedHls(attributes)?.let { return it }
+        }
         val adamId = trackId.toLongOrNull()
-        var failure: Exception? = if (adamId == null) IOException("Track $trackId has no numeric Apple Music id") else null
         if (adamId != null) {
             try {
                 return withContext(Dispatchers.IO) { engine.manifestUrl(adamId) }
@@ -151,20 +163,13 @@ class AppleStreaming @Inject constructor(
                 throw cancelled
             } catch (failed: Exception) {
                 failure = failed
-                Timber.tag(TAG).w(failed, "Hiro manifest lookup failed for %s; asking the catalogue", trackId)
+                Timber.tag(TAG).w(failed, "Hiro manifest lookup failed for %s", trackId)
             }
         }
-        val attributes = try {
-            AppleCatalog.attributes(http, trackId)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failed: Exception) {
+        if (attributes == null) {
             throw SourceException(SourceErrorCode.UNAVAILABLE, "The encrypted master could not be resolved")
-                .apply { initCause(failure ?: failed) }
+                .apply { initCause(failure) }
         }
-        rememberCatalog(trackId, attributes)
-        val hls = AppleCatalog.enhancedHls(attributes)
-        if (hls != null) return hls
         // Apple serves a few tracks as plain lossy AAC only; the landed-file path plays those, so it
         // still gets the chance to. Without either asset the track cannot be played at all, and every
         // retry only rebuilds the queue and skips (2026-12-10: an album's tracks had neither).
@@ -302,10 +307,21 @@ internal class AppleStreamResolver(
         return StreamMaster(master, manifestUrl, System.currentTimeMillis())
     }
 
-    /** Hiro's playback endpoint first, then the catalogue's `enhancedHls`; see [AppleStreaming.manifestFor]. */
+    /** Catalogue `enhancedHls` first, Hiro playback endpoint as fallback; see [AppleStreaming.manifestFor]. */
     private suspend fun manifestUrlFor(trackId: String): String {
+        var failure: Exception? = null
+        val attributes = try {
+            AppleCatalog.attributes(http, trackId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Exception) {
+            failure = failed
+            null
+        }
+        if (attributes != null) {
+            AppleCatalog.enhancedHls(attributes)?.let { return it }
+        }
         val adamId = trackId.toLongOrNull()
-        var failure: Exception? = if (adamId == null) IOException("Track $trackId has no numeric Apple Music id") else null
         if (adamId != null) {
             try {
                 return withContext(Dispatchers.IO) { engine.manifestUrl(adamId) }
@@ -315,17 +331,12 @@ internal class AppleStreamResolver(
                 failure = failed
             }
         }
-        val attributes = try {
-            AppleCatalog.attributes(http, trackId)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failed: Exception) {
+        if (attributes == null) {
             throw SourceException(SourceErrorCode.UNAVAILABLE, "The encrypted master could not be resolved")
-                .apply { initCause(failure ?: failed) }
-        }
-        return AppleCatalog.enhancedHls(attributes)
-            ?: throw SourceException(SourceErrorCode.UNAVAILABLE, "Track $trackId has no encrypted master")
                 .apply { initCause(failure) }
+        }
+        throw SourceException(SourceErrorCode.UNAVAILABLE, "Track $trackId has no encrypted master")
+            .apply { initCause(failure) }
     }
 
     private suspend fun resolve(trackId: String, master: StreamMaster): HlsMedia {

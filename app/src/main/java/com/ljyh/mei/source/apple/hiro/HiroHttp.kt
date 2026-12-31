@@ -7,10 +7,14 @@ package com.ljyh.mei.source.apple.hiro
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import com.ljyh.mei.source.core.publicAddressDns
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -32,7 +36,19 @@ internal class HiroOkHttp(private val checkActive: () -> Unit) : HiroHttp {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS).callTimeout(45, TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(true)
+        // The rest of the Apple stack reaches Apple directly and rejects local/synthetic addresses;
+        // using the system proxy here produced immediate connection failures on devices with a Wi-Fi
+        // proxy while the catalogue (which bypasses it) worked.
+        .proxy(Proxy.NO_PROXY)
+        .dns { host ->
+            try {
+                publicAddressDns.lookup(host)
+            } catch (failure: Exception) {
+                throw UnknownHostException(host).apply { initCause(failure) }
+            }
+        }
+        .build()
     private val calls = ConcurrentHashMap.newKeySet<Call>()
     private val cancellation = AtomicLong()
 

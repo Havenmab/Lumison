@@ -326,7 +326,7 @@ class HiroEngine @Inject constructor(@ApplicationContext private val context: Co
         }
         val prepared = prepareClientLocked()
         val activeTokens = ensureTokensLocked(prepared)
-        val authorization = resolveAuthorizationLocked(prepared, activeTokens, adamId)
+        val authorization = streamingAuthorization(adamId)
         val certificateBytes = prepared.certificate.certificate()
         val artifact = HiroSpc.buildSpc(certificateBytes, keyUri, adamId)
         val cached = artifact.use { spc ->
@@ -359,23 +359,14 @@ class HiroEngine @Inject constructor(@ApplicationContext private val context: Co
         return cached
     }
 
-    private fun resolveAuthorizationLocked(
-        prepared: PreparedClient,
-        activeTokens: HiroTokenState,
-        adamId: Long,
-    ): HiroAuthorization {
-        if (adamId == 0L) {
-            // The shared prefetch key (adamId 0) is not bound to a track authorization. Streaming
-            // FPS requests only need the session identity, so a transient lease-free authorization is
-            // enough and never gets cached in the manifest authorization map.
-            return HiroAuthorization("", 0L, false, null, null, null, null)
-        }
-        authorizations[AuthorizationKey(adamId, false)]?.let { return it }
-        authorizations[AuthorizationKey(adamId, true)]?.let { return it }
-        val authorization = HiroSubPlayback.webPlayback(prepared.client, prepared.session, activeTokens, adamId)
-        rememberAuthorizationLocked(AuthorizationKey(adamId, false), authorization)
-        return authorization
-    }
+    /**
+     * Streaming FPS requests only need the Store session identity; the webPlayback authorization is
+     * only required for download leases/inline CKCs. Keeping key acquisition independent of
+     * webPlayback also means a region-specific webPlayback rejection cannot block playback when the
+     * catalogue already supplied the encrypted master (the common case).
+     */
+    private fun streamingAuthorization(adamId: Long): HiroAuthorization =
+        HiroAuthorization("", adamId, false, null, null, null, null)
 
     private fun renewLeaseLocked(adamId: Long) {
         if (adamId <= 0L) return
@@ -510,6 +501,12 @@ class HiroEngine @Inject constructor(@ApplicationContext private val context: Co
 
     private fun mapError(failure: HiroError): SourceException {
         val diagnostic = failure.diagnostic
+        Timber.tag(TAG).w(
+            "hiro request failed: %s status=%d network=%s",
+            diagnostic,
+            failure.httpStatus,
+            failure.networkFailure ?: "none",
+        )
         val code = when {
             diagnostic == "apple_engine_unavailable" ||
                 diagnostic == "apple_session_storage_failed" ||
@@ -527,9 +524,13 @@ class HiroEngine @Inject constructor(@ApplicationContext private val context: Co
             diagnostic == "apple_http_failed" ->
                 if (failure.networkFailure == HiroNetworkFailure.Timeout) SourceErrorCode.TIMEOUT else SourceErrorCode.NETWORK
             diagnostic == "apple_playback_authorization_rejected" ||
-                diagnostic == "apple_download_authorization_rejected" ->
-                if (failure.httpStatus in AUTH_REJECT) SourceErrorCode.AUTH_EXPIRED else SourceErrorCode.UNAVAILABLE
-            diagnostic == "apple_fps_failed" || diagnostic.startsWith("apple_fps_") -> SourceErrorCode.UNAVAILABLE
+                diagnostic == "apple_download_authorization_rejected" ||
+                diagnostic == "apple_fps_failed" || diagnostic.startsWith("apple_fps_") -> when {
+                failure.networkFailure != null ->
+                    if (failure.networkFailure == HiroNetworkFailure.Timeout) SourceErrorCode.TIMEOUT else SourceErrorCode.NETWORK
+                failure.httpStatus in AUTH_REJECT -> SourceErrorCode.AUTH_EXPIRED
+                else -> SourceErrorCode.UNAVAILABLE
+            }
             failure.networkFailure != null ->
                 if (failure.networkFailure == HiroNetworkFailure.Timeout) SourceErrorCode.TIMEOUT else SourceErrorCode.NETWORK
             failure.httpStatus == 404 || failure.httpStatus == 410 -> SourceErrorCode.NOT_FOUND

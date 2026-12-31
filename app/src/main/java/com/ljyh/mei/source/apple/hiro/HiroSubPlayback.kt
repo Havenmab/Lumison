@@ -5,6 +5,7 @@
  */
 package com.ljyh.mei.source.apple.hiro
 
+import android.util.Log
 import org.json.JSONObject
 
 internal class HiroSubscriptionLease(
@@ -57,6 +58,7 @@ internal object HiroSubPlayback {
     private const val DISPATCH = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/subPlaybackDispatch"
     private const val WEB_PLAYBACK = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
     private const val FPS = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps"
+    private const val TAG = "AppleMusicEngine"
 
     fun webPlayback(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, adamId: Long): HiroAuthorization =
         protocol("apple_playback_authorization_rejected") {
@@ -65,16 +67,28 @@ internal object HiroSubPlayback {
             val headers = mapOf("Authorization" to "Bearer " + tokens.apiToken, "media-user-token" to tokens.musicUserToken,
                 "Content-Type" to "application/json", "Origin" to "https://music.apple.com", "User-Agent" to session.userAgent)
             val response = try { requestWeb(client.http, WEB_PLAYBACK, body, headers) } finally { body.fill(0) }
-            if (response.status != 200) throw HiroError("apple_playback_authorization_rejected", response.status)
-            val document = HiroPlist.decode(response.body)
-            validateReply(document, "apple_playback_authorization_rejected")
+            if (response.status != 200) {
+                Log.w(TAG, "webPlayback HTTP ${response.status}")
+                throw HiroError("apple_playback_authorization_rejected", response.status)
+            }
+            val document = try {
+                HiroPlist.decode(response.body)
+            } catch (failed: HiroError) {
+                Log.w(TAG, "webPlayback decode failed (${failed.diagnostic}, ${response.body.size}B, " +
+                    "content-type=${response.header("Content-Type")})")
+                throw HiroError("apple_playback_authorization_rejected")
+            }
+            validateReply(document, "apple_playback_authorization_rejected", "webPlayback")
             val item = document["data"].hiroList().firstOrNull().hiroMap() ?: throw HiroError("apple_playback_authorization_rejected")
             val attributes = item["attributes"].hiroMap() ?: throw HiroError("apple_playback_authorization_rejected")
             val hls = (attributes["hls"] as? String)?.takeIf { it.isNotEmpty() }
                 ?: attributes["assets"].hiroList().firstNotNullOfOrNull { raw ->
                     val asset = raw.hiroMap()
                     (asset?.get("URL") as? String)?.takeIf { asset?.get("flavor") == "28:ctrp256" && it.isNotEmpty() }
-                } ?: throw HiroError("apple_playback_authorization_rejected")
+                } ?: run {
+                    Log.w(TAG, "webPlayback reply carried no HLS URL (keys=${document.keys.take(12)})")
+                    throw HiroError("apple_playback_authorization_rejected")
+                }
             HiroAuthorization(HiroUrls.requireApple(hls).toString(), adamId, false, document, null, null, null)
         }
 
@@ -143,10 +157,22 @@ internal object HiroSubPlayback {
                 .put("spc", HiroCrypto.b64(spc)).put("keyUri", keyUri).toString().toByteArray(Charsets.UTF_8)
             val response = try { client.request(session, FPS, body, "POST", mapOf("Content-Type" to "application/json")) }
             finally { body.fill(0) }
-            if (response.status != 200) throw HiroError("apple_fps_failed", response.status)
-            val document = HiroPlist.decode(response.body)
-            validateReply(document, "apple_fps_failed")
-            decodeBinary(document["ckc"]) ?: throw HiroError("apple_fps_failed")
+            if (response.status != 200) {
+                Log.w(TAG, "FPS HTTP ${response.status} for adam=$adamId key=${keyUri.substringAfterLast('/')}")
+                throw HiroError("apple_fps_failed", response.status)
+            }
+            val document = try {
+                HiroPlist.decode(response.body)
+            } catch (failed: HiroError) {
+                Log.w(TAG, "FPS decode failed (${failed.diagnostic}, ${response.body.size}B, " +
+                    "content-type=${response.header("Content-Type")})")
+                throw HiroError("apple_fps_failed")
+            }
+            validateReply(document, "apple_fps_failed", "FPS")
+            decodeBinary(document["ckc"]) ?: run {
+                Log.w(TAG, "FPS reply carried no CKC for adam=$adamId keys=${document.keys.take(12)}")
+                throw HiroError("apple_fps_failed")
+            }
         }
 
     private fun requestWeb(http: HiroHttp, initial: String, initialBody: ByteArray, headers: Map<String, String>): HiroHttpResponse {
@@ -191,9 +217,14 @@ internal object HiroSubPlayback {
         return duration to available
     }
 
-    private fun validateReply(document: Map<String, Any?>, diagnostic: String) {
+    private fun validateReply(document: Map<String, Any?>, diagnostic: String, endpoint: String = "") {
         if (document["m-allowed"] == false || document["failureType"].hiroString().isNotBlank() ||
-            document["errorCode"].hiroString() !in setOf("", "0") || document["status"].hiroString() !in setOf("", "0")) throw HiroError(diagnostic)
+            document["errorCode"].hiroString() !in setOf("", "0") || document["status"].hiroString() !in setOf("", "0")) {
+            // Fixed reply metadata only: never tokens, keys or message bodies.
+            Log.w(TAG, "$endpoint rejected: m-allowed=${document["m-allowed"]} failure=${document["failureType"]} " +
+                "error=${document["errorCode"]} status=${document["status"]} keys=${document.keys.take(12)}")
+            throw HiroError(diagnostic)
+        }
     }
 
     private fun extractKeybag(document: Map<String, Any?>): ByteArray? {
@@ -218,7 +249,7 @@ internal object HiroSubPlayback {
         if (failure.diagnostic in setOf("apple_login_cancelled", "apple_store_session_rejected")) throw failure
         // Keep download lease denials distinct from malformed FPS responses.
         if (failure.diagnostic == "apple_download_authorization_rejected") throw failure
-        throw HiroError(diagnostic, failure.httpStatus)
+        throw HiroError(diagnostic, failure.httpStatus, failure.networkFailure)
     } catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
     catch (_: Exception) { throw HiroError(diagnostic) }
 }
