@@ -7,7 +7,7 @@
 #
 #   scripts/sign-release.sh am-client-release-test-main-2026-12-09-1557.apk [-o out.apk]
 #
-# CI signs by itself once the four AMCLIENT_RELEASE_* secrets exist (release-test.yml); this script is
+# CI signs by itself once the four AMCLIENT_RELEASE_* secrets exist (build.yml); this script is
 # the local fallback while they do not.
 set -euo pipefail
 

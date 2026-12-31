@@ -1,6 +1,6 @@
 # 在本机构建 release APK
 
-本文是 CI（.github/workflows/release-test.yml）的等价本地流程。CI 跑不动时按这个来。
+本文是 CI（.github/workflows/build.yml）的等价本地流程。CI 跑不动时按这个来。
 
 ## 0. 机器要求
 

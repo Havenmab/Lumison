@@ -9,9 +9,9 @@ set -euo pipefail
 #   scripts/ci.sh logs
 #   scripts/ci.sh watch [--sha SHA] [--timeout 2400]
 #
-# build = 推送当前 HEAD 到远端同名分支 → 等这次 push 触发的运行 → 成功则下载
+# build = 推送当前 HEAD 到远端同名分支 → 等这次 push 触发的 build-debug 运行 → 成功则下载
 # am-client-debug 产物并删除被它取代的旧包；失败则打印失败步骤日志里的关键行。
-# release = 触发 release-test 工作流（R8 压缩 + debug 签名，仅供测试对比）→ 下载
+# release = 手动触发 build 工作流（release 构建：R8 压缩 + debug 签名，仅供测试对比）→ 下载
 # am-client-release-test 产物。分支必须已经推送。
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -38,24 +38,26 @@ trap cleanup_tmp EXIT
 
 branch_of() { git rev-parse --abbrev-ref HEAD; }
 
-pick_run() { # $1=sha → "id status conclusion"
-  api "$API/actions/runs?per_page=20" | SHA="$1" EVENT="${2:-}" python3 -c '
+pick_run() { # $1=sha $2=event(optional) $3=workflow path(optional) → "id status conclusion"
+  api "$API/actions/runs?per_page=30" | SHA="$1" EVENT="${2:-}" WORKFLOW="${3:-}" python3 -c '
 import json, os, sys
 sha = os.environ["SHA"]
 event = os.environ["EVENT"]
+workflow = os.environ["WORKFLOW"]
 runs = [r for r in json.load(sys.stdin).get("workflow_runs", [])
-        if r["head_sha"] == sha and (event == "" or r["event"] == event)]
+        if r["head_sha"] == sha and (event == "" or r["event"] == event)
+        and (workflow == "" or r.get("path") == workflow)]
 if runs:
     r = runs[0]
     print(r["id"], r["status"], r["conclusion"])
 '
 }
 
-wait_run() { # $1=sha $2=timeout $3=event(optional)
+wait_run() { # $1=sha $2=timeout $3=event(optional) $4=workflow path(optional)
   local deadline=$(( $(date +%s) + $2 ))
   local line=""
   while :; do
-    line=$(pick_run "$1" "${3:-}")
+    line=$(pick_run "$1" "${3:-}" "${4:-}")
     if [ -z "$line" ]; then
       echo "… 该提交还没有运行记录（等 15s）" >&2
     else
@@ -144,7 +146,7 @@ cmd_build() {
   git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" "HEAD:${branch}" 2>&1 \
     | sed "s|${TOKEN}|***|g" | tail -2 >&2
   echo "等 CI…" >&2
-  local line; line=$(wait_run "$sha" "$timeout")
+  local line; line=$(wait_run "$sha" "$timeout" push ".github/workflows/build-debug.yml")
   [ -n "$line" ] || die "等不到运行"
   local run status conclusion; read -r run status conclusion <<< "$line"
   if [ "$conclusion" = "success" ]; then
@@ -171,10 +173,10 @@ cmd_release() {
   done
   [ "$branch" != "HEAD" ] || die "分离头指针，先切分支"
   local sha; sha=$(git rev-parse HEAD)
-  echo "触发 release-test（$branch @ $sha）…" >&2
-  api -X POST "$API/actions/workflows/release-test.yml/dispatches" -d "{\"ref\":\"$branch\"${payload}}" >/dev/null \
+  echo "触发 build（release 构建，$branch @ $sha）…" >&2
+  api -X POST "$API/actions/workflows/build.yml/dispatches" -d "{\"ref\":\"$branch\"${payload}}" >/dev/null \
     || die "触发失败（检查 token 的 Actions 权限）"
-  local line; line=$(wait_run "$sha" "$timeout" workflow_dispatch)
+  local line; line=$(wait_run "$sha" "$timeout" workflow_dispatch ".github/workflows/build.yml")
   [ -n "$line" ] || die "等不到运行"
   local run status conclusion; read -r run status conclusion <<< "$line"
   if [ "$conclusion" = "success" ]; then

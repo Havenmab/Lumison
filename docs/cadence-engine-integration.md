@@ -135,7 +135,7 @@ prompt arrives"*，我们只负责把 6 位码交回去。
 | minSdk | 29（本仓 31） | 本仓更高，无冲突 |
 | 线程 | `init` 必须在一条 join 过的专用线程里跑 | StoreServices/DeviceGUID 会捕获该线程状态；KD 之后可在任意 worker 跑 |
 | DNS | `init(baseDir, ANDROID_ID, dnsServers)`，网络切换后 `setDnsServers` | 引擎设 `ANDROID_DNS_MODE=local`，由它自己解析 Apple 域名 |
-| CI | `build.yml` / `release-test.yml` 里已加 `scripts/fetch-cadence-native.sh` 一步 | 没有 staged `.so` 时 `useLegacyPackaging`/javacpp 走另一条分支，引擎不会被触发 |
+| CI | `build.yml` / `build-debug.yml` 里已加 `scripts/fetch-cadence-native.sh` 一步 | 没有 staged `.so` 时 `useLegacyPackaging`/javacpp 走另一条分支，引擎不会被触发 |
 
 ### 6.1 16 KB 页对齐实测（2026-12-06，真机 Redmi 25053RP5CC / Android 17）
 
@@ -183,7 +183,7 @@ staged 的 28 个 `.so` 共 76.5 MB，现在按上游默认 **不压缩**（`use
 - 不传该属性 → 保持原行为（staged 时 `false`）；
 - 只影响 APK 体积，装机后的占用基本不变（解压出来的库仍在应用目录）。
 
-CI：`release-test.yml` 加了 `workflow_dispatch` 输入 `extract_native_libs`，
+CI：`build.yml` 加了 `workflow_dispatch` 输入 `extract_native_libs`（默认 true，push/PR 也按 true 构建），
 命令行用 `scripts/ci.sh release --compressed`；发布资产会多一个 `am-client-release-test-c.apk` 以便对照。
 
 **风险**：上游注明「从 APK 内加载会改变 CKC/GetPersistentKey 观察到的库路径」，所以压缩版必须真机验：
@@ -200,7 +200,7 @@ SHA256 指纹 `83:58:2E:D1:75:5D:DE:38:0C:CC:FF:96:B1:84:01:0F:AD:A8:68:45:CF:39
 - 构建依次找签名材料：gradle 属性（`-Pmei.releaseStoreFile` 等）→ 环境变量（`MEI_RELEASE_*`）→
   `.secrets/release-keystore.properties`。有材料就用 release 签名；没有则退回 `-Pmei.releaseDebugSigned` 的
   debug 签名（仅供体积/性能对比）；都没有则不签名。
-- CI：`release-test.yml` 有「从 `AMCLIENT_RELEASE_KEYSTORE_B64` secret 解出 keystore」的步骤，口令走
+- CI：`build.yml` 有「从 `AMCLIENT_RELEASE_KEYSTORE_B64` secret 解出 keystore」的步骤，口令走
   `AMCLIENT_RELEASE_STORE_PASSWORD` / `AMCLIENT_RELEASE_KEY_ALIAS` / `AMCLIENT_RELEASE_KEY_PASSWORD`。
   **这四个 secret 还没建**（当前 token 没有 Secrets 权限），所以 CI 现在仍出 debug 签名包。
 - secret 建好之前，用 `scripts/sign-release.sh <apk> [-o out.apk]` 给 CI 产物补签名
