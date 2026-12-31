@@ -139,9 +139,11 @@ https://www.eclipse.org/legal/epl-v10.html
 
 ---
 
-Band-SCNet streaming STFT front/back end (app/src/main/cpp/sing/bandscnet_dsp.*)
-Ported from sing-for-android, Copyright (c) 22cms, GPL-3.0.
-This project is distributed under AGPL-3.0-only; see https://github.com/22cms/sing-for-android
+StarryStream v1 (app/src/main/cpp/sing/starry_stream_dsp.*, app/src/main/assets/starry-stream-v1-fp32_dyn_bottleneck_int8.tflite)
+Copyright (c) 2026 Mrs4s; https://github.com/MeteorProject/StarryStream
+Source code is MIT licensed (licenses/starrystream-LICENSE.txt).
+Pretrained weights are under the Modified MIT License (licenses/starrystream-MODELS-LICENSE.txt)
+and require the attribution "Powered by StarryStream by Mrs4s" in the user interface.
 
 ---
 

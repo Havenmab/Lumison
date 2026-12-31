@@ -133,7 +133,7 @@ import com.ljyh.mei.playback.queue.Queue
 import com.ljyh.mei.sing.KaraokeVocalProcessor
 import com.ljyh.mei.sing.KaraokeSettingsState
 import com.ljyh.mei.sing.KaraokeRuntimeState
-import com.ljyh.mei.sing.KARAOKE_MODEL_FILE
+import com.ljyh.mei.sing.StarryKaraokeModelStore
 import com.ljyh.mei.utils.CoilBitmapLoader
 import com.ljyh.mei.utils.dataStore
 import com.ljyh.mei.utils.get
@@ -229,7 +229,7 @@ class MusicService : MediaLibraryService(),
     private fun createKaraokeProcessor(deckSlot: Int): KaraokeVocalProcessor =
         karaokeProcessors[deckSlot] ?: KaraokeVocalProcessor(
             settings = { KaraokeRuntimeState.snapshot() },
-            modelFile = { File(filesDir, KARAOKE_MODEL_FILE) },
+            modelProvider = { StarryKaraokeModelStore.ensure(this) },
         ).also { karaokeProcessors[deckSlot] = it }
     private lateinit var usbAudioOutput: UsbAudioOutput
     val audioOutputStatus get() = usbAudioOutput.status

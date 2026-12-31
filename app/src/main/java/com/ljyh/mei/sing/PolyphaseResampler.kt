@@ -9,10 +9,9 @@ import kotlin.math.sin
 /**
  * 有理比、加窗 sinc 重采样器（交织立体声 float）。
  *
- * 存在的理由：Band-SCNet 只吃 48 kHz，而播放管线通常跑在源采样率上（Apple Music 目录多是 44.1 kHz，
- * 无损还有 48/96/192）。参考实现（sing-for-android 的 SingAudioProcessor）用一对有状态的 SpeexDSP
- * 重采样器把这件事在处理器内部消化掉，于是 AudioProcessor 的输出格式**永远等于输入格式**，
- * Media3 不需要重建 sink。我们现在走同一条路：格式不变，重采样在这里做。
+ * 存在的理由：StarryStream 只吃 44.1 kHz，而播放管线通常跑在源采样率上（Apple Music 目录多是 44.1 kHz，
+ * 无损还有 48/96/192）。用一对有状态的重采样器把这件事在处理器内部消化掉，于是 AudioProcessor 的输出格式
+ * **永远等于输入格式**，Media3 不需要重建 sink：格式不变，重采样在这里做。
  *
  * 实现要点：
  * - 加窗 sinc（Blackman 窗）+ 相位表。每个输出样本落在输入的两个样本之间，用 32 抽头的

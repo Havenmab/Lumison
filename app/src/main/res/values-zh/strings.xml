@@ -1355,6 +1355,8 @@
     <string name="karaoke_import_done">模型已导入</string>
     <string name="karaoke_import_failed">模型导入失败</string>
     <string name="karaoke_import_too_small">文件太小，不像模型文件</string>
+    <string name="karaoke_builtin_status">内置模型：%1$s MB</string>
+    <string name="karaoke_builtin_hint">StarryStream v1（bottleneck 混合 INT8）已随应用内置，无需导入。Powered by StarryStream by Mrs4s。</string>
     <string name="navigation_history_page">第 %1$d 页</string>
     <string name="appearance_theme_color">主题色</string>
     <string name="appearance_background_follow_playback">随播放流动</string>

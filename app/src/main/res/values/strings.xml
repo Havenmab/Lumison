@@ -1361,6 +1361,8 @@
     <string name="karaoke_import_done">Model imported</string>
     <string name="karaoke_import_failed">Could not import the model</string>
     <string name="karaoke_import_too_small">That file is too small to be a model</string>
+    <string name="karaoke_builtin_status">Built-in model: %1$s MB</string>
+    <string name="karaoke_builtin_hint">StarryStream v1 (bottleneck mixed INT8) is bundled with the app; no import is needed. Powered by StarryStream by Mrs4s.</string>
     <string name="navigation_history_page">Page %1$d</string>
     <string name="appearance_theme_color">Theme Color</string>
     <string name="appearance_background_follow_playback">Follow Playback</string>
