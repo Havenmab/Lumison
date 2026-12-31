@@ -14,19 +14,23 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
-/** 唱歌开关（默认关闭）。 */
+/** Karaoke toggle (off by default). */
 internal val KaraokeEnabledKey = booleanPreferencesKey("karaoke.enabled")
 
-/** 人声保留比例 0…1：1 = 原声，0 = 只剩伴奏（由播放器的唱歌按钮写入）。 */
+/** Vocal retention ratio 0..1: 1 = original, 0 = accompaniment only (written by the player's karaoke button). */
 internal val KaraokeLevelKey = floatPreferencesKey("karaoke.level")
 
 /**
- * 把 DataStore 里的唱歌设置镜像成一份只读快照，供音频线程无锁读取。
+ * Mirror karaoke settings from DataStore into a read-only snapshot for lock-free
+ * reads on the audio thread.
  *
- * 处理器跑在播放线程上，不能在那里挂起读 DataStore，所以这里用 [AtomicReference] 复制最近一次取值。
- * 开关与强度都只是处理器内部的运行时状态：输出格式**不随开关变化**（模型采样率的差异由
- * PolyphaseResampler 在处理器内部消化），音频管线不需要重新协商，因此 [changes] 只用于界面与日志，
- * 不再触发 sink 重建。
+ * The processor runs on the playback thread and cannot suspend there to read
+ * DataStore, so an [AtomicReference] holds a copy of the latest values here.
+ * The toggle and level are only runtime state inside the processor: the output
+ * format **does not change with the toggle** (the model sample-rate difference is
+ * absorbed inside the processor by PolyphaseResampler), so the audio pipeline
+ * needs no renegotiation. [changes] is therefore only for UI and logging and no
+ * longer triggers sink rebuilds.
  */
 internal class KaraokeSettingsState(
     context: Context,
@@ -35,7 +39,7 @@ internal class KaraokeSettingsState(
     private val current = AtomicReference(KaraokeSettings())
     private val mutableChanges = MutableStateFlow(KaraokeSettings())
 
-    /** 每次设置变化都会发一条（处理器自己按块读 [snapshot]，这里给界面和日志用）。 */
+    /** Emits on every settings change (the processor reads [snapshot] per block; this is for UI and logging). */
     val changes: StateFlow<KaraokeSettings> = mutableChanges.asStateFlow()
     private val observation: Job = scope.launch {
         context.dataStore.data.collectLatest { preferences ->
@@ -46,7 +50,7 @@ internal class KaraokeSettingsState(
             )
             current.set(settings)
             mutableChanges.value = settings
-            // 同步给音频线程的实时快照（处理器读的是它）。
+            // Sync the real-time snapshot to the audio thread (the processor reads it).
             KaraokeRuntimeState.publish(settings)
         }
     }
@@ -59,39 +63,48 @@ internal class KaraokeSettingsState(
 }
 
 /**
- * 音频线程用的实时快照。
+ * Real-time snapshot used by the audio thread.
  *
- * 界面拖动滑块时**逐帧**写这里，不等 DataStore：一次 DataStore 写入要落盘、再经 Flow 回到快照，
- * 拖动时会有几百毫秒的滞后，听感就是"松手才生效"。开关跳变（强度越过 1.0）时回调播放端，
- * 用来 flush 掉已经排队进 AudioTrack 的旧音频——那是这颗机器上"开关慢"的真正原因（硬件缓冲
- * 176400 帧 ≈ 4 秒，现在压到 76800 帧 ≈ 1.6 秒，仍有下限）。
+ * The UI writes here **per frame** while dragging the slider, without waiting for
+ * DataStore: a DataStore write must persist to disk and then travel back through
+ * Flow to the snapshot, adding hundreds of milliseconds of lag while dragging, so
+ * it would only take effect on release. When the toggle transitions (level crosses
+ * 1.0), the player is called back to flush old audio already queued in AudioTrack:
+ * that is the real reason the toggle feels slow on this device (hardware buffer
+ * 176400 frames ~ 4 s, now reduced to 76800 frames ~ 1.6 s, still with a lower
+ * bound).
  */
 internal object KaraokeRuntimeState {
     private val current = AtomicReference(KaraokeSettings())
 
     private val mutableEnabled = MutableStateFlow(false)
 
-    /** 供界面观察的开关状态（拖动强度的逐帧更新不会触发重组，只有开关跳变才发）。 */
+    /** Toggle state observed by the UI (per-frame level drag updates do not trigger recomposition; only toggle transitions emit). */
     val enabled: StateFlow<Boolean> = mutableEnabled.asStateFlow()
 
-    /** 开关跳变回调：参数是新的 enabled。播放端在这里做一次输出重建来冲掉缓冲。 */
+    /** Toggle transition callback: the argument is the new enabled value. The player rebuilds output here to flush the buffer. */
     @Volatile
     var onEnabledTransition: ((Boolean) -> Unit)? = null
 
     fun snapshot(): KaraokeSettings = current.get()
 
-    /** DataStore 侧的权威值（启动、异步落盘后同步过来）。不触发跳变回调时也要对齐开关。 */
+    /**
+     * Authoritative value from DataStore (synced at startup and after async
+     * persistence). It also aligns the toggle when no transition callback fires.
+     */
     fun publish(settings: KaraokeSettings) = apply(settings)
 
-    /** 为节流日志记住上一个已打印的强度。 */
+    /** Last printed level, remembered for throttled logging. */
     private var previewLogged = 1f
 
-    /** 界面拖动中的预览强度：只更新实时快照，不落盘。 */
+    /** Preview level while dragging in the UI: updates the live snapshot only, without persisting. */
     fun previewLevel(level: Float) {
         val bounded = level.coerceIn(0f, 1f)
-        // 留一点滞回：拖到顶时手指抖动会让开关在 1.0 附近反复跳变，每次都 flush 就是一顿一顿的。
+        // Keep a little hysteresis: finger jitter at the top would flip the toggle around
+        // 1.0 repeatedly, and flushing every time makes playback stutter.
         apply(KaraokeSettings(enabled = bounded < 0.999f, level = bounded))
-        // 这条链路是"界面线程 → 原子引用 → 音频线程"，中间没有 await；打一条节流日志便于真机核对。
+        // This chain is "UI thread -> atomic reference -> audio thread" with no await in
+        // between; a throttled log line helps verify it on a real device.
         if (kotlin.math.abs(bounded - previewLogged) >= 0.05f) {
             previewLogged = bounded
             Timber.tag("KaraokeRuntime").d("level preview %.2f", bounded)
@@ -100,7 +113,7 @@ internal object KaraokeRuntimeState {
 
     private fun apply(settings: KaraokeSettings) {
         val previous = current.getAndSet(settings)
-        // StateFlow 只在值真正变化时发：拖动强度时不会反复通知界面。
+        // StateFlow only emits when the value actually changes: dragging the level does not repeatedly notify the UI.
         mutableEnabled.value = settings.enabled
         if (previous.enabled != settings.enabled) {
             onEnabledTransition?.invoke(settings.enabled)

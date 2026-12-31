@@ -18,10 +18,11 @@ import com.ljyh.mei.ui.navigation.MeiloXPinnedListPage
 import java.util.Locale
 
 /**
- * 唱歌的模型信息。
+ * Karaoke model info.
  *
- * StarryStream v1（bottleneck 混合 INT8）随应用内置，不再需要用户导入 ONNX 模型；
- * 开关与强度都在播放器的唱歌按钮里。这里只展示内置模型大小与署名。
+ * StarryStream v1 (bottleneck mixed INT8) ships with the app; users no longer
+ * need to import an ONNX model. Toggle and level live in the player's karaoke
+ * button. This screen only shows the built-in model size and attribution.
  */
 @Composable
 fun KaraokeSettingsScreen() {

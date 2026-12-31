@@ -1,10 +1,11 @@
 package com.ljyh.mei.sing
 
 /**
- * JNI 侧的 StarryStream v1 流式 STFT / iSTFT 前后端（44.1 kHz 立体声）。
+ * JNI-side streaming STFT / iSTFT stage for StarryStream v1 (44.1 kHz stereo).
  *
- * FFT 4096、hop 1024、每步 2 帧（2048 样本）；模型输入/输出张量布局 [1, 4, 2049, 2]，
- * 平面顺序 L.real, L.imag, R.real, R.imag。一个实例对应一条播放流：seek/换歌/flush 必须 [reset]。
+ * FFT 4096, hop 1024, 2 frames per step (2048 samples); model input/output tensor
+ * layout [1, 4, 2049, 2], plane order L.real, L.imag, R.real, R.imag. One instance
+ * corresponds to one playback stream: seek / track change / flush must call [reset].
  */
 internal class StarryStreamDsp : AutoCloseable {
     private var handle: Long = nativeCreate()
@@ -13,12 +14,12 @@ internal class StarryStreamDsp : AutoCloseable {
         if (handle != 0L) nativeReset(handle)
     }
 
-    /** 2048 帧交织立体声 PCM -> 模型输入张量（[INPUT_SIZE] 个 float）。 */
+    /** 2048 frames of interleaved stereo PCM -> model input tensor ([INPUT_SIZE] floats). */
     fun analyze(pcm: FloatArray, tensor: FloatArray) {
         if (handle != 0L) nativeAnalyze(handle, pcm, tensor)
     }
 
-    /** 模型输出张量 -> 2048 帧人声 PCM（交织立体声，[BLOCK] * 2）。 */
+    /** Model output tensor -> 2048 frames of vocal PCM (interleaved stereo, [BLOCK] * 2). */
     fun synthesize(tensor: FloatArray, vocal: FloatArray) {
         if (handle != 0L) nativeSynthesize(handle, tensor, vocal)
     }
@@ -37,7 +38,7 @@ internal class StarryStreamDsp : AutoCloseable {
     private external fun nativeSynthesize(handle: Long, tensor: FloatArray, vocal: FloatArray)
 
     internal companion object {
-        /** 与 StarryStream v1 训练/导出配置一致。 */
+        /** Matches the StarryStream v1 training/export configuration. */
         const val SAMPLE_RATE = 44_100
         const val BLOCK = 2_048
         const val LATENCY_SAMPLES = 6_144

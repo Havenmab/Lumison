@@ -8,21 +8,27 @@ import kotlin.math.floor
 import kotlin.math.sin
 
 /**
- * StarryStream v1 的杜比全景声（多声道）人声掩码阶段。
+ * StarryStream v1 multi-channel vocal-mask stage for the Dolby Atmos path.
  *
- * 模型只吃 44.1 kHz 立体声；E-AC-3 JOC 解码出的 7.1.4（12 声道）PCM 先逐声道重采样进
- * 44.1 kHz 模型域（[StarryMaskResampler]），再把 BS.775 立体声下混（[StarryMaskDownmix]）
- * 送给 [StarryStreamDsp]/[StarryStreamModel]。模型返回的 `vocals_stft` 与延迟对齐的立体声
- * 输入 STFT 一起推出每 bin/帧一个标量 mask，原生侧把同一个 mask 套用到**每个**声道的
- * STFT 上再做 iSTFT/重叠相加：得到每个声道的人声分量，混音时按强度减掉，空间布局不变。
+ * The model only takes 44.1 kHz stereo; 7.1.4 (12-channel) PCM decoded from E-AC-3
+ * JOC is first resampled per channel into the 44.1 kHz model domain
+ * ([StarryMaskResampler]), then a BS.775 stereo downmix ([StarryMaskDownmix]) is fed
+ * to [StarryStreamDsp]/[StarryStreamModel]. The model's `vocals_stft`, together with
+ * the delay-aligned stereo input STFT, yields one scalar mask per bin/frame; the
+ * native side applies that same mask to the STFT of **every** channel before
+ * iSTFT/overlap-add. This produces each channel's vocal component, which mixing
+ * subtracts according to the level while preserving the spatial layout.
  *
- * 网格与 [StarryStreamDsp] 完全一致：44.1 kHz、FFT 4096、hop 1024、每块 2048 帧（2 帧）、
- * 周期 Hann、ortho FFT；模型输出块对应歌曲绝对位置 `[start - 6144, start - 4096)`
- * （iSTFT 3072 + 模型 3 帧前瞻 3072），与立体声路径的 [StarryStreamDsp.LATENCY_SAMPLES] 一致。
- * 调用方把 `out` 写在 stem ring 的 `start - 6144` 位置即可，与立体声路径相同。
+ * The grid matches [StarryStreamDsp] exactly: 44.1 kHz, FFT 4096, hop 1024, 2048
+ * frames per block (2 frames), periodic Hann, ortho FFT; the model output block
+ * corresponds to absolute song positions `[start - 6144, start - 4096)` (iSTFT 3072
+ * + model 3-frame lookahead 3072), consistent with the stereo path's
+ * [StarryStreamDsp.LATENCY_SAMPLES]. The caller simply writes `out` at position
+ * `start - 6144` in the stem ring, same as the stereo path.
  *
- * 声道顺序沿用 Android/Dolby 解码器惯例：FL, FR, FC, LFE, BL, BR, SL, SR, TFL, TFR, TBL, TBR；
- * 任意 ≥2 声道都走同一条 mask 链路（2 声道仍建议保留现有立体声直通路径）。
+ * Channel order follows the Android/Dolby decoder convention: FL, FR, FC, LFE, BL,
+ * BR, SL, SR, TFL, TFR, TBL, TBR; any >= 2 channels use the same mask path (for 2
+ * channels, keeping the existing direct stereo path is still recommended).
  */
 internal class StarryMaskDsp(val channels: Int) : AutoCloseable {
     private var handle: Long = if (channels >= 2) nativeCreate(channels) else 0L
@@ -32,20 +38,25 @@ internal class StarryMaskDsp(val channels: Int) : AutoCloseable {
         require(handle != 0L) { "StarryMaskDsp nativeCreate failed (channels=$channels)" }
     }
 
-    /** seek / flush / 重新 arm 时清零输入历史、下混历史与重叠相加尾部。 */
+    /** Zero the input history, downmix history, and overlap-add tail on seek / flush / re-arm. */
     fun reset() {
         val h = handle
         if (h != 0L) nativeReset(h)
     }
 
     /**
-     * 处理一块 44.1 kHz 多声道 PCM，输出 `[start - 6144, start - 4096)` 区间每个声道的人声分量。
+     * Process one block of 44.1 kHz multichannel PCM and output each channel's vocal
+     * component for `[start - 6144, start - 4096)`.
      *
-     * @param pcm 交织多声道 PCM，长度至少 `BLOCK * channels`，对应当前块 `[start, start + BLOCK)`。
-     * @param downmix 同一块的立体声下混（送进 [StarryStreamDsp.analyze] 的那份），长度至少 `BLOCK * 2`。
-     * @param vocalsStft 模型输出张量 `[TENSOR_SIZE]`，布局 `((plane * BINS + bin) * FRAMES + frame)`，
-     *                   plane = L.real, L.imag, R.real, R.imag。
-     * @param out 交织多声道人声分量，长度至少 `BLOCK * channels`，写到 stem ring 的 `start - 6144`。
+     * @param pcm interleaved multichannel PCM, at least `BLOCK * channels` long,
+     *            corresponding to the current block `[start, start + BLOCK)`.
+     * @param downmix stereo downmix of the same block (the one fed to
+     *                [StarryStreamDsp.analyze]), at least `BLOCK * 2` long.
+     * @param vocalsStft model output tensor `[TENSOR_SIZE]`, layout
+     *                   `((plane * BINS + bin) * FRAMES + frame)`, with
+     *                   plane = L.real, L.imag, R.real, R.imag.
+     * @param out interleaved multichannel vocal component, at least
+     *            `BLOCK * channels` long, written to `start - 6144` in the stem ring.
      */
     fun apply(pcm: FloatArray, downmix: FloatArray, vocalsStft: FloatArray, out: FloatArray) {
         val h = handle
@@ -78,7 +89,7 @@ internal class StarryMaskDsp(val channels: Int) : AutoCloseable {
     )
 
     internal companion object {
-        /** 与 StarryStream v1 一致：44.1 kHz、FFT 4096/hop 1024、每块 2048 帧。 */
+        /** Matches StarryStream v1: 44.1 kHz, FFT 4096 / hop 1024, 2048 frames per block. */
         const val SAMPLE_RATE = 44_100
         const val CHANNELS = 2
         const val STEREO_CHANNELS = 2
@@ -86,13 +97,13 @@ internal class StarryMaskDsp(val channels: Int) : AutoCloseable {
         const val FRAMES = 2
         const val BINS = 2_049
 
-        /** 歌曲时间轴上的延迟拆分，便于处理器与文档对齐：3072 iSTFT + 3072 模型前瞻 = 6144。 */
+        /** Delay breakdown on the song timeline, keeping the processor and docs aligned: 3072 iSTFT + 3072 model lookahead = 6144. */
         const val STFT_DELAY = 3_072
         const val LOOKAHEAD = 3_072
         const val MODEL_DELAY = 6_144
         const val TENSOR_SIZE = 4 * BINS * FRAMES
 
-        /** 与处理器 MAX_CHANNELS 对齐（Atmos 7.1.4 是 12 声道，留余量到 16）。 */
+        /** Aligned with the processor's MAX_CHANNELS (Atmos 7.1.4 is 12 channels; headroom up to 16). */
         const val MAX_CHANNELS = 16
 
         init {
@@ -102,12 +113,16 @@ internal class StarryMaskDsp(val channels: Int) : AutoCloseable {
 }
 
 /**
- * 多声道 → 立体声下混（BS.775），只给模型看。
+ * Multichannel -> stereo downmix (BS.775), only for the model.
  *
- * 与旧 KaraokeVocalProcessor.downmixBlockLocked、LocalAudioDecoder 的 BS.775 下混保持同一组权重：
- * 中置 −3 dB、环绕 −6 dB、高度 −9 dB，LFE 不进下混，整体再乘 0.5 让模型看到的电平接近普通立体声。
- * 声道顺序按 Android/Dolby 解码器惯例：FL, FR, FC, LFE, BL, BR, [SL, SR], [TFL, TFR, TBL, TBR]。
- * 对任意 ≥2 声道都按同一规则工作；5.1/7.1/7.1.4 之外的非常规布局退化为同一映射。
+ * Uses the same weights as the legacy KaraokeVocalProcessor.downmixBlockLocked and
+ * LocalAudioDecoder BS.775 downmix: center -3 dB, surround -6 dB, height -9 dB, LFE
+ * excluded from the downmix, and the whole mix scaled by 0.5 so the model sees a
+ * level close to ordinary stereo.
+ * Channel order follows the Android/Dolby decoder convention: FL, FR, FC, LFE, BL,
+ * BR, [SL, SR], [TFL, TFR, TBL, TBR].
+ * Works for any >= 2 channels with the same rule; unusual layouts beyond
+ * 5.1/7.1/7.1.4 fall back to the same mapping.
  */
 internal object StarryMaskDownmix {
     const val STEREO_CHANNELS = 2
@@ -116,7 +131,10 @@ internal object StarryMaskDownmix {
     const val HEIGHT_WEIGHT = 0.35f
     const val DOWNMIX_SCALE = 0.5f
 
-    /** 把 `frames` 帧交织多声道 `pcm` 下混成交织立体声 `out`（长度至少 `frames * 2`）。 */
+    /**
+     * Downmix `frames` frames of interleaved multichannel `pcm` into interleaved
+     * stereo `out` (at least `frames * 2` long).
+     */
     fun block(pcm: FloatArray, frames: Int, channels: Int, out: FloatArray) {
         require(channels >= STEREO_CHANNELS) { "downmix requires at least 2 channels, got $channels" }
         require(frames >= 0) { "frames must be non-negative, got $frames" }
@@ -135,7 +153,7 @@ internal object StarryMaskDownmix {
                         left += CENTER_WEIGHT * sample
                         right += CENTER_WEIGHT * sample
                     }
-                    3 -> Unit // LFE 不参与下混
+                    3 -> Unit // LFE is excluded from the downmix
                     else -> {
                         val weight = if (channel >= 8) HEIGHT_WEIGHT else SURROUND_WEIGHT
                         if (channel % 2 == 0) left += weight * sample else right += weight * sample
@@ -149,27 +167,33 @@ internal object StarryMaskDownmix {
 }
 
 /**
- * N 声道版多相重采样器（交织多声道 float），用于多声道流在设备采样率与 44.1 kHz 模型域之间双向转换。
+ * N-channel polyphase resampler (interleaved multichannel float), used for
+ * bidirectional conversion of multichannel streams between the device sample rate
+ * and the 44.1 kHz model domain.
  *
- * 算法与 [PolyphaseResampler] 相同（Blackman 窗 sinc、32 抽头、512 相位 + 线性插值、行归一化），
- * 只是把声道数从固定 2 推广到任意 N，并把权重计算提到声道循环外（每个抽头算一次权重，复用给所有声道）。
- * 独立成类是为了让立体声路径的 [PolyphaseResampler] 完全不动；处理器只在 `channels > 2` 时使用本类。
+ * Same algorithm as [PolyphaseResampler] (Blackman-windowed sinc, 32 taps,
+ * 512 phases + linear interpolation, row normalization), but generalized from a
+ * fixed 2 channels to any N, with weight computation hoisted out of the channel
+ * loop (each tap's weight is computed once and reused for all channels). It is a
+ * separate class so the stereo path's [PolyphaseResampler] stays untouched; the
+ * processor only uses this class when `channels > 2`.
  *
- * 有状态：跨调用保留输入历史与小数相位，`process` 的输入可分块；[finish] 在流结束补零吐出尾巴；
- * [reset] 清空状态（seek/flush/换歌）。
+ * Stateful: input history and fractional phase persist across calls, `process` input
+ * can be chunked, [finish] feeds zeros and emits the tail at end of stream, and
+ * [reset] clears the state (seek/flush/track change).
  */
 internal class StarryMaskResampler(
     private val inputRate: Int,
     private val outputRate: Int,
     val channels: Int,
 ) {
-    /** 已喂入的输入帧数（含 [finish] 补的零）。 */
+    /** Number of input frames fed so far (including zeros appended by [finish]). */
     private var inputAbs = 0L
 
-    /** 已产出的输出帧数。 */
+    /** Number of output frames produced so far. */
     private var outputAbs = 0L
 
-    /** 输入历史环形缓冲：只需要最近 [TAPS] 帧。 */
+    /** Input-history ring buffer: only the most recent [TAPS] frames are needed. */
     private val history = FloatArray(TAPS * channels)
     private var historyStart = 0
     private var historyLen = 0
@@ -177,10 +201,11 @@ internal class StarryMaskResampler(
 
     private val ratio = inputRate.toDouble() / outputRate.toDouble()
 
-    /** [phase][tap] 系数表；相位是小数输入位置的量化。 */
+    /** [phase][tap] coefficient table; phase quantizes the fractional input position. */
     private val table = Array(PHASES + 1) { FloatArray(TAPS) }
 
-    // 必须放在所有属性之后：Kotlin 按声明顺序初始化，init 里用到 history/table 时它们得已经就绪。
+    // Must stay after all properties: Kotlin initializes in declaration order, so
+    // history/table must already exist when init uses them.
     init {
         require(inputRate > 0 && outputRate > 0) { "rates must be positive" }
         require(channels > 0) { "channels must be positive, got $channels" }
@@ -189,9 +214,11 @@ internal class StarryMaskResampler(
     }
 
     /**
-     * 消费 [frames] 帧输入，写出最多 `output.size / channels` 帧输出，返回实际写出的帧数。
-     * 输出可能少于输入（降采样）或多于输入（升采样）；没算到输出的输入留在历史里，
-     * 调用方不需要对齐块边界。
+     * Consume [frames] input frames, write at most `output.size / channels` output
+     * frames, and return the number actually written.
+     * Output may be fewer frames than input (downsampling) or more (upsampling);
+     * input that did not produce output stays in the history, and callers do not need
+     * to align block boundaries.
      */
     fun process(input: FloatArray, frames: Int, output: FloatArray): Int {
         require(frames >= 0) { "frames must be non-negative, got $frames" }
@@ -210,7 +237,9 @@ internal class StarryMaskResampler(
             }
             if (inputAbs <= lastNeeded) break
             if (base - HALF + 1 < historyAbsStart) {
-                // 输出位置落到输入历史之外（上游一次喂太多或刚刚 reset）：该帧出静音并追上输出游标。
+                // The output position fell outside the input history (upstream fed too
+                // much at once or just reset): emit silence for this frame and advance the
+                // output cursor.
                 Arrays.fill(output, produced * channels, produced * channels + channels, 0f)
                 produced++
                 outputAbs++
@@ -220,7 +249,8 @@ internal class StarryMaskResampler(
             produced++
             outputAbs++
         }
-        // 没算到输出的输入也要进历史：小数相位与后续块的连续性靠它。
+        // Input that did not produce output must still enter the history: fractional
+        // phase and continuity with later blocks depend on it.
         while (consumed < frames) {
             append(input, consumed * channels)
             consumed++
@@ -230,8 +260,9 @@ internal class StarryMaskResampler(
     }
 
     /**
-     * 流结束时把滤波器尾巴吐出来：补齐到 `floor(inputFrames * out/in)` 帧，多出来的部分喂零。
-     * 不调用它，一段音频的末尾会少掉几个样本（sinc 核需要“未来”的输入）。
+     * Emit the filter tail at end of stream: fill up to `floor(inputFrames * out/in)`
+     * frames, feeding zeros for the extra input. Without this call, the end of a
+     * segment would lose a few samples (the sinc kernel needs "future" input).
      */
     fun finish(output: FloatArray): Int {
         val expected = floor(inputAbs.toDouble() * outputRate / inputRate).toLong()
@@ -264,7 +295,10 @@ internal class StarryMaskResampler(
         primeHistory()
     }
 
-    /** 历史缓冲先填满 [TAPS] 帧零（绝对位置 -TAPS … -1），与真实播放“从静音开始”一致。 */
+    /**
+     * Pre-fill the history buffer with [TAPS] frames of zeros (absolute positions
+     * -TAPS ... -1), matching the real playback semantics of "starting from silence".
+     */
     private fun primeHistory() {
         Arrays.fill(history, 0f)
         historyStart = 0
@@ -308,7 +342,7 @@ internal class StarryMaskResampler(
         val current = table[phase]
         val next = table[phase + 1]
 
-        // 与 PolyphaseResampler 同一套权重；这里每个抽头只算一次权重，再套用到所有声道。
+        // Same weights as PolyphaseResampler; here each tap's weight is computed once and then applied to all channels.
         val firstAbsolute = base - HALF + 1
         var slot = ((historyStart + (firstAbsolute - historyAbsStart)) % TAPS).toInt()
         if (slot < 0) slot += TAPS
@@ -329,14 +363,14 @@ internal class StarryMaskResampler(
     }
 
     private fun buildTable() {
-        // 升采样时截止在输入奈奎斯特，降采样时压到输出奈奎斯特：两个方向都不混叠。
+        // Upsampling cuts off at the input Nyquist, downsampling at the output Nyquist: neither direction aliases.
         val cutoff = minOf(1.0, outputRate.toDouble() / inputRate.toDouble())
         for (phase in 0..PHASES) {
             val fraction = phase.toDouble() / PHASES
             val row = table[phase]
             var sum = 0.0
             for (tap in 0 until TAPS) {
-                // 抽头 tap 对应的输入样本离插值点的小数距离。
+                // Fractional distance from the input sample for tap `tap` to the interpolation point.
                 val offset = fraction + (HALF - 1) - tap
                 val window = if (abs(offset) <= HALF) {
                     0.42 + 0.5 * cos(PI * offset / HALF) + 0.08 * cos(2 * PI * offset / HALF)
@@ -359,7 +393,7 @@ internal class StarryMaskResampler(
         const val TAPS = 32
         const val HALF = TAPS / 2
 
-        /** 相位量化级数：512 级 + 线性插值，44.1 kHz 下相位误差 < 0.02 个样本。 */
+        /** Phase quantization: 512 steps plus linear interpolation; phase error < 0.02 sample at 44.1 kHz. */
         const val PHASES = 512
     }
 }

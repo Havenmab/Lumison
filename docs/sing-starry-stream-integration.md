@@ -51,7 +51,7 @@
 | MIXED_INT8 t1 | 28.8 / 29.6 ms | 1.61x / 1.57x |
 | MIXED_INT8 t4 | 32.4 / 39.0 ms | 1.43x / 1.19x |
 
-预算 46.44 ms/块；STFT/iSTFT 各约 0.1 ms，瓶颈是模型。详细 POC 记录见 `poc/TFLITE_POC_RESULTS.md`。
+预算 46.44 ms/块；STFT/iSTFT 各约 0.1 ms，瓶颈是模型。POC 阶段的模型转换、量化对比与基准测试记录不再随分支保留（原 `poc/` 与 benchmark 脚本/workflow 已清理，可在 git 历史中查看）。
 
 ## 构建与验证
 

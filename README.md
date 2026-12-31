@@ -30,8 +30,9 @@ Lumison 是基于 [MeiloX](https://github.com/MeiloX/MeiloX) 改造的第三方 
 
 ### 唱歌
 
-- 播放器内唱歌按钮与滑块实时调节人声衰减。
-- 支持 44.1 / 48 / 96 / 192 kHz 重采样。
+- 内置 [StarryStream](https://github.com/MeteorProject/StarryStream) 流式人声分离引擎（混合 INT8，LiteRT）。
+- 播放器内的唱歌按钮和滑块可开关唱歌功能，或调节人声消除强度。
+- 支持 44.1 / 48 / 96 / 192 kHz 重采样；支持 Dolby Atmos 的人声消除。
 
 ### 歌词与界面
 
@@ -100,11 +101,11 @@ app/                     Android 应用模块
     widget/                桌面小组件
     mcp/                   本地 MCP 服务
   src/main/java/app/cadence/backend/   vendored Cadence 后端
-  src/main/cpp/            StarryStream DSP、kissfft 与 native 音频输出
+  src/main/cpp/            StarryStream DSP / 多声道掩码、kissfft 与 native 音频输出
 automix/                 自动过渡决策、规划与调度模块
 lyrics/                  LyricKt 歌词模块
 docs/                    接入记录、实测报告与排障文档
-scripts/                 引擎库拉取、CI 与签名辅助脚本
+scripts/                 引擎库拉取、CI、签名与诊断辅助脚本
 ```
 
 ## 致谢

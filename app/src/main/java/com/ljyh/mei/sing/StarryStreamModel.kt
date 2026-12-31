@@ -10,12 +10,14 @@ import org.tensorflow.lite.Tensor
 import timber.log.Timber
 
 /**
- * StarryStream v1（bottleneck 混合 INT8）的 LiteRT/TFLite 会话。
+ * LiteRT/TFLite session for StarryStream v1 (bottleneck mixed INT8).
  *
- * 模型是显式状态图：10 个输入（stft + 9 个状态）、11 个输出（vocals_stft + vocal_prob + 9 个新状态）。
- * 状态按位置绑定（与导出时的 wrapper 参数顺序一致）：
- * in_delay, s1, s2, s3, bn_conv, bn_gru, la_k, la_v, la_valid。
- * 必须跨块传递；[reset] 清零所有状态，seek/换歌/flush/重新进入时调用。
+ * The model is an explicit state graph: 10 inputs (stft + 9 states), 11 outputs
+ * (vocals_stft + vocal_prob + 9 new states). States are bound positionally
+ * (matching the export wrapper's parameter order):
+ * in_delay, s1, s2, s3, bn_conv, bn_gru, la_k, la_v, la_valid.
+ * They must be carried across blocks; [reset] zeroes all states and is called on
+ * seek / track change / flush / re-entering separation.
  */
 internal class StarryStreamModel(
     modelFile: File,
@@ -64,7 +66,10 @@ internal class StarryStreamModel(
         )
     }
 
-    /** 一块频谱 -> 一块人声频谱。数组长度至少为 [StarryStreamDsp.INPUT_SIZE] / [StarryStreamDsp.OUTPUT_SIZE]。 */
+    /**
+     * One spectrum block -> one vocal spectrum block. Arrays must be at least
+     * [StarryStreamDsp.INPUT_SIZE] / [StarryStreamDsp.OUTPUT_SIZE] long.
+     */
     fun process(spectralIn: FloatArray, spectralOut: FloatArray) {
         require(spectralIn.size >= StarryStreamDsp.INPUT_SIZE) { "Input tensor too small" }
         require(spectralOut.size >= StarryStreamDsp.OUTPUT_SIZE) { "Output tensor too small" }
@@ -83,7 +88,7 @@ internal class StarryStreamModel(
         useA = !useA
     }
 
-    /** 清零全部循环状态：seek、换歌、flush、重新进入分离时调用。 */
+    /** Zero all recurrent states: called on seek, track change, flush, and re-entering separation. */
     fun reset() {
         Arrays.fill(zeroScratch, 0f)
         for (buffer in statesA) zeroBuffer(buffer)

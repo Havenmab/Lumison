@@ -12,7 +12,10 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import timber.log.Timber
 
-/** 唱歌（人声分离）的设置快照。level 是"人声保留比例"：1 = 原声，0 = 只剩伴奏。 */
+/**
+ * Karaoke (vocal separation) settings snapshot. level is the "vocal retention
+ * ratio": 1 = original, 0 = accompaniment only.
+ */
 internal data class KaraokeSettings(
     val enabled: Boolean = false,
     val level: Float = DEFAULT_LEVEL,
@@ -20,34 +23,49 @@ internal data class KaraokeSettings(
     companion object {
         const val DEFAULT_LEVEL = 1f
 
-        /** 滑块视觉上的最低位置（约 6.4%）。音频侧把"到底"当成 0，见 vocalGainFor。 */
+        /** Lowest visual slider position (about 6.4%). The audio side treats "all the way down" as 0, see vocalGainFor. */
         const val MIN_LEVEL = 10f / 156f
     }
 }
 
 /**
- * StarryStream v1 实时人声分离，常驻在 Media3 的 AudioProcessor 链里。
+ * StarryStream v1 real-time vocal separation, resident in the Media3 AudioProcessor
+ * chain.
  *
- * 模型是 44.1 kHz 立体声、每步 2048 样本（2 帧 STFT，hop 1024）、9 个显式循环状态；
- * native STFT/iSTFT 走 kissfft（[StarryStreamDsp]），推理走 LiteRT/TFLite（[StarryStreamModel]）。
+ * The model is 44.1 kHz stereo, 2048 samples per step (2 STFT frames, hop 1024),
+ * with 9 explicit recurrent states; native STFT/iSTFT uses kissfft
+ * ([StarryStreamDsp]) and inference uses LiteRT/TFLite ([StarryStreamModel]).
  *
- * 处理策略沿用之前实时唱歌管线的约束：
+ * The processing strategy carries over the constraints of the earlier real-time
+ * karaoke pipeline:
  *
- * 1. **输出格式永远等于输入格式**。模型吃 44.1 kHz：立体声路径的其它采样率由 [PolyphaseResampler]
- *    在内部双向重采样；多声道（Dolby Atmos，2..16 声道）由 [StarryMaskResampler] 逐声道双向重采样，
- *    再用 BS.775 立体声下混喂模型，并把 [StarryMaskDsp] 算出的标量 mask 套到每个声道；
- *    而不是把输出报成 44.1 kHz 交给 Media3（避免 sink 重建导致的硬停顿）。
- * 2. **推理在独立线程**。queueInput 只做"把输入压进 ring + 取出已经算好的帧"；
- *    一块 2048 帧（46.44 ms）的推理压在播放线程上会掉帧。
- * 3. **块间天然连续**。[StarryStreamDsp] 自带 3072 样本分析历史与重叠相加尾部，相邻块无缝衔接。
- *    混音用 `in - (1-level) * vocal`：level=1 时逐样本等于原声，开关与强度变化只是增益变化。
- * 4. **只输出人声轨已经算到的帧**。读取游标上限是 `min(已写入原声, 人声轨已就绪)`，
- *    等不到就先少给 sink 一点数据；只有模型持续落后 [STARVE_LIMIT_MS] 才退回原声。
- * 5. **跟不上就淡出到原声**，重新进入分离时用 [WET_FADE_FRAMES] 淡入。
- * 6. **关闭后不回退到直通**。同一条流里一旦分离过就继续走"延迟 + 增益"路径（level 拉回 1
- *    等于逐样本原声），只有 flush（seek/换歌/换格式）才回到直通。
- * 7. 支持 2..16 声道：2 声道保持既有立体声路径；>2 声道（Atmos 7.1.4=12 声道）走多声道 mask 路径。
- *    格式/声道/采样率不受支持时仍在 [onConfigure] 整段旁路。
+ * 1. **Output format always equals input format.** The model consumes 44.1 kHz:
+ *    for the stereo path, other sample rates are resampled in both directions
+ *    internally by [PolyphaseResampler]; for multichannel (Dolby Atmos, 2..16
+ *    channels), [StarryMaskResampler] resamples each channel in both directions, a
+ *    BS.775 stereo downmix feeds the model, and the scalar mask computed by
+ *    [StarryMaskDsp] is applied to every channel. The output is never reported as
+ *    44.1 kHz to Media3 (avoiding the hard stall caused by a sink rebuild).
+ * 2. **Inference runs on a dedicated thread.** queueInput only pushes input into
+ *    the ring and pulls out frames that are already computed; a 2048-frame block
+ *    (46.44 ms) of inference on the playback thread would drop frames.
+ * 3. **Blocks are naturally continuous.** [StarryStreamDsp] carries a 3072-sample
+ *    analysis history and an overlap-add tail, so adjacent blocks join seamlessly.
+ *    Mixing uses `in - (1-level) * vocal`: at level=1 it equals the original sample
+ *    for sample, so toggles and level changes are just gain changes.
+ * 4. **Only emit frames the vocal stem has already computed.** The read cursor is
+ *    capped at `min(written original, vocal stem ready)`; if nothing is ready yet,
+ *    give the sink a little less data first, and fall back to the original only when
+ *    the model stays behind for [STARVE_LIMIT_MS].
+ * 5. **When behind, fade out to the original**, and fade in with [WET_FADE_FRAMES]
+ *    when re-entering separation.
+ * 6. **Turning off does not revert to pass-through.** Once a stream has been
+ *    separated, it keeps the "delay + gain" path (pulling level back to 1 equals the
+ *    original sample for sample); only flush (seek / track change / format change)
+ *    returns to pass-through.
+ * 7. Supports 2..16 channels: 2 channels keep the existing stereo path; more than 2
+ *    (Atmos 7.1.4 = 12 channels) use the multichannel mask path. Unsupported format
+ *    / channels / sample rate still bypass the whole stage in [onConfigure].
  */
 @UnstableApi
 internal class KaraokeVocalProcessor(
@@ -55,12 +73,12 @@ internal class KaraokeVocalProcessor(
     private val modelProvider: () -> File,
 ) : BaseAudioProcessor() {
 
-    // ---- 配置：onConfigure 决定 ----
+    // ---- Configuration: decided by onConfigure ----
     private var encoder = C.ENCODING_PCM_16BIT
     private var inputRate = StarryStreamDsp.SAMPLE_RATE
     private var frameBytes = CHANNELS * Short.SIZE_BYTES
 
-    // ---- 模型采样率（44.1 kHz）域的引擎状态：全部由 lock 保护 ----
+    // ---- Engine state in the model sample-rate (44.1 kHz) domain: all guarded by lock ----
     private val lock = ReentrantLock()
     private val work = lock.newCondition()
     private val inferenceLock = ReentrantLock(true)
@@ -78,7 +96,10 @@ internal class KaraokeVocalProcessor(
     @Volatile private var engaged = false
     @Volatile private var endOfStream = false
 
-    /** 人声轨是否已经和读取游标对上：false 时输出原声，等 worker 从 `outRead` 重新对齐。 */
+    /**
+     * Whether the vocal stem has aligned with the read cursor: when false, output the
+     * original and wait for the worker to re-align from `outRead`.
+     */
     @Volatile private var stemArmed = false
     private var armRequested = false
     private var worker: Thread? = null
@@ -88,46 +109,59 @@ internal class KaraokeVocalProcessor(
     @Volatile private var engineLoading = false
     @Volatile private var engineFailed = false
 
-    /** 设备采样率下的帧计数：进多少吐多少，长曲不漂。 */
+    /** Frame count at the device sample rate: as many frames out as in, so long tracks do not drift. */
     private var sourceFrames = 0L
     private var outputFrames = 0L
 
-    // 立体声路径（channels == 2）：PolyphaseResampler；多声道路径（channels > 2）：StarryMaskResampler。
+    // Stereo path (channels == 2): PolyphaseResampler; multichannel path (channels > 2): StarryMaskResampler.
     private var down: PolyphaseResampler? = null
     private var up: PolyphaseResampler? = null
     private var downMulti: StarryMaskResampler? = null
     private var upMulti: StarryMaskResampler? = null
 
-    /** 多声道 mask 阶段（channels > 2 时创建；立体声路径为 null）。 */
+    /** Multichannel mask stage (created when channels > 2; null on the stereo path). */
     private var maskDsp: StarryMaskDsp? = null
-    /** 多声道块 → 立体声下混（44.1 kHz 模型域），每块由 StarryMaskDownmix.block 填充。 */
+    /** Multichannel block -> stereo downmix (44.1 kHz model domain), filled per block by StarryMaskDownmix.block. */
     private var downmix = FloatArray(StarryStreamDsp.BLOCK * 2)
 
     private var gain = 1f
     private var wetFadeStart = Long.MIN_VALUE
 
-    // ---- 播放线程独占的缓冲 ----
+    // ---- Buffers owned exclusively by the playback thread ----
     private var source = FloatArray(0)
     private var bufModel = FloatArray(0)
     private var devMix = FloatArray(0)
 
-    /** 当前流的声道数：2 = 立体声直通模型；>2 = Dolby Atmos 等多声道 PCM（2..MAX_CHANNELS）。 */
+    /**
+     * Channel count of the current stream: 2 = stereo path straight to the model;
+     * >2 = multichannel PCM such as Dolby Atmos (2..MAX_CHANNELS).
+     */
     private var channels = CHANNELS
 
-    /** ring 的帧容量与帧掩码（ringFrames 必须是 2 的幂；ring 是 44.1 kHz 模型域，索引按帧计）。 */
+    /**
+     * Ring frame capacity and frame mask (ringFrames must be a power of two; the ring
+     * is in the 44.1 kHz model domain and indexed in frames).
+     */
     private var ringFrames = RING_FRAMES
     private var ringFrameMask = (RING_FRAMES - 1).toLong()
 
     /**
-     * ring 槽位基址：帧位置 -> 该帧首声道的下标。
-     * 不能用 `(ringFrames*channels-1)` 当掩码（12 声道时不是 2 的幂，旧 Atmos 实现的隐患）。
+     * Ring slot base: frame position -> index of that frame's first channel.
+     * `(ringFrames*channels-1)` cannot be used as the mask (not a power of two for 12
+     * channels; a hazard in the old Atmos implementation).
      */
     private fun ringBase(position: Long): Int = ((position and ringFrameMask) * channels).toInt()
 
-    /** 单次最多输出帧数：多声道用较小的 [MULTICHANNEL_OUT_FRAMES]，避免 12 声道大缓冲。 */
+    /**
+     * Maximum frames output per call: multichannel uses the smaller
+     * [MULTICHANNEL_OUT_FRAMES] to avoid a large 12-channel buffer.
+     */
     private fun outCapFrames(): Int = if (channels > CHANNELS) MULTICHANNEL_OUT_FRAMES else MAX_OUT_FRAMES
 
-    /** 清空 ring 积压的阈值：多声道 ring 是 2^17（2.97 s），4 s 阈值永远不可达，改用 ring 的一半。 */
+    /**
+     * Threshold for clearing ring backlog: the multichannel ring is 2^17 (2.97 s), so a
+     * 4 s threshold is unreachable; use half the ring instead.
+     */
     private val drainThreshold: Long get() = if (channels > CHANNELS) ringFrames / 2L else DRAIN_THRESHOLD_FRAMES
 
     private var mixModel = FloatArray(MAX_OUT_FRAMES * CHANNELS)
@@ -138,45 +172,56 @@ internal class KaraokeVocalProcessor(
 
     private var eosTail: ByteBuffer? = null
 
-    /** 等不到人声轨的起始时刻（lock 保护）：超过 [STARVE_LIMIT_MS] 才退回原声。 */
+    /**
+     * Start time of waiting for the vocal stem (guarded by lock): fall back to the
+     * original only after [STARVE_LIMIT_MS].
+     */
     private var starveSinceMs = 0L
 
-    /** 最近一次 arm 的时刻/读取位置/块数：首个分词块就绪前给更宽的 starve 宽限，并用于打点。 */
+    /**
+     * Time / read position / block count of the most recent arm: grants a wider starve
+     * grace before the first stem block is ready, and is used for timing logs.
+     */
     private var armAtMs = 0L
     private var armRead = 0L
     private var armBlocks = 0
     private var firstStemsLogged = false
 
-    /** 上一次 flush/configure 的时刻，用来量"多久之后才重新有输出"（诊断开关延迟）。 */
+    /** Time of the last flush/configure, used to measure "how long until output resumes" (diagnoses toggle latency). */
     private var flushAtMs = 0L
     private var outputLogged = true
 
     /**
-     * 切换遮掩：开关时要 flush 掉 AudioTrack 里已排队的音频，而 seek 之后解码器往往从更早的
-     * sync/segment 位置重新起播，那一小段会被重放一遍。这里用一段静音把它盖住，随后淡入，
-     * 听感是"一个很短的停顿"，而不是"同一句话说了两遍"。
+     * Switch mask: toggling flushes audio already queued in AudioTrack, and after a seek
+     * the decoder often restarts from an earlier sync/segment position, so that short
+     * stretch is replayed. A silent stretch covers it here, followed by a fade-in, so
+     * it sounds like "a very short pause" instead of "the same sentence said twice".
      */
     @Volatile private var maskRequested = false
     private var maskFrames = 0L
     private var entryFadeFrames = 0L
 
-    // ---- 诊断 ----
+    // ---- Diagnostics ----
     @Volatile private var inferenceNanos = 0L
     @Volatile private var inferenceBlocks = 0L
     @Volatile private var dryFrames = 0L
 
-    /** 人声估计与输入的能量累计，用来算"模型在这段素材上找到了多少人声"。 */
+    /**
+     * Accumulated energy of the vocal estimate and the input, used to compute "how
+     * much vocal the model found in this material".
+     */
     @Volatile private var vocalEnergyAccumulator = 0.0
     @Volatile private var inputEnergyAccumulator = 0.0
 
-    // ---- 输出连续性诊断：定位"偶尔卡一下 + 爆音"到底出在哪一步 ----
+    // ---- Output continuity diagnostics: locate which step causes "occasional hitch + pop" ----
     @Volatile private var emptyOutputCalls = 0L
     @Volatile private var trimmedCalls = 0L
     @Volatile private var dryReentries = 0L
     @Volatile private var minReadableFrames = Long.MAX_VALUE
     @Volatile private var flowWindowStartMs = 0L
 
-    // ---- 流控/背压诊断：定位"加速/追赶"是否来自 ring 溢出丢帧或 starve 回退 ----
+    // ---- Flow-control/backpressure diagnostics: determine whether "speedup/catch-up"
+    // comes from ring overflow drops or starve fallback ----
     @Volatile private var ringDropCalls = 0L
     @Volatile private var ringDropFrames = 0L
     @Volatile private var starveFires = 0L
@@ -185,16 +230,18 @@ internal class KaraokeVocalProcessor(
     private var maxBacklogFrames = 0L
 
     /**
-     * 预加载模型：拨开关时先调一次，把资产复制 + LiteRT 会话建立挪到用户开始听之前，
-     * 免得第一次开启时先安静一大截。
+     * Preload the model: call once when toggling on so asset copy + LiteRT session
+     * creation happen before the user starts listening, avoiding a long silence on
+     * first enable.
      */
     fun preload() {
         ensureEngineAsync()
     }
 
     /**
-     * 请一次切换遮掩：开关时由播放服务在 seek 之前调用，flush 之后先出 [MASK_MS] 毫秒静音，
-     * 再 [ENTRY_FADE_MS] 毫秒淡入，用来盖掉 seek 重解码导致的那一小段重放。
+     * Request one switch mask: the playback service calls this before seek when
+     * toggling; after flush it emits [MASK_MS] ms of silence, then [ENTRY_FADE_MS] ms
+     * fade-in, covering the short replay caused by seek re-decoding.
      */
     fun requestSwitchMask() {
         maskRequested = true
@@ -208,7 +255,8 @@ internal class KaraokeVocalProcessor(
                 inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) &&
             inputAudioFormat.sampleRate in MIN_RATE..MAX_RATE
         if (!supported) {
-            // 仅不支持编码/采样率或声道数超出 2..MAX_CHANNELS 时整段旁路；多声道（Atmos）已支持。
+            // Only bypass the whole stage for unsupported encoding/sample rate or channel
+            // count outside 2..MAX_CHANNELS; multichannel (Atmos) is supported.
             Timber.tag(TAG).d(
                 "karaoke bypassed: %d Hz %d ch enc=%d (StarryStream supports 2..%d ch, 8k..192k)",
                 inputAudioFormat.sampleRate,
@@ -230,7 +278,7 @@ internal class KaraokeVocalProcessor(
         ringFrames = if (multichannel) MULTICHANNEL_RING_FRAMES else RING_FRAMES
         ringFrameMask = (ringFrames - 1).toLong()
         frameBytes = channels * if (encoder == C.ENCODING_PCM_FLOAT) Float.SIZE_BYTES else Short.SIZE_BYTES
-        // 换了格式/换了曲目：允许重新尝试加载模型。
+        // Format or track changed: allow another attempt to load the model.
         engineFailed = false
         try {
             inRing = FloatArray(ringFrames * channels)
@@ -252,7 +300,9 @@ internal class KaraokeVocalProcessor(
                     up = PolyphaseResampler(StarryStreamDsp.SAMPLE_RATE, inputRate)
                 }
             }
-            // 多声道 mask 阶段：锁外建新实例，再在推理锁内切换并释放旧实例（worker 只在推理锁内使用 maskDsp）。
+            // Multichannel mask stage: create the new instance outside the lock, then
+            // swap it in and release the old one under the inference lock (the worker
+            // uses maskDsp only under the inference lock).
             val newMask = if (multichannel) StarryMaskDsp(channels) else null
             inferenceLock.withLock {
                 val previousMask = maskDsp
@@ -261,7 +311,8 @@ internal class KaraokeVocalProcessor(
             }
             resetStreamState()
         } catch (error: Throwable) {
-            // onConfigure 抛异常会让 ExoPlayer 直接报播放错误：唱歌出问题绝不能拖垮播放。
+            // A throw from onConfigure makes ExoPlayer report a playback error directly:
+            // karaoke must never take playback down.
             Timber.tag(TAG).e(error, "karaoke configure failed; bypassing")
             closeMaskDsp()
             down = null
@@ -271,7 +322,7 @@ internal class KaraokeVocalProcessor(
             releaseEngine()
             return AudioProcessor.AudioFormat.NOT_SET
         }
-        // 关键：原样返回输入格式。sink 因此永远不需要为唱歌重建。
+        // Key: return the input format unchanged, so the sink never needs a rebuild for karaoke.
         Timber.tag(TAG).d(
             "karaoke ready: %d Hz %d ch enc=%d (StarryStream mixed INT8, target %d Hz)",
             inputRate,
@@ -303,7 +354,8 @@ internal class KaraokeVocalProcessor(
         try {
             processInputBuffer(inputBuffer, framesIn)
         } catch (error: Throwable) {
-            // 同样的理由：这里是播放线程，异常逃出去等于播放失败。降级成直通并记录一次。
+            // Same reasoning: this is the playback thread, and an escaping exception means
+            // playback failure. Degrade to pass-through and log once.
             Timber.tag(TAG).e(error, "karaoke queueInput failed; falling back to pass-through")
             active = false
             engaged = false
@@ -319,13 +371,14 @@ internal class KaraokeVocalProcessor(
         if (active) {
             engaged = true
             ensureEngineAsync()
-            // 人声轨没对齐就请求重新对齐：首播、重新打开、换歌后都走这一条。
+            // Request re-alignment when the vocal stem is not aligned: first playback,
+            // re-enable, and track change all take this path.
             lock.withLock {
                 if (!stemArmed && !armRequested) {
                     armRequested = true
                     work.signalAll()
                 }
-                // 重新打开时从"原声"开始渐变，避免一上来就按目标强度切进湿声。
+                // On re-enable, fade in from the original instead of jumping straight to the target wet level.
                 if (!wasActive) {
                     gain = 1f
                     flushAtMs = SystemClock.elapsedRealtime()
@@ -333,7 +386,8 @@ internal class KaraokeVocalProcessor(
                 }
             }
         } else if (wasActive) {
-            // 关掉推理后模型状态与音频时间轴就脱节了：下次打开必须重新对齐。
+            // After inference is turned off, the model state is out of sync with the audio
+            // timeline: re-enable must re-align.
             lock.withLock { stemArmed = false }
         }
         if (active != wasActive) {
@@ -343,25 +397,30 @@ internal class KaraokeVocalProcessor(
             )
         }
         if (!engaged && maskFrames <= 0L && entryFadeFrames <= 0L) {
-            // 本条流从没开过唱歌：逐字节直通，格式与长度都不动。
+            // Karaoke has never been on for this stream: byte-for-byte pass-through, format and length untouched.
             copyThrough(inputBuffer)
             return
         }
-        // 遮掩期间要能自己产出静音帧，所以走 ring 这条路（关闭状态下它等于原声直通）。
+        // While masking we must produce silent frames ourselves, so take the ring path
+        // (when off, it equals pass-through).
         engaged = true
 
         val ringUsedNow = inWrite - outRead
         val ringRoomNow = (ringFrames - ringUsedNow).coerceAtLeast(0L)
-        // 立体声用 PolyphaseResampler，多声道用 StarryMaskResampler；两者在输入率 != 44.1k 时都要按模型帧估算。
+        // Stereo uses PolyphaseResampler, multichannel uses StarryMaskResampler; both
+        // estimate model frames when inputRate != 44.1k.
         val resamplingDown = down != null || downMulti != null
         val nominalModelFrames = if (!resamplingDown) {
             framesIn.toLong()
         } else {
             (framesIn.toLong() * StarryStreamDsp.SAMPLE_RATE / inputRate).coerceAtLeast(1L)
         }
-        // 背压：ring 积压到水位后不再消费输入（保留 inputBuffer.remaining 让 Media3 下一拍重试），
-        // 同时下面仍从 ring 排出已就绪的人声轨，直到 backlog 排空。这样 Media3 的 sink 在无输出窗口
-        // 不会把解码器结果无限灌进 ring，也就不会触发 pushInputLocked 的丢帧（丢帧=内容跳段/听感加速）。
+        // Backpressure: once ring backlog reaches the watermark, stop consuming input
+        // (keep inputBuffer.remaining so Media3 retries on the next call) while still
+        // draining ready vocal-stem frames from the ring below until the backlog clears.
+        // This keeps Media3's sink from flooding the ring with decoder output during
+        // output-less windows, avoiding pushInputLocked frame drops (drops = skipped
+        // content / perceived speedup).
         val acceptFrames = acceptedInputFrames(framesIn, nominalModelFrames, ringUsedNow, ringRoomNow)
         val backpressured = acceptFrames < framesIn
         if (backpressured) {
@@ -392,7 +451,8 @@ internal class KaraokeVocalProcessor(
                 }
             }
         } else {
-            // 这次不消费输入（ring 满/到水位，或单帧不足以重采样）；输出只从已有 ring 读取。
+            // Do not consume input this call (ring full / at watermark, or too few frames to
+            // resample); output is read from the existing ring only.
             pushPcm = null
         }
 
@@ -401,20 +461,25 @@ internal class KaraokeVocalProcessor(
             if (framesModel > 0 && pushPcm != null) {
                 pushInputLocked(pushPcm, framesModel)
             }
-            // 只输出**人声轨已经算到**的帧。人声轨是每 46 ms 一整块（2048 帧）算出来的，
-            // 而 sink 大约每 20–50 ms 来要一次数据；如果把可用的都一次抽干，下一次调用就会
-            // 没有数据可给，听感就是"一跳一跳 + 恢复时爆音"。
-            // 所以每次只吐"刚推进来的量"的 1.5 倍，靠 ring 里的积压吸收块边界；积压超过 4 秒
-            // （暂停恢复/seek 之后）才放开快速排空。
+            // Only emit frames the **vocal stem has already computed**. The stem is
+            // computed in whole 2048-frame blocks every 46 ms, while the sink asks for
+            // data roughly every 20-50 ms; draining everything available at once leaves
+            // nothing for the next call, which sounds like "jumping + a pop on recovery".
+            // So each call emits only 1.5x the amount just pushed, letting ring backlog
+            // absorb block boundaries; only above 4 s of backlog (after pause/resume or
+            // seek) do we open up fast draining.
             val limit = if (!active || !stemArmed) inWrite else minOf(inWrite, stemReadyEnd)
             var readable = limit - outRead
             if (readable <= 0L && active) {
-                // 模型真的跟不上（正常一块 ~29 ms，留 250 ms 余量）：退回原声，别把 sink 饿死。
+                // The model really cannot keep up (a normal block is ~29 ms; 250 ms margin):
+                // fall back to the original rather than starving the sink.
                 val now = SystemClock.elapsedRealtime()
                 if (starveSinceMs == 0L) starveSinceMs = now
                 val waited = now - starveSinceMs
-                // arm 后的第一个块至少要 4 个 2048 块（8192 帧）才产出人声轨；这段宽限期内
-                // 先别按 250 ms 回退，否则新引擎冷启动会稳定误触发 starve（漏原声+空输出）。
+                // The first stem block after arm needs at least 4 blocks of 2048 (8192
+                // frames) before vocal stems are produced; during this grace period do not
+                // fall back at 250 ms, or a cold-started engine reliably triggers starve
+                // (missed original + empty output).
                 val armGrace = armAtMs != 0L && stemReadyEnd <= armRead
                 val limitMs = if (armGrace) STARVE_ARM_LIMIT_MS else STARVE_LIMIT_MS
                 if (waited >= limitMs) {
@@ -435,8 +500,9 @@ internal class KaraokeVocalProcessor(
                 starveSinceMs = 0L
             }
             val hardCap = outCapFrames().toLong()
-            // 一次最多只产出"这一拍真正能写进 sink 的量"，避免高解析度曲目重采样后
-            // 多出来的处理结果被丢掉、输出游标和重采样器状态对不上。
+            // Emit at most what this call can actually write to the sink, so extra
+            // processing results after resampling high-resolution tracks are not dropped
+            // and the output cursor stays consistent with the resampler state.
             val budgetDev = (sourceFrames - outputFrames).coerceAtLeast(0L)
             val budgetModel = if (down == null && up == null && downMulti == null && upMulti == null) {
                 budgetDev
@@ -445,7 +511,8 @@ internal class KaraokeVocalProcessor(
             }
             val backlog = inWrite - outRead
             if (backlog > maxBacklogFrames) maxBacklogFrames = backlog
-            // 背压时 framesModel 可能是 0 或部分值：用本拍应到输入量做基准，保证 backlog 排得动。
+            // Under backpressure framesModel may be 0 or partial: base it on the input due
+            // this call so the backlog can still drain.
             val capBasis = maxOf(framesModel.toLong(), nominalModelFrames)
             val smoothCap = capBasis + capBasis / 2
             val cap = if (backlog > drainThreshold) hardCap else minOf(smoothCap, hardCap)
@@ -459,7 +526,8 @@ internal class KaraokeVocalProcessor(
             if (wanted == 0) emptyOutputCalls++
             if (readable < minReadableFrames) minReadableFrames = readable
         }
-        // 每秒一条：只在真的出现空输出/被截断/掉回原声时才打，用来定位"卡一下 + 爆音"。
+        // One line per second, only when empty output / trimming / fallback to original
+        // actually occurred, to locate "hitch + pop".
         val nowMs = SystemClock.elapsedRealtime()
         if (nowMs - flowWindowStartMs >= 1_000L) {
             flowWindowStartMs = nowMs
@@ -504,8 +572,10 @@ internal class KaraokeVocalProcessor(
             }
         }
         if (framesOutModel == 0) {
-            // 这一拍没有可输出的人声轨（在攒第一块，或模型恰好还没算完）：先不给 sink 数据，
-            // AudioTrack 里的存量会盖过这几十毫秒，比塞原声好得多。
+            // No vocal stem available to output this call (accumulating the first block,
+            // or the model has not finished yet): give the sink no data for now. Queued
+            // audio in AudioTrack covers these tens of milliseconds, far better than
+            // stuffing in the original.
             replaceOutputBuffer(0).flip()
             return
         }
@@ -537,7 +607,8 @@ internal class KaraokeVocalProcessor(
                 produced = framesOutModel
             }
         }
-        // 输出帧数不超过已消费的源帧数：累计不漂移，段的末尾也不会多吐。
+        // Output frame count never exceeds consumed source frames: no cumulative drift,
+        // and no extra output at the end of a segment.
         val allowed = minOf((sourceFrames - outputFrames).coerceAtLeast(0L), produced.toLong()).toInt()
         if (allowed < produced) trimmedCalls++
         writeOutput(outPcm, allowed)
@@ -551,7 +622,8 @@ internal class KaraokeVocalProcessor(
             endOfStream = true
             work.signalAll()
         }
-        // 模型有 6144 样本的延迟，收尾要让它把最后几块算完，否则段尾会被截掉。
+        // The model has 6144 samples of latency; wrap-up must let it finish the last few
+        // blocks or the segment tail gets cut off.
         val deadline = SystemClock.elapsedRealtime() + EOS_WAIT_MS
         while (SystemClock.elapsedRealtime() < deadline) {
             val done = lock.withLock {
@@ -642,7 +714,7 @@ internal class KaraokeVocalProcessor(
         upMulti?.reset()
         eosTail = null
         armMaskIfRequested()
-        // 只有这里会和推理抢 dsp/model/maskDsp 的状态，用推理锁对齐。
+        // This is the only place that races inference on dsp/model/maskDsp state; align under the inference lock.
         inferenceLock.withLock {
             if (wasEngaged) {
                 dsp?.reset()
@@ -702,14 +774,16 @@ internal class KaraokeVocalProcessor(
     }
 
     // ------------------------------------------------------------------
-    // 混音与 IO
+    // Mixing and IO
     // ------------------------------------------------------------------
 
     /**
-     * 从 [outRead] 起渲染 [frames] 帧模型采样率（44.1 kHz）输出。
+     * Render [frames] frames of model-rate (44.1 kHz) output starting at [outRead].
      *
-     * `out = in - (1 - level) * vocal`：level=1 时逐样本等于原声，所以强度/开关都只是增益变化。
-     * 模型还没算到的位置输出原声；从"原声"重新进入"分离"时按 [WET_FADE_FRAMES] 淡入。
+     * `out = in - (1 - level) * vocal`: at level=1 it equals the original sample for
+     * sample, so level and toggle changes are just gain changes.
+     * Positions the model has not computed yet output the original; re-entering
+     * separation from "original" fades in with [WET_FADE_FRAMES].
      */
     private fun renderMixLocked(frames: Int) {
         val target = vocalGainFor(settings().level)
@@ -731,7 +805,7 @@ internal class KaraokeVocalProcessor(
                     mixModel[outBase + channel] = inRing[slotBase + channel] - amount * stemRing[slotBase + channel]
                 }
             } else {
-                // 没算到（或已关闭）：原声。重新进入分离时要重新淡入。
+                // Not computed yet (or disabled): original. Re-entering separation must fade in again.
                 if (canSeparate && wetFadeStart != Long.MIN_VALUE) dryReentries++
                 wetFadeStart = Long.MIN_VALUE
                 val slotBase = ringBase(position)
@@ -748,9 +822,11 @@ internal class KaraokeVocalProcessor(
     }
 
     /**
-     * 滑块位置 -> 实际的人声保留比例。
+     * Slider position -> effective vocal retention ratio.
      *
-     * 滑块视觉上留了一点余量（最底部是 [KaraokeSettings.MIN_LEVEL]，约 6.4%），但音频侧把"到底"当成 0。
+     * The slider leaves a little visual margin (the bottom is
+     * [KaraokeSettings.MIN_LEVEL], about 6.4%), but the audio side treats "all the
+     * way down" as 0.
      */
     private fun vocalGainFor(level: Float): Float {
         val bounded = level.coerceIn(0f, 1f)
@@ -758,9 +834,10 @@ internal class KaraokeVocalProcessor(
     }
 
     /**
-     * 把切换处的这一小段换成静音 + 淡入。
+     * Replace this short stretch at the switch with silence + fade-in.
      *
-     * 只在 flush/configure 之后的那一次请求里生效，长度由 [MASK_MS] 决定。
+     * Effective only for the single request after flush/configure; length is
+     * determined by [MASK_MS].
      */
     private fun applyMaskLocked(frames: Int) {
         if (maskFrames <= 0L && entryFadeFrames <= 0L) return
@@ -822,13 +899,19 @@ internal class KaraokeVocalProcessor(
     }
 
     /**
-     * 本次最多消费多少设备帧输入：返回 0 时保留 inputBuffer.remaining，让 Media3 的 sink 形成反压。
+     * Maximum device frames of input to consume this call: returning 0 keeps
+     * inputBuffer.remaining so Media3's sink applies backpressure.
      *
-     * Media3 的 sink 在处理器"吞掉输入但暂时不产输出"时不会停喂（handleBuffer 只要输入被消费就返回
-     * true），解码器会在人声轨未就绪的无输出窗口里把几秒音频灌进 ring；ring 满后只能丢帧，听感就是
-     * 内容被快进/跳段。这里把 ring 积压钳在 [BACKPRESSURE_FRAMES] 以内：ring 为空时允许整块进入
-     * （避免单块大于水位时永远消费不了），非空时只放行到水位的 headroom，并用 [ACCEPT_SAFETY_FRAMES]
-     * 给重采样相位取整留余量。排放输出不依赖输入消费，所以不会卡住 backlog 排空。
+     * Media3's sink does not stop feeding while the processor "swallows input but
+     * produces no output" (handleBuffer returns true as soon as input is consumed), so
+     * during an output-less window with the vocal stem not ready the decoder can pour
+     * seconds of audio into the ring; once full, the only option is dropping frames,
+     * which sounds like fast-forwarded content / skipped sections. Here ring backlog is
+     * clamped to [BACKPRESSURE_FRAMES]: when the ring is empty a whole block may enter
+     * (so a single block larger than the watermark is never stuck), when non-empty only
+     * headroom up to the watermark is admitted, and [ACCEPT_SAFETY_FRAMES] leaves
+     * margin for resampler phase rounding. Draining output does not depend on
+     * consuming input, so backlog draining never blocks.
      */
     private fun acceptedInputFrames(
         framesIn: Int,
@@ -845,7 +928,7 @@ internal class KaraokeVocalProcessor(
         val headroom = (softCap - ringUsed).coerceAtLeast(0L)
         val modelBudget = minOf(headroom, (ringRoom - ACCEPT_SAFETY_FRAMES).coerceAtLeast(0L))
         if (modelBudget <= 0L) return 0
-        // 立体声/多声道重采样器任一存在时都要把模型帧预算换算成设备帧。
+        // Whenever either stereo or multichannel resamplers exist, convert the model-frame budget to device frames.
         return if (down == null && downMulti == null) {
             minOf(framesIn.toLong(), modelBudget).toInt()
         } else {
@@ -899,20 +982,24 @@ internal class KaraokeVocalProcessor(
         (value.coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort()
 
     private fun ensureBufModel(framesIn: Int) {
-        // Long 运算：96/192 kHz 下 framesIn（如 buildTail 的 32768）乘采样率会溢出 Int。
+        // Long arithmetic: at 96/192 kHz, framesIn (e.g. 32768 from buildTail) times the sample rate overflows Int.
         val needed = (framesIn.toLong() * StarryStreamDsp.SAMPLE_RATE / inputRate + TAIL_SLACK_FRAMES).toInt()
         if (bufModel.size < needed * channels) bufModel = FloatArray(needed * channels)
     }
 
     private fun ensureDevMix(framesModel: Int) {
-        // Long 运算：32768 * 96000 在 Int 下溢出，devMix 不扩容会让 up.process 被旧容量截断。
+        // Long arithmetic: 32768 * 96000 overflows Int; if devMix did not grow, up.process
+        // would be truncated by the old capacity.
         val needed = (framesModel.toLong() * inputRate / StarryStreamDsp.SAMPLE_RATE + TAIL_SLACK_FRAMES).toInt()
         if (devMix.size < needed * channels) devMix = FloatArray(needed * channels)
     }
 
-    /** 流结束时把 ring 里剩下的帧（含重采样器尾巴）全部挤出来，别让曲尾少几十毫秒。 */
+    /**
+     * At end of stream, squeeze out all remaining frames in the ring (including
+     * resampler tails) so the track tail is not short by tens of milliseconds.
+     */
     private fun buildTail(): ByteBuffer? {
-        // 1. 下采样器尾巴：立体声用 PolyphaseResampler，多声道用 StarryMaskResampler（逐声道）。
+        // 1. Downsampler tail: stereo uses PolyphaseResampler, multichannel uses StarryMaskResampler (per channel).
         val downMultiSampler = downMulti
         if (downMultiSampler != null) {
             ensureBufModel(0)
@@ -927,8 +1014,10 @@ internal class KaraokeVocalProcessor(
         }
         var remaining = lock.withLock { (inWrite - outRead).coerceAtLeast(0L).toInt() }
         if (remaining <= 0) return null
-        // 输出缓冲按设备帧分配：重采样路径下 remaining（模型帧）经 up 后会变成 remaining * inputRate / 44100 帧；
-        // 之前按 remaining + 512 分配，48/96/192 kHz 在 EOS 仍有 backlog 时会 BufferOverflow。
+        // Output buffer is sized in device frames: on the resampling path, `remaining`
+        // (model frames) becomes remaining * inputRate / 44100 frames after `up`;
+        // previously allocating remaining + 512 caused BufferOverflow at EOS when
+        // 48/96/192 kHz still had backlog.
         val resamplingUp = up != null || upMulti != null
         val capacityFrames = if (!resamplingUp) {
             remaining + TAIL_SLACK_FRAMES * 2
@@ -972,7 +1061,7 @@ internal class KaraokeVocalProcessor(
             }
             remaining -= frames
         }
-        // 2. 上采样器尾巴：同样按立体声/多声道分支 finish。
+        // 2. Upsampler tail: likewise branch between stereo and multichannel for finish.
         val upMultiSampler = upMulti
         if (upMultiSampler != null) {
             ensureDevMix(0)
@@ -998,7 +1087,7 @@ internal class KaraokeVocalProcessor(
     }
 
     // ------------------------------------------------------------------
-    // 推理线程
+    // Inference thread
     // ------------------------------------------------------------------
 
     private fun ensureEngineAsync() {
@@ -1060,8 +1149,9 @@ internal class KaraokeVocalProcessor(
             }
         }
         worker = null
-        // 推理可能还在跑（join 超时）：等它出来再让调用方关闭 dsp/model。
-        inferenceLock.withLock { /* 对齐到推理边界 */ }
+        // Inference may still be running (join timed out): wait for it to exit before
+        // letting the caller close dsp/model.
+        inferenceLock.withLock { /* Align to the inference boundary */ }
     }
 
     private fun releaseEngine() {
@@ -1078,11 +1168,11 @@ internal class KaraokeVocalProcessor(
         try {
             block()
         } catch (_: Throwable) {
-            // 关闭失败没有补救动作：进程/流结束时会一起回收。
+            // A failed close has no remedy: the process/stream shutdown reclaims everything anyway.
         }
     }
 
-    /** 在推理锁内关闭并清空多声道 mask 阶段（onConfigure 旁路/失败、onReset）。 */
+    /** Close and clear the multichannel mask stage under the inference lock (onConfigure bypass/failure, onReset). */
     private fun closeMaskDsp() {
         inferenceLock.withLock {
             val previous = maskDsp
@@ -1157,16 +1247,19 @@ internal class KaraokeVocalProcessor(
     }
 
     /**
-     * 让模型从**当前读取位置**重新开始，块序列与读取游标严格对齐。
+     * Restart the model from the **current read position**, keeping the block
+     * sequence strictly aligned with the read cursor.
      *
-     * 重新打开唱歌、换歌之后都走这里：先把 dsp/model 的循环状态清零（否则上一段音频会以残响
-     * 形式漏进来），再令 `inProcessed = stemReadyEnd = outRead`。
+     * Re-enabling karaoke and changing tracks both take this path: first clear the
+     * dsp/model recurrent state (otherwise audio from the previous segment would leak
+     * in as a residual tail), then set `inProcessed = stemReadyEnd = outRead`.
      */
     private fun armStems() {
         inferenceLock.withLock {
             closeQuietly { dsp?.reset() }
             closeQuietly { model?.reset() }
-            // 多声道 mask 前端也有下混历史/重叠相加尾，重新对齐时一起清掉，避免上一段残留。
+            // The multichannel mask frontend also has downmix history / overlap-add tail;
+            // clear it on re-alignment too to avoid residue from the previous segment.
             closeQuietly { maskDsp?.reset() }
         }
         lock.withLock {
@@ -1192,7 +1285,10 @@ internal class KaraokeVocalProcessor(
         }
     }
 
-    /** 复制一块输入（不足补零）并跑一次推理。返回 false 表示引擎不可用。 */
+    /**
+     * Copy one block of input (zero-padding if short) and run one inference pass.
+     * Returns false when the engine is unavailable.
+     */
     private fun runInference(start: Long, blockGeneration: Long): Boolean {
         val engineDsp = dsp ?: return false
         val engineModel = model ?: return false
@@ -1218,8 +1314,9 @@ internal class KaraokeVocalProcessor(
         try {
             inferenceLock.withLock {
                 if (channelCount > CHANNELS) {
-                    // 模型只看立体声下混（44.1k）；maskDsp 用同一份下混历史与模型输出对齐到
-                    // [start - 6144, start - 4096)，再对每个声道的 STFT 套同一个标量 mask。
+                    // The model only sees the stereo downmix (44.1k); maskDsp uses the same
+                    // downmix history aligned with model output to [start - 6144, start - 4096),
+                    // then applies the same scalar mask to each channel's STFT.
                     val mask = maskDsp ?: return false
                     StarryMaskDownmix.block(block, StarryStreamDsp.BLOCK, channelCount, downmix)
                     engineDsp.analyze(downmix, spectralIn)
@@ -1273,10 +1370,12 @@ internal class KaraokeVocalProcessor(
     }
 
     /**
-     * 把这一块的人声写进 [stemRing] 的**绝对位置**。
+     * Write this block's vocal into [stemRing] at its **absolute position**.
      *
-     * StarryStream 的输出块覆盖 `[start - 6144, start - 4096)`：STFT/iSTFT 重叠相加带来 3072 样本
-     * 延迟，模型还有 3 帧（3072 样本）前瞻，合计 6144 样本；写入位置减去 [StarryStreamDsp.LATENCY_SAMPLES]。
+     * StarryStream's output block covers `[start - 6144, start - 4096)`: STFT/iSTFT
+     * overlap-add contributes 3072 samples of delay and the model adds 3 frames (3072
+     * samples) of lookahead, 6144 samples total; the write position is `start` minus
+     * [StarryStreamDsp.LATENCY_SAMPLES].
      */
     private fun writeStemsLocked(start: Long) {
         val first = start - StarryStreamDsp.LATENCY_SAMPLES
@@ -1322,7 +1421,8 @@ internal class KaraokeVocalProcessor(
         up?.reset()
         downMulti?.reset()
         upMulti?.reset()
-        // resetStreamState 在 onConfigure 里调用：避免持有 lock 时取推理锁（可能等待旧推理完成）。
+        // resetStreamState is called from onConfigure: avoid acquiring the inference lock
+        // while holding lock (it may wait for old inference to finish).
         inferenceLock.withLock { closeQuietly { maskDsp?.reset() } }
         eosTail = null
         armMaskIfRequested()
@@ -1335,46 +1435,55 @@ internal class KaraokeVocalProcessor(
         const val MAX_RATE = 192_000
         const val SHORT_TO_FLOAT = 1f / 32768f
 
-        /** 多声道上限：Atmos 是 7.1.4 的 12 声道，留一点余量给 16 声道变体。 */
+        /** Multichannel limit: Atmos is 12 channels (7.1.4); leave some headroom for 16-channel variants. */
         const val MAX_CHANNELS = 16
 
-        /** ring 容量（帧）：2^18 ≈ 5.9 s @44.1 kHz，够吸收一次上游大块突发。 */
+        /** Ring capacity (frames): 2^18 ~ 5.9 s at 44.1 kHz, enough to absorb one large upstream burst. */
         const val RING_FRAMES = 1 shl 18
 
-        /** 多声道 ring 容量（帧）：2^17 ≈ 2.97 s @44.1 kHz（12 声道两套 ring 约 12.6 MB）。 */
+        /** Multichannel ring capacity (frames): 2^17 ~ 2.97 s at 44.1 kHz (two rings for 12 channels, about 12.6 MB). */
         const val MULTICHANNEL_RING_FRAMES = 1 shl 17
 
-        /** 模型跟不上时，允许 sink 靠存量撑多久才退回原声。一块 ≈ 46 ms，留足余量。 */
+        /**
+         * How long the sink may coast on queued audio before falling back to the original
+         * when the model cannot keep up. One block ~ 46 ms; ample margin.
+         */
         const val STARVE_LIMIT_MS = 250L
 
-        /** arm 后首个分词块就绪前的 starve 宽限（毫秒）：StarryStream 需要 4 块/8192 帧才产出首块人声轨。 */
+        /**
+         * Starve grace (ms) before the first stem block is ready after arm: StarryStream
+         * needs 4 blocks / 8192 frames to produce the first vocal stem.
+         */
         const val STARVE_ARM_LIMIT_MS = 500L
 
-        /** 积压超过这个量（44.1 kHz 下 4 秒）就放开快速排空：暂停恢复、seek 之后 ring 里可能堆着好几秒音频。 */
+        /** Backlog above this (4 s at 44.1 kHz) enables fast draining: after pause/resume and seek the ring may hold several seconds of audio. */
         const val DRAIN_THRESHOLD_FRAMES = 4L * StarryStreamDsp.SAMPLE_RATE
 
-        /** ring 背压水位（44.1 kHz 下 2 秒）：超过它就不再消费输入，等 ring 排出已就绪的输出。 */
+        /** Ring backpressure watermark (2 s at 44.1 kHz): above it no more input is consumed, waiting for the ring to drain ready output. */
         const val BACKPRESSURE_FRAMES = 2L * StarryStreamDsp.SAMPLE_RATE
 
-        /** 接受输入时为 ring 留出的安全余量（帧）：吸收重采样相位取整。 */
+        /** Safety margin (frames) reserved in the ring when accepting input: absorbs resampler phase rounding. */
         const val ACCEPT_SAFETY_FRAMES = 2_048L
 
-        /** 单次最多输出多少帧：要能一次吃下上游的大块，否则 ring 会积压。 */
+        /** Maximum frames output per call: must swallow a large upstream block at once, otherwise the ring would build backlog. */
         const val MAX_OUT_FRAMES = 32_768
 
-        /** 多声道单次输出上限（帧）：12 声道下避免给 sink 过大缓冲（≈186 ms @44.1k）。 */
+        /** Multichannel per-call output cap (frames): avoids an oversized sink buffer with 12 channels (~186 ms at 44.1k). */
         const val MULTICHANNEL_OUT_FRAMES = 8_192
 
-        /** 强度变化与"重新进入分离"的渐变长度（44.1 kHz 下 20 ms）。 */
+        /** Fade length for level changes and "re-entering separation" (20 ms at 44.1 kHz). */
         const val WET_FADE_FRAMES = 882f
 
-        /** 强度一阶渐变的帧数（44.1 kHz 下 60 ms）：拖动滑块时够平滑，又不会明显跟不上手。 */
+        /**
+         * Frames for the first-order level ramp (60 ms at 44.1 kHz): smooth enough while
+         * dragging the slider, yet responsive enough to track the hand.
+         */
         const val GAIN_RAMP_FRAMES = 2_646f
 
-        /** 重采样器尾巴与余量。 */
+        /** Resampler tail and margin. */
         const val TAIL_SLACK_FRAMES = 256
 
-        /** 切换遮掩：静音长度与随后的淡入长度（44.1 kHz 下的帧数）。 */
+        /** Switch mask: silence length and the following fade-in length (frames at 44.1 kHz). */
         const val MASK_MS = 300L
         val MASK_FRAMES = MASK_MS * StarryStreamDsp.SAMPLE_RATE / 1000
         const val ENTRY_FADE_MS = 80L

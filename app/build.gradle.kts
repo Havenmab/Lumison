@@ -360,7 +360,7 @@ dependencies {
     implementation(libs.provider)
     implementation(libs.superlyricapi)
 
-    // StarryStream 推理（唱歌）：LiteRT/TFLite，仅打包 arm64-v8a，见 abiFilters。
+    // StarryStream inference (karaoke): LiteRT/TFLite, packaged for arm64-v8a only (see abiFilters).
     implementation("com.google.ai.edge.litert:litert:2.5.0")
     implementation(libs.zoomable)
     implementation(libs.timber)

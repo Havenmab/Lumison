@@ -7,30 +7,38 @@ import kotlin.math.floor
 import kotlin.math.sin
 
 /**
- * 有理比、加窗 sinc 重采样器（交织立体声 float）。
+ * Rational-ratio, windowed-sinc resampler (interleaved stereo float).
  *
- * 存在的理由：StarryStream 只吃 44.1 kHz，而播放管线通常跑在源采样率上（Apple Music 目录多是 44.1 kHz，
- * 无损还有 48/96/192）。用一对有状态的重采样器把这件事在处理器内部消化掉，于是 AudioProcessor 的输出格式
- * **永远等于输入格式**，Media3 不需要重建 sink：格式不变，重采样在这里做。
+ * Why it exists: StarryStream only accepts 44.1 kHz, while the playback pipeline
+ * usually runs at the source sample rate (Apple Music catalog is mostly 44.1 kHz;
+ * lossless also includes 48/96/192). A pair of stateful resamplers absorbs this
+ * inside the processor, so the AudioProcessor output format **always equals the
+ * input format** and Media3 never needs to rebuild the sink: the format does not
+ * change, and resampling happens here.
  *
- * 实现要点：
- * - 加窗 sinc（Blackman 窗）+ 相位表。每个输出样本落在输入的两个样本之间，用 32 抽头的
- *   sinc 核做小数延迟插值；相位量化到 [PHASES] 分之一，相邻相位之间线性插值。
- * - 每行系数归一化到 1：保证直流增益精确为 1，长时间播放不会累积电平漂移。
- * - 降采样时把截止频率压到输出奈奎斯特（`cutoff = out/in`），避免 96/192 kHz 音源混叠。
- * - 有状态：跨调用保留输入历史与小数相位，`process` 的输入可以任意分块。
+ * Implementation notes:
+ * - Windowed sinc (Blackman window) plus a phase table. Each output sample falls
+ *   between two input samples and uses a 32-tap sinc kernel for fractional-delay
+ *   interpolation; phase is quantized into [PHASES] steps with linear interpolation
+ *   between adjacent phases.
+ * - Each coefficient row is normalized to 1: DC gain stays exactly 1, so long
+ *   playback does not accumulate level drift.
+ * - For downsampling, the cutoff is lowered to the output Nyquist
+ *   (`cutoff = out/in`) to avoid aliasing on 96/192 kHz sources.
+ * - Stateful: input history and fractional phase persist across calls, so `process`
+ *   input can be split into arbitrary chunks.
  */
 internal class PolyphaseResampler(
     private val inputRate: Int,
     private val outputRate: Int,
 ) {
-    /** 已喂入的输入帧数（含 [finish] 补的零）。 */
+    /** Number of input frames fed so far (including zeros appended by [finish]). */
     private var inputAbs = 0L
 
-    /** 已产出的输出帧数。 */
+    /** Number of output frames produced so far. */
     private var outputAbs = 0L
 
-    /** 输入历史环形缓冲：只需要最近 [TAPS] 帧。 */
+    /** Input-history ring buffer: only the most recent [TAPS] frames are needed. */
     private val history = FloatArray(TAPS * CHANNELS)
     private var historyStart = 0
     private var historyLen = 0
@@ -38,10 +46,11 @@ internal class PolyphaseResampler(
 
     private val ratio = inputRate.toDouble() / outputRate.toDouble()
 
-    /** [phase][tap] 系数表；相位是小数输入位置的量化。 */
+    /** [phase][tap] coefficient table; phase quantizes the fractional input position. */
     private val table = Array(PHASES + 1) { FloatArray(TAPS) }
 
-    // 必须放在所有属性之后：Kotlin 按声明顺序初始化，init 里用到 history/table 时它们得已经就绪。
+    // Must stay after all properties: Kotlin initializes in declaration order, so
+    // history/table must already exist when init uses them.
     init {
         require(inputRate > 0 && outputRate > 0) { "rates must be positive" }
         buildTable()
@@ -49,10 +58,12 @@ internal class PolyphaseResampler(
     }
 
     /**
-     * 消费 [frames] 帧输入，写出最多 `output.size / 2` 帧输出，返回实际写出的帧数。
+     * Consume [frames] input frames, write at most `output.size / 2` output frames,
+     * and return the number actually written.
      *
-     * 输出可能少于输入（降采样）或多于输入（升采样）。写不完的输入会留在历史里，
-     * 下一次调用继续消费——调用方不需要对齐块边界。
+     * Output may be fewer frames than input (downsampling) or more (upsampling).
+     * Input that cannot be fully written stays in the history and is consumed on the
+     * next call: callers do not need to align block boundaries.
      */
     fun process(input: FloatArray, frames: Int, output: FloatArray): Int {
         val capacity = output.size / CHANNELS
@@ -69,8 +80,10 @@ internal class PolyphaseResampler(
             }
             if (inputAbs <= lastNeeded) break
             if (base - HALF + 1 < historyAbsStart) {
-                // 输出位置已经落到输入历史之外（上游一次喂了太多，或刚刚 reset）：这一帧没有样本
-                // 可用，出静音并让输出游标追上。以前这里会越界访问 history，96 kHz 曲目上崩过。
+                // The output position fell outside the input history (upstream fed too much
+                // at once, or just reset): no samples are available for this frame, so emit
+                // silence and advance the output cursor. This used to read past history and
+                // crashed on 96 kHz tracks.
                 output[produced * CHANNELS] = 0f
                 output[produced * CHANNELS + 1] = 0f
                 produced++
@@ -81,7 +94,8 @@ internal class PolyphaseResampler(
             produced++
             outputAbs++
         }
-        // 没算到输出的输入也要进历史：小数相位与后续块的连续性靠它。
+        // Input that did not produce output must still enter the history: fractional
+        // phase and continuity with later blocks depend on it.
         while (consumed < frames) {
             append(input[consumed * CHANNELS], input[consumed * CHANNELS + 1])
             consumed++
@@ -91,8 +105,9 @@ internal class PolyphaseResampler(
     }
 
     /**
-     * 流结束时把滤波器尾巴吐出来：补齐到 `floor(inputFrames * out/in)` 帧，多出来的部分喂零。
-     * 不调用它，一段音频的末尾会少掉几个样本（sinc 核需要"未来"的输入）。
+     * Emit the filter tail at end of stream: fill up to `floor(inputFrames * out/in)`
+     * frames, feeding zeros for the extra input. Without this call, the end of a
+     * segment would lose a few samples (the sinc kernel needs "future" input).
      */
     fun finish(output: FloatArray): Int {
         val expected = floor(inputAbs.toDouble() * outputRate / inputRate).toLong()
@@ -127,10 +142,13 @@ internal class PolyphaseResampler(
     }
 
     /**
-     * 历史缓冲先填满 [TAPS] 帧零（绝对位置 -TAPS … -1）。
+     * Pre-fill the history buffer with [TAPS] frames of zeros (absolute positions
+     * -TAPS ... -1).
      *
-     * 第一个输出样本的插值点要"看"到负索引的输入；把这些位置当成数字流的静音前导，
-     * 既避免越界，又和真实播放"从静音开始"的语义一致。
+     * The interpolation point of the first output sample needs to "see" negative
+     * input indices; treating those positions as silent preamble to the digital stream
+     * both avoids out-of-bounds access and matches the real playback semantics of
+     * "starting from silence".
      */
     private fun primeHistory() {
         java.util.Arrays.fill(history, 0f)
@@ -177,14 +195,14 @@ internal class PolyphaseResampler(
     }
 
     private fun buildTable() {
-        // 升采样时截止在输入奈奎斯特，降采样时压到输出奈奎斯特：两个方向都不混叠。
+        // Upsampling cuts off at the input Nyquist, downsampling at the output Nyquist: neither direction aliases.
         val cutoff = minOf(1.0, outputRate.toDouble() / inputRate.toDouble())
         for (phase in 0..PHASES) {
             val fraction = phase.toDouble() / PHASES
             val row = table[phase]
             var sum = 0.0
             for (tap in 0 until TAPS) {
-                // 抽头 tap 对应的输入样本离插值点的小数距离。
+                // Fractional distance from the input sample for tap `tap` to the interpolation point.
                 val offset = fraction + (HALF - 1) - tap
                 val window = if (abs(offset) <= HALF) {
                     0.42 + 0.5 * cos(PI * offset / HALF) + 0.08 * cos(2 * PI * offset / HALF)
@@ -208,7 +226,7 @@ internal class PolyphaseResampler(
         const val TAPS = 32
         const val HALF = TAPS / 2
 
-        /** 相位量化级数：512 级 + 线性插值，44.1 kHz 下相位误差 < 0.02 个样本。 */
+        /** Phase quantization: 512 steps plus linear interpolation; phase error < 0.02 sample at 44.1 kHz. */
         const val PHASES = 512
     }
 }
