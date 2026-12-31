@@ -49,10 +49,10 @@ internal class StarryStreamModel(
             "StarryStream expects $OUTPUT_COUNT outputs, got ${interpreter.outputTensorCount}"
         }
         for (i in 0 until INPUT_COUNT) {
-            verifyTensor(interpreter.getInputTensor(i), inputShapes[i], "input $i")
+            verifyTensor(interpreter.getInputTensor(i), INPUT_SHAPES[i], "input $i")
         }
         for (i in 0 until OUTPUT_COUNT) {
-            verifyTensor(interpreter.getOutputTensor(i), outputShapes[i], "output $i")
+            verifyTensor(interpreter.getOutputTensor(i), OUTPUT_SHAPES[i], "output $i")
         }
         stateSizes = IntArray(STATE_COUNT) { product(STATE_SHAPES[it]) }
         statesA = Array(STATE_COUNT) { directBuffer(stateSizes[it]) }
