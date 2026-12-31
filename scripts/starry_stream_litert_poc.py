@@ -219,7 +219,7 @@ def run_torch(wrapper, chunks, torch):
             out = wrapper(*args)
             state = [o.detach().clone() for o in out[2:]]
             results.append({"vocals_stft": out[0].detach().cpu().numpy(), "vocal_prob": out[1].detach().cpu().numpy()})
-    return results, state
+    return results, [s.detach().cpu().numpy() for s in state]
 
 
 def compare(ref_results, test_results, ref_states, test_states):
