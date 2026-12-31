@@ -149,13 +149,23 @@ internal object HiroSubPlayback {
 
     fun acquireCkc(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, authorization: HiroAuthorization, spc: ByteArray, keyUri: String, adamId: Long): ByteArray =
         protocol("apple_fps_failed") {
-            if (adamId != authorization.adamId && adamId != 0L || spc.isEmpty() || spc.size > 1_048_576 || !keyUri.startsWith("skd://") || keyUri.length > 16_384 || tokens.musicUserToken.isEmpty()) throw HiroError("apple_fps_failed")
+            if (adamId != authorization.adamId && adamId != 0L || spc.isEmpty() || spc.size > 1_048_576 || !keyUri.startsWith("skd://") || keyUri.length > 16_384 || tokens.musicUserToken.isEmpty()) {
+                Log.w(TAG, "FPS precheck failed: adam=$adamId authAdam=${authorization.adamId} spc=${spc.size} " +
+                    "keyOk=${keyUri.startsWith("skd://")} keyLen=${keyUri.length} mutLen=${tokens.musicUserToken.length}")
+                throw HiroError("apple_fps_failed")
+            }
             renew(client, session, authorization)
             if (adamId == authorization.adamId) authorization.inlineCkc?.let { return@protocol it.copyOf() }
             // This is Hiro's store FPS request, not the main-process Widevine/catalog transport.
             val body = JSONObject().put("guid", session.guid).put("offline", "true").put("adamId", adamId.toString())
                 .put("spc", HiroCrypto.b64(spc)).put("keyUri", keyUri).toString().toByteArray(Charsets.UTF_8)
-            val response = try { client.request(session, FPS, body, "POST", mapOf("Content-Type" to "application/json")) }
+            val response = try {
+                client.request(session, FPS, body, "POST", mapOf("Content-Type" to "application/json"))
+            } catch (failure: HiroError) {
+                Log.w(TAG, "FPS request error: ${failure.diagnostic} status=${failure.httpStatus} " +
+                    "network=${failure.networkFailure} for adam=$adamId")
+                throw failure
+            }
             finally { body.fill(0) }
             if (response.status != 200) {
                 Log.w(TAG, "FPS HTTP ${response.status} for adam=$adamId key=${keyUri.substringAfterLast('/')}")
@@ -239,9 +249,27 @@ internal object HiroSubPlayback {
         null -> null
         is ByteArray -> value.takeIf { it.isNotEmpty() }?.copyOf()
         is String -> if (value.isBlank()) null else try {
-            HiroCrypto.unb64(value.filterNot { it.isWhitespace() }).takeIf { it.isNotEmpty() } ?: throw HiroError("apple_fps_failed")
-        } catch (_: Exception) { throw HiroError("apple_fps_failed") }
-        else -> throw HiroError("apple_fps_failed")
+            decodeBase64(value).takeIf { it.isNotEmpty() } ?: throw HiroError("apple_fps_failed")
+        } catch (_: Exception) {
+            Log.w(TAG, "decodeBinary failed for base64 string (len=${value.length})")
+            throw HiroError("apple_fps_failed")
+        }
+        else -> {
+            Log.w(TAG, "decodeBinary unexpected type ${value.javaClass.simpleName}")
+            throw HiroError("apple_fps_failed")
+        }
+    }
+
+    /** Standard base64 first (Hiro's format), then URL-safe/no-padding variants used by some replies. */
+    private fun decodeBase64(text: String): ByteArray {
+        val cleaned = text.filterNot(Char::isWhitespace)
+        val padded = cleaned.trimEnd('=').let { it + "=".repeat((4 - it.length % 4) % 4) }
+        return try {
+            HiroCrypto.unb64(cleaned)
+        } catch (_: IllegalArgumentException) {
+            try { java.util.Base64.getDecoder().decode(padded) }
+            catch (_: IllegalArgumentException) { java.util.Base64.getUrlDecoder().decode(padded) }
+        }
     }
 
     private inline fun <T> protocol(diagnostic: String, operation: () -> T): T = try { operation() }
@@ -249,6 +277,7 @@ internal object HiroSubPlayback {
         if (failure.diagnostic in setOf("apple_login_cancelled", "apple_store_session_rejected")) throw failure
         // Keep download lease denials distinct from malformed FPS responses.
         if (failure.diagnostic == "apple_download_authorization_rejected") throw failure
+        Log.w(TAG, "$diagnostic wrapped ${failure.diagnostic} (status=${failure.httpStatus}, network=${failure.networkFailure})")
         throw HiroError(diagnostic, failure.httpStatus, failure.networkFailure)
     } catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
     catch (_: Exception) { throw HiroError(diagnostic) }
