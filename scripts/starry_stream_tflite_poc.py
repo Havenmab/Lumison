@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""StarryStream v1 TFLite/XNNPACK POC: convert explicit-state PyTorch wrapper to .tflite,
-verify parity, and attempt dynamic int8 quantization.
-"""
+"""StarryStream v1 TFLite/XNNPACK POC via onnx2tf flatbuffer_direct."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import platform
+import shutil
 import sys
 import time
 import traceback
@@ -21,7 +20,7 @@ STATE_SHAPES = (
     (1, 32, 96, 192), (1, 8, 96, 192), (1, 384, 64, 64), (1, 384, 64, 64), (1, 1, 1, 64),
 )
 STFT_SHAPE = (1, 4, 2049, 2)
-EXPECTED_CPK_SHA256 = "c02853ad16d929073114a53f604706ac026f42037acb8d623bfad4ed222e247b"
+EXPECTED_ONNX_SHA256 = "c6535d21ade67499a1604bcfcab72c1ace15a0f373640c5d1d81b2bb6bb3690f"
 
 
 def sha256_file(path: Path) -> str:
@@ -38,230 +37,324 @@ def synth_stft() -> np.ndarray:
     return (np.sin(x) * 0.08 + np.sin(x * 0.173) * 0.05).astype(np.float32).reshape(STFT_SHAPE)
 
 
-def load_starry(starry_dir: Path):
-    sys.path.insert(0, str(starry_dir))
-    from starry_stream.model import count_parameters, load_checkpoint
-    return count_parameters, load_checkpoint
+def load_audio_chunks(path: Path, tail_seconds: float = 2.0) -> list[np.ndarray]:
+    import soundfile as sf
+    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    if sr != 44100:
+        raise ValueError(f"{path}: sample rate {sr} != 44100")
+    mix = np.ascontiguousarray(data.T.astype(np.float32))
+    tail = mix[:, max(0, mix.shape[1] - int(tail_seconds * 44100)):]
+    n = tail.shape[1]
+    delay = 6144
+    pad_rem = (2048 - ((n + delay) % 2048)) % 2048
+    ext = np.pad(tail, ((0, 0), (0, delay + pad_rem)), mode="constant").astype(np.float32)
+    win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(4096) / 4096)
+    chunks = []
+    in_buf = np.zeros((2, 4096 - 1024), dtype=np.float32)
+    for pos in range(0, ext.shape[1], 2048):
+        ch = ext[:, pos:pos + 2048]
+        cat = np.concatenate([in_buf, ch], axis=1)
+        in_buf = cat[:, -(4096 - 1024):]
+        arr = np.empty((1, 4, 2049, 2), dtype=np.float32)
+        for k in range(2):
+            fr = cat[:, k * 1024:k * 1024 + 4096] * win
+            spec = np.fft.rfft(fr, axis=1) / np.sqrt(4096)
+            arr[0, 0, :, k] = spec[0].real
+            arr[0, 1, :, k] = spec[0].imag
+            arr[0, 2, :, k] = spec[1].real
+            arr[0, 3, :, k] = spec[1].imag
+        chunks.append(arr)
+    return chunks
 
 
-def diff_metrics(ref: np.ndarray, test: np.ndarray) -> dict:
-    ref = ref.astype(np.float64)
-    test = test.astype(np.float64)
-    err = test - ref
-    e = float(np.sum(err * err))
-    r = float(np.sum(ref * ref))
-    return {
-        "max_abs": float(np.max(np.abs(err))) if err.size else 0.0,
-        "mean_abs": float(np.mean(np.abs(err))) if err.size else 0.0,
-        "snr_db": float(10.0 * np.log10(max(r, 1e-30) / max(e, 1e-30))),
-        "err_rms": float(np.sqrt(e / max(1, err.size))),
-        "max_ref": float(np.max(np.abs(ref))) if ref.size else 0.0,
-    }
-
-
-def make_interpreter(model_path: Path, threads: int = 2):
-    from ai_edge_litert.interpreter import Interpreter
-    interp = Interpreter(model_path=str(model_path), num_threads=threads)
+def make_interpreter(path: Path, threads: int = 2):
+    try:
+        from ai_edge_litert.interpreter import Interpreter
+    except Exception:
+        from ai_edge_litert.interpreter import Interpreter  # type: ignore
+    interp = Interpreter(model_path=str(path), num_threads=threads)
     interp.allocate_tensors()
     return interp
 
 
-def tflite_details(interp):
-    inputs = []
-    for d in interp.get_input_details():
-        inputs.append({"name": d["name"], "shape": tuple(int(x) for x in d["shape"]), "dtype": str(d["dtype"])})
-    outputs = []
-    for d in interp.get_output_details():
-        outputs.append({"name": d["name"], "shape": tuple(int(x) for x in d["shape"]), "dtype": str(d["dtype"])})
-    return inputs, outputs
+def run_onnx_chunks(onnx_path: Path, chunks: list[np.ndarray]):
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 2
+    so.inter_op_num_threads = 1
+    so.enable_cpu_mem_arena = False
+    sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+    input_names = [i.name for i in sess.get_inputs()]
+    if "stft" not in input_names or any(f"state_{nm}" not in input_names for nm in STATE_NAMES):
+        raise RuntimeError(f"unexpected ONNX inputs: {input_names}")
+    out_names = ["vocals_stft", "vocal_prob"] + [f"new_{nm}" for nm in STATE_NAMES]
+    state = {nm: np.zeros(sh, dtype=np.float32) for nm, sh in zip(STATE_NAMES, STATE_SHAPES)}
+    results = []
+    for ch in chunks:
+        feed = {"stft": ch}
+        for nm in STATE_NAMES:
+            feed[f"state_{nm}"] = state[nm]
+        outs = sess.run(out_names, feed)
+        state = {nm: np.ascontiguousarray(outs[2 + i], dtype=np.float32) for i, nm in enumerate(STATE_NAMES)}
+        results.append({"vocals_stft": np.array(outs[0], copy=True), "vocal_prob": np.array(outs[1], copy=True)})
+    return results, state
 
 
-def run_tflite_one(interp, stft: np.ndarray, state: list[np.ndarray]):
-    """Feed one chunk (matching by input order/shape), return list of outputs."""
+def tflite_roles(interp):
     in_details = interp.get_input_details()
     out_details = interp.get_output_details()
-    stft_f = np.ascontiguousarray(stft, dtype=np.float32)
-    values = []
-    # Inputs: map by unique stft shape; remaining arrays in state order (all state/mostly unique; la_k/la_v same shape).
-    state_iter = iter(state)
-    for d in in_details:
-        shape = tuple(int(x) for x in d["shape"])
-        if shape == STFT_SHAPE:
-            arr = stft_f
-        else:
-            arr = None
-            for idx, nm in enumerate(STATE_NAMES):
-                if shape == STATE_SHAPES[idx]:
-                    # Prefer the next unused matching state; la_k/la_v share shape, both zero in caller order.
-                    arr = state[idx]
-                    break
-            if arr is None:
-                arr = np.zeros(shape, dtype=np.float32)
-        interp.set_tensor(d["index"], np.ascontiguousarray(arr, dtype=np.float32))
-        values.append((d["name"], shape))
-    interp.invoke()
-    outs = [interp.get_tensor(d["index"]) for d in out_details]
-    return outs, values
+    in_roles: dict[str, int] = {}
+    used = set()
+    for i, d in enumerate(in_details):
+        nm = d["name"].split(":")[0].lower()
+        if "stft" in nm:
+            in_roles["stft"] = i
+            used.add(i)
+    for i, d in enumerate(in_details):
+        if i in used:
+            continue
+        nm = d["name"].split(":")[0].lower()
+        for s in STATE_NAMES:
+            if s in nm:
+                in_roles["state_" + s] = i
+                used.add(i)
+                break
+    expected_inputs = [("stft", STFT_SHAPE)] + [(f"state_{nm}", sh) for nm, sh in zip(STATE_NAMES, STATE_SHAPES)]
+    for role, shape in expected_inputs:
+        if role in in_roles:
+            continue
+        for i, d in enumerate(in_details):
+            if i in used:
+                continue
+            if tuple(int(x) for x in d["shape"]) == shape:
+                in_roles[role] = i
+                used.add(i)
+                break
+    missing_in = [role for role, _ in expected_inputs if role not in in_roles]
+    if missing_in:
+        raise RuntimeError(f"cannot map TFLite inputs {missing_in}; details={[(d['name'], tuple(d['shape'])) for d in in_details]}")
+
+    expected_outputs = ["vocals_stft", "vocal_prob"] + [f"new_{nm}" for nm in STATE_NAMES]
+    out_roles: dict[str, int] = {}
+    used_out = set()
+    for i, d in enumerate(out_details):
+        nm = d["name"].split(":")[0].lower()
+        for role in expected_outputs:
+            if role in nm:
+                out_roles[role] = i
+                used_out.add(i)
+                break
+    if len(out_roles) < len(expected_outputs):
+        if len(out_details) != len(expected_outputs):
+            raise RuntimeError(f"cannot map TFLite outputs; details={[(d['name'], tuple(d['shape'])) for d in out_details]}")
+        out_roles = {role: i for i, role in enumerate(expected_outputs)}
+        mapping = "positional"
+    else:
+        mapping = "name"
+    return in_roles, out_roles, mapping
 
 
-def compare_outputs(ref_list, test_list, ref_names=None, test_names=None):
-    ref_by_name = {ref_names[i]: ref_list[i] for i in range(len(ref_list))} if ref_names else None
-    test_by_name = {test_names[i]: test_list[i] for i in range(len(test_list))} if test_names else None
-    if ref_by_name and test_by_name and set(ref_by_name).issubset(set(test_by_name)):
-        return {nm: diff_metrics(ref_by_name[nm], test_by_name[nm]) for nm in ref_by_name}
-    n = min(len(ref_list), len(test_list))
-    return {f"output_{i}": diff_metrics(ref_list[i], test_list[i]) for i in range(n)}
+def run_tflite_chunks(interp, chunks: list[np.ndarray]):
+    in_details = interp.get_input_details()
+    out_details = interp.get_output_details()
+    in_roles, out_roles, mapping = tflite_roles(interp)
+    state = {nm: np.zeros(sh, dtype=np.float32) for nm, sh in zip(STATE_NAMES, STATE_SHAPES)}
+    results = []
+    for ch in chunks:
+        interp.set_tensor(in_details[in_roles["stft"]]["index"], np.ascontiguousarray(ch, dtype=np.float32))
+        for nm in STATE_NAMES:
+            interp.set_tensor(in_details[in_roles["state_" + nm]]["index"], state[nm])
+        interp.invoke()
+        voc = np.array(interp.get_tensor(out_details[out_roles["vocals_stft"]]["index"]), copy=True)
+        prob = np.array(interp.get_tensor(out_details[out_roles["vocal_prob"]]["index"]), copy=True)
+        new_state = {}
+        for nm in STATE_NAMES:
+            new_state[nm] = np.ascontiguousarray(interp.get_tensor(out_details[out_roles["new_" + nm]]["index"]), dtype=np.float32)
+        state = new_state
+        results.append({"vocals_stft": voc, "vocal_prob": prob})
+    return results, state, mapping
+
+
+def compare_chunks(ref_results, test_results, ref_states, test_states):
+    def agg(key):
+        e = r = mx = 0.0
+        n = 0
+        for a, b in zip(ref_results, test_results):
+            x = a[key].astype(np.float64)
+            y = b[key].astype(np.float64)
+            d = y - x
+            e += float(np.sum(d * d))
+            r += float(np.sum(x * x))
+            mx = max(mx, float(np.max(np.abs(d))) if d.size else 0.0)
+            n += x.size
+        return {
+            "snr_db": float(10.0 * np.log10(max(r, 1e-30) / max(e, 1e-30))),
+            "max_abs": mx,
+            "err_rms": float(np.sqrt(e / max(1, n))),
+            "err_rms_dbfs": float(20.0 * np.log10(max(np.sqrt(e / max(1, n)), 1e-12))),
+            "ref_max": max(float(np.max(np.abs(a[key]))) for a in ref_results),
+        }
+    out = {
+        "vocals_stft": agg("vocals_stft"),
+        "vocal_prob": agg("vocal_prob"),
+    }
+    state_err = {}
+    for nm in STATE_NAMES:
+        state_err[nm] = float(np.max(np.abs(ref_states[nm].astype(np.float64) - test_states[nm].astype(np.float64))))
+    out["final_state_max_abs"] = state_err
+    return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--starry-dir", required=True, type=Path)
+    ap.add_argument("--onnx", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--audio-dir", type=Path, default=None)
     args = ap.parse_args()
-    starry_dir = args.starry_dir.resolve()
+    onnx_path = args.onnx.resolve()
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    import onnxruntime as ort
+    import onnx2tf
 
-    import torch
-    import litert_torch
-    import ai_edge_litert
-
-    count_parameters, load_checkpoint = load_starry(starry_dir)
-    cpk = starry_dir / "models/starry-stream-v1.pt"
-    cpk_sha = sha256_file(cpk)
-    report = {
+    report: dict = {
         "env": {
             "python": platform.python_version(),
             "platform": platform.platform(),
-            "torch": torch.__version__,
-            "litert_torch": getattr(litert_torch, "__version__", "unknown"),
-            "ai_edge_litert": getattr(ai_edge_litert, "__version__", "unknown"),
+            "onnxruntime": ort.__version__,
+            "onnx2tf": getattr(onnx2tf, "__version__", "unknown"),
             "numpy": np.__version__,
         },
-        "pinned": {
-            "starry_stream_commit": __import__("subprocess").check_output(["git", "-C", str(starry_dir), "rev-parse", "HEAD"], text=True).strip(),
-            "checkpoint_sha256": cpk_sha,
-            "expected_sha256": EXPECTED_CPK_SHA256,
-            "sha_match": cpk_sha == EXPECTED_CPK_SHA256,
+        "input_onnx": {
+            "path": str(onnx_path),
+            "bytes": onnx_path.stat().st_size,
+            "sha256": sha256_file(onnx_path),
+            "expected_sha256": EXPECTED_ONNX_SHA256,
+            "sha_match": sha256_file(onnx_path) == EXPECTED_ONNX_SHA256,
         },
     }
-    print("env:", json.dumps(report["env"]), flush=True)
-    if cpk_sha != EXPECTED_CPK_SHA256:
-        print("checkpoint hash mismatch", file=sys.stderr)
+    if report["input_onnx"]["sha_match"] is False:
+        print("ONNX hash mismatch", file=sys.stderr)
         return 2
 
-    model = load_checkpoint(cpk, map_location="cpu")
-    report["model"] = {"params": count_parameters(model)}
-    import torch.nn as nn
-
-    class ExplicitStateWrapper(nn.Module):
-        def __init__(self, inner):
-            super().__init__()
-            self.inner = inner
-
-        def forward(self, stft, state_in_delay, state_s1, state_s2, state_s3,
-                    state_bn_conv, state_bn_gru, state_la_k, state_la_v, state_la_valid):
-            return self.inner.forward_streaming_step(
-                stft, state_in_delay, state_s1, state_s2, state_s3,
-                state_bn_conv, state_bn_gru, state_la_k, state_la_v, state_la_valid,
-                unroll_gru=True,
+    conv_dir = out_dir / "onnx2tf_out"
+    if conv_dir.exists():
+        shutil.rmtree(conv_dir)
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    print("running onnx2tf conversion (flatbuffer_direct)...", flush=True)
+    direct = None
+    conv_error = None
+    t0 = time.perf_counter()
+    try:
+        direct = onnx2tf.convert(
+            input_onnx_file_path=str(onnx_path),
+            output_folder_path=str(conv_dir),
+            copy_onnx_input_output_names_to_tflite=True,
+            output_dynamic_range_quantized_tflite=True,
+            not_use_onnxsim=True,
+            tflite_backend="flatbuffer_direct",
+            report_op_coverage=True,
+        )
+    except Exception as error:
+        conv_error = repr(error)
+        print("conversion with DRQ failed:", repr(error), flush=True)
+        traceback.print_exc()
+        try:
+            direct = onnx2tf.convert(
+                input_onnx_file_path=str(onnx_path),
+                output_folder_path=str(conv_dir),
+                copy_onnx_input_output_names_to_tflite=True,
+                not_use_onnxsim=True,
+                tflite_backend="flatbuffer_direct",
+                report_op_coverage=True,
             )
-
-    wrapper = ExplicitStateWrapper(model).eval()
-    state0 = model.init_streaming_state(batch_size=1, device="cpu", dtype=torch.float32)
-    stft_np = synth_stft()
-    sample_inputs = (torch.from_numpy(stft_np), *(state0[nm].clone() for nm in STATE_NAMES))
-    report["input_shapes"] = [tuple(sample_inputs[0].shape)] + [tuple(sample_inputs[i + 1].shape) for i in range(9)]
-
-    print("running litert_torch.convert ...", flush=True)
-    try:
-        t0 = time.perf_counter()
-        edge_model = litert_torch.convert(wrapper, sample_inputs)
-        convert_s = time.perf_counter() - t0
-        fp32_tflite = out_dir / "starry-stream-v1-fp32.tflite"
-        edge_model.export(str(fp32_tflite))
-        report["convert"] = {
-            "ok": True,
-            "seconds": convert_s,
-            "file_bytes": fp32_tflite.stat().st_size,
-            "file_mib": fp32_tflite.stat().st_size / (1024 * 1024),
-            "sha256": sha256_file(fp32_tflite),
-        }
-        print("converted:", json.dumps(report["convert"]), flush=True)
-    except Exception as error:
-        report["convert"] = {"ok": False, "error": repr(error), "trace": traceback.format_exc()}
-        print("CONVERSION FAILED:", repr(error), flush=True)
-        traceback.print_exc()
+            conv_error = "retried without DRQ: " + conv_error
+        except Exception as error2:
+            traceback.print_exc()
+            report["convert"] = {"ok": False, "error": repr(error), "retry_error": repr(error2), "trace": traceback.format_exc()}
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            return 3
+    convert_s = time.perf_counter() - t0
+    tflite_files = sorted(conv_dir.rglob("*.tflite"))
+    report["convert"] = {
+        "ok": True,
+        "seconds": convert_s,
+        "error_first": conv_error,
+        "direct_outputs": {k: str(v) for k, v in (direct.items() if isinstance(direct, dict) else {})},
+        "tflite_files": [{"name": p.name, "path": str(p), "bytes": p.stat().st_size} for p in tflite_files],
+    }
+    print("converted in %.1fs: %s" % (convert_s, json.dumps(report["convert"]["tflite_files"])), flush=True)
+    if not tflite_files:
+        print("no tflite output produced", file=sys.stderr)
         (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        return 3
+        return 4
 
-    # PyTorch reference single-chunk outputs.
-    with torch.no_grad():
-        torch_outputs = [t.detach().cpu().numpy() for t in wrapper(*sample_inputs)]
-    states_np = [state0[nm].numpy() for nm in STATE_NAMES]
+    # Reference inputs: synthetic chunk + real music tail chunks.
+    synth = synth_stft()
+    audio_chunks = {}
+    if args.audio_dir and args.audio_dir.is_dir():
+        for name, fname in (("spleeter_example", "spleeter_audio_example.mp3"), ("demucs_test", "demucs_test.mp3")):
+            p = args.audio_dir / fname
+            if p.is_file():
+                try:
+                    audio_chunks[name] = load_audio_chunks(p, tail_seconds=2.0)
+                    print(f"loaded {name}: {len(audio_chunks[name])} chunks", flush=True)
+                except Exception as err:
+                    print(f"could not load {fname}: {err}", flush=True)
+    real_chunks = audio_chunks.get("spleeter_example") or (next(iter(audio_chunks.values())) if audio_chunks else None)
+    onnx_synth, onnx_synth_state = run_onnx_chunks(onnx_path, [synth])
+    onnx_real = onnx_real_state = None
+    if real_chunks:
+        onnx_real, onnx_real_state = run_onnx_chunks(onnx_path, real_chunks)
 
-    interp = make_interpreter(fp32_tflite, threads=2)
-    in_d, out_d = tflite_details(interp)
-    report["fp32_tflite"] = {"inputs": in_d, "outputs": out_d}
-    print("TFLite inputs:", json.dumps(in_d), flush=True)
-    print("TFLite outputs:", json.dumps(out_d), flush=True)
-    tflite_outs, input_values = run_tflite_one(interp, stft_np, states_np)
-    expected_out_names = ["vocals_stft", "vocal_prob"] + [f"new_{nm}" for nm in STATE_NAMES]
-    out_names_tflite = [d["name"] for d in interp.get_output_details()]
-    # Match by positional order (export keeps wrapper return order); also report name-based metrics.
-    parity = compare_outputs(torch_outputs, tflite_outs, expected_out_names, out_names_tflite)
-    report["parity_fp32"] = {"input_mapping": input_values, "output_names": out_names_tflite, "metrics": parity}
-    print("FP32 TFLite parity:", json.dumps(parity, indent=2), flush=True)
-
-    # Dynamic int8 quantization via LiteRT Quantizer (weights int8, fp32 activations).
-    dyn_report = {"ok": False}
-    try:
-        from litert_quantizer import quantizer, recipe
-        print("trying dynamic int8 quantization...", flush=True)
-        qt = quantizer.Quantizer(str(fp32_tflite))
-        qt.load_quantization_recipe(recipe.dynamic_wi8_afp32())
-        qmodel = qt.quantize()
-        dyn_path = out_dir / "starry-stream-v1-dynamic-int8.tflite"
-        qmodel.export_model(str(dyn_path))
-        interp_q = make_interpreter(dyn_path, threads=2)
-        q_outs, _ = run_tflite_one(interp_q, stft_np, states_np)
-        q_parity = compare_outputs(tflite_outs, q_outs, out_names_tflite, out_names_tflite)
-        dyn_report = {
-            "ok": True,
-            "file_bytes": dyn_path.stat().st_size,
-            "file_mib": dyn_path.stat().st_size / (1024 * 1024),
-            "sha256": sha256_file(dyn_path),
-            "parity_vs_fp32_tflite": q_parity,
-        }
-        print("dynamic int8 ok:", json.dumps(dyn_report, indent=2), flush=True)
-    except Exception as error:
-        dyn_report = {"ok": False, "error": repr(error), "trace": traceback.format_exc()}
-        print("dynamic int8 failed:", repr(error), flush=True)
-        traceback.print_exc()
-    report["dynamic_int8"] = dyn_report
+    report["tflite_models"] = {}
+    for tflite in tflite_files:
+        model_key = tflite.stem
+        try:
+            print(f"evaluating {tflite.name} ({tflite.stat().st_size/1024/1024:.2f} MiB)...", flush=True)
+            interp = make_interpreter(tflite, threads=2)
+            in_details = [{"name": d["name"], "shape": list(map(int, d["shape"]))} for d in interp.get_input_details()]
+            out_details = [{"name": d["name"], "shape": list(map(int, d["shape"]))} for d in interp.get_output_details()]
+            syn_out, syn_state, mapping = run_tflite_chunks(interp, [synth])
+            entry = {
+                "file_bytes": tflite.stat().st_size,
+                "file_mib": tflite.stat().st_size / (1024 * 1024),
+                "io_mapping": mapping,
+                "inputs": in_details,
+                "outputs": out_details,
+                "synthetic_parity": compare_chunks(onnx_synth, syn_out, onnx_synth_state, syn_state),
+            }
+            if real_chunks and onnx_real is not None:
+                real_out, real_state, _ = run_tflite_chunks(interp, real_chunks)
+                entry["real_audio_2s_parity"] = compare_chunks(onnx_real, real_out, onnx_real_state, real_state)
+            report["tflite_models"][model_key] = entry
+            print(json.dumps({k: entry[k] for k in ("file_mib", "io_mapping", "synthetic_parity")}, indent=2), flush=True)
+            if "real_audio_2s_parity" in entry:
+                print("real_audio_2s_parity:", json.dumps(entry["real_audio_2s_parity"], indent=2), flush=True)
+        except Exception as err:
+            report["tflite_models"][model_key] = {"error": repr(err), "trace": traceback.format_exc()}
+            print(f"evaluation failed for {tflite.name}:", repr(err), flush=True)
+            traceback.print_exc()
 
     (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    md = ["# StarryStream v1 TFLite POC", ""]
-    md.append(f"- Env: Python {report['env']['python']}, torch {report['env']['torch']}, litert_torch {report['env']['litert_torch']}, ai_edge_litert {report['env']['ai_edge_litert']}")
-    md.append(f"- StarryStream commit `{report['pinned']['starry_stream_commit']}`; checkpoint SHA match={report['pinned']['sha_match']}")
+    md = ["# StarryStream v1 TFLite POC (onnx2tf flatbuffer_direct)", ""]
+    md.append(f"- Env: Python {report['env']['python']}, onnxruntime {report['env']['onnxruntime']}, onnx2tf {report['env']['onnx2tf']}, numpy {report['env']['numpy']}")
+    md.append(f"- Input ONNX: {onnx_path.stat().st_size} bytes, sha256 match={report['input_onnx']['sha_match']}")
     if report["convert"]["ok"]:
-        c = report["convert"]
-        md.append(f"- FP32 TFLite: {c['file_mib']:.2f} MiB, convert {c['seconds']:.1f}s, sha256 `{c['sha256']}`")
-    else:
-        md.append(f"- Conversion FAILED: `{report['convert'].get('error')}`")
-    if "parity_fp32" in report:
-        md.append("## FP32 TFLite vs PyTorch single chunk")
-        for nm, m in report["parity_fp32"]["metrics"].items():
-            md.append(f"- {nm}: max_abs={m['max_abs']:.3e}, SNR={m['snr_db']:.1f} dB, max_ref={m['max_ref']:.4f}")
-    md.append("## Dynamic int8")
-    if dyn_report.get("ok"):
-        md.append(f"- Size: {dyn_report['file_mib']:.2f} MiB")
-        for nm, m in dyn_report["parity_vs_fp32_tflite"].items():
-            md.append(f"- {nm}: max_abs={m['max_abs']:.3e}, SNR={m['snr_db']:.1f} dB")
-    else:
-        md.append(f"- FAILED: `{dyn_report.get('error')}`")
+        md.append(f"- Converted in {report['convert']['seconds']:.1f}s; files: " + ", ".join(f"{x['name']} ({x['bytes']/1024/1024:.2f} MiB)" for x in report["convert"]["tflite_files"]))
+    for key, entry in report["tflite_models"].items():
+        md.append(f"\n## {key}")
+        if "error" in entry:
+            md.append(f"- FAILED: `{entry['error']}`")
+            continue
+        md.append(f"- Mapping: {entry['io_mapping']}; size {entry['file_mib']:.2f} MiB")
+        for scope in ("synthetic_parity", "real_audio_2s_parity"):
+            if scope not in entry: continue
+            p = entry[scope]
+            md.append(f"- {scope}: vocals_stft SNR={p['vocals_stft']['snr_db']:.1f} dB, max_abs={p['vocals_stft']['max_abs']:.3e}, err_rms={p['vocals_stft']['err_rms_dbfs']:.1f} dBFS; vocal_prob SNR={p['vocal_prob']['snr_db']:.1f} dB")
     md_text = "\n".join(md) + "\n"
     (out_dir / "report.md").write_text(md_text, encoding="utf-8")
+    print("== REPORT ==", flush=True)
     print(md_text, flush=True)
     return 0
 
