@@ -119,11 +119,11 @@ Lumison 的诞生离不开以下开源项目与贡献者（排名不分先后）
 - [amll-ttml-db](https://github.com/amll-dev/amll-ttml-db)：高质量逐字歌词数据；
 - [Cadence](https://github.com/dstdoll/cadence)：Apple 账户登录、整首播放所需的容器处理、密钥获取与解密后端；
 - [And-Mix](https://github.com/yuanxiaona09/And-Mix)：自动过渡的决策表、过渡样式与 DSP 参考实现；
-- [sing-for-android](https://github.com/22cms/sing-for-android)：唱歌后端参考；
+- [StarryStream](https://github.com/MeteorProject/StarryStream)：内置唱歌人声分离模型与流式 STFT/iSTFT 参考实现（Powered by StarryStream by Mrs4s）；
 - [kissfft](https://github.com/mborgerding/kissfft)：唱歌模型所使用的快速傅里叶变换实现；
 - [Lyricon](https://github.com/tomakino/lyricon)：系统歌词桥接与歌词模型；
 - [SuperLyricApi](https://github.com/HChenX/SuperLyricApi)：系统歌词发布接口；
-- 以及 AndroidX、Media3、Kotlin、Hilt、KSP、OkHttp、Coil、Room、ONNX Runtime 等开源依赖及其贡献者，在此一并表达感谢。
+- 以及 AndroidX、Media3、Kotlin、Hilt、KSP、OkHttp、Coil、Room、LiteRT（TensorFlow Lite）等开源依赖及其贡献者，在此一并表达感谢。
 
 ## 许可证与声明
 
