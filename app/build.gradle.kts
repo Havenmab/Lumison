@@ -251,7 +251,6 @@ dependencies {
     // writes through SAF documents.
     implementation(libs.kotlinx.serialization.json)
     implementation(project(":automix"))
-    implementation(libs.androidx.documentfile)
 
     implementation(libs.oboe)
     implementation(libs.androidx.core.ktx)

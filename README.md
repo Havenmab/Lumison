@@ -102,13 +102,13 @@ app/                     Android 应用模块
     widget/                桌面小组件
     mcp/                   本地 MCP 服务
   src/main/java/app/cadence/backend/   保留的 Cadence MIT 流式/容器工具与解码包装
-  src/main/java/com/ljyh/mei/source/apple/hiro/   Hiro/Kotone 协议 Kotlin 移植
+  src/main/java/com/ljyh/mei/source/apple/hiro/  Hiro/Kotone 协议 Kotlin 移植
   src/main/cpp/            StarryStream DSP / 多声道掩码、kissfft 与 native 音频输出
 native/                  ALAC / E-AC-3 解码 Rust 源码与 JNI 包装（MIT）
 automix/                 自动过渡决策、规划与调度模块
 lyrics/                  LyricKt 歌词模块
 docs/                    接入记录、实测报告与排障文档
-scripts/                 引擎库拉取、CI、签名与诊断辅助脚本
+scripts/                 解码库构建、CI、签名与诊断辅助脚本
 ```
 
 ## 致谢

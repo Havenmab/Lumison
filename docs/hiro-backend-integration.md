@@ -42,6 +42,7 @@ Apple ID + 密码 + 6 位验证码
 | `app/src/main/java/com/ljyh/mei/source/apple/engine/DecryptingAppleMusicBackend.kt` | 只走流式播放（不再回退 Cadence 落地/`m4p` 解密） |
 | `native/cadence-alac/`、`native/cadence-eac3/`、`native/cadence-codecs-rs/` | 独立 MIT Rust 解码器与 10 个既有 JNI 符号的 cdylib；`scripts/build-codecs-native.sh` 编译 staging |
 | `app/src/main/java/app/cadence/backend/api/{Alac,Eac3}Codec.kt`、`app/cadence/playback/*` | 保留的 MIT 解码器包装与 Media3 renderer（仅 JNI 载入名改为 `cadence-codecs`） |
+| `app/src/main/java/app/cadence/backend/engine/{media,stream}/`（精简后 14 个文件） | 保留的 MIT 纯 Kotlin 工具：`Http`、`HlsVariants`、`Quality`、`WrapperKeyClient`、`KeyPlan`、`Track`、`Mp4Integrity`、`NativeLibrary` 与 `StreamCache`/`ClearStream`/`HlsMedia`/`StreamLayout`；所有 Apple 原生包装与 `Native*`/`StreamPlayback`/`DownloadEngine` 等已删除 |
 
 ## 构建
 
@@ -56,7 +57,7 @@ Apple ID + 密码 + 6 位验证码
 2. **登录 2FA**：UA 已对齐官方 Music 7.0.3（build 1626），但目前 Hiro 登录回调只接受受信设备 6 位码并拒绝短信/电话选项；`HiroSmsLogin.kt` 的 IDMSA UA 仍为旧 `AppleMusic/6.0`，若实际短信需求重现需再对齐。
 3. **音质/母带**：Hiro `webPlayback` 返回 master URL；`WrapperKeyClient/HlsVariants` 依赖 `EXT-X-MEDIA` 里的 BIT-DEPTH/SAMPLE-RATE 属性选择无损档。若真实 master 只在 GROUP-ID 里编码这些信息，`hires` 可能退化为 `lossless:0:0`，需真机核对。
 4. **回退能力**：`CadencePlayback` 的整首落地回退与 `.m4p`/纯 AAC 无加密曲目路径已移除；后续若需要保留这些长尾场景，需补 Hiro 下载或明文 AAC 直链路径。
-5. **死代码**：`app/cadence/backend` 中仍有未接入的旧 Cadence Kotlin 文件与 `StreamPlayback/NativeWrapper/NativeDrm/NativeAuth` 等 Apple 包装残留；它们不再被应用路径调用、也不再有对应 `.so`，后续可继续清理。
+5. **依赖裁剪**：`app/cadence/backend` 已裁剪到 18 个保留文件（纯 Kotlin MIT 工具 + 解码包装/渲染器）；不再包含 Apple 原生包装、下载引擎、登录/目录/歌词等旧 Cadence 代码，`androidx.documentfile` 也已从依赖中移除。
 6. **持久化**：只存设备 profile、store session、AMP tokens（Keystore AES-GCM）；不存密码/验证码。`autoLogin` 在冷启动只做本地恢复；服务端拒绝会在下一次 `manifestUrl/contentKey` 时清空引擎并报 `AUTH_EXPIRED`，界面需重启/重登才同步为未登录。
 
 历史 Cadence Apple 引擎记录见 `docs/cadence-engine-integration.md`（已标记为被本文取代）。
