@@ -257,6 +257,13 @@ def main() -> int:
     except ImportError:
         import ai_edge_torch as litert_torch
     import ai_edge_litert
+    # litert-torch 0.9 layout pass has no rewriter for aten.amax; aten.max.dim is equivalent.
+    model_src = starry_dir / "starry_stream" / "model.py"
+    source_text = model_src.read_text(encoding="utf-8")
+    patched_count = source_text.count("h.amax(dim=2)")
+    if patched_count:
+        model_src.write_text(source_text.replace("h.amax(dim=2)", "torch.max(h, dim=2).values"), encoding="utf-8")
+    print(f"patched h.amax occurrences: {patched_count}", flush=True)
     from starry_stream.model import count_parameters, load_checkpoint
 
     cpk = starry_dir / "models/starry-stream-v1.pt"
