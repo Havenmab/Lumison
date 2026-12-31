@@ -42,6 +42,24 @@
 
 真机结果文件：`/storage/emulated/0/Android/data/com.havenmab.lumison.tflitebench/files/starry-tflite-bench-result.txt`。
 
+### v0.4 端到端流式（真实 PCM -> native STFT -> TFLite -> iSTFT -> PCM）
+
+44.1 kHz stereo PCM 资产（Spleeter 尾部 2 s，43 个 2048-frame chunk），native kissfft `StarryStreamDsp` + LiteRT TFLite 模型，8 warmup + 32 measured chunks；不含 ring/mix/重采样/播放。
+
+| 配置 | total mean / p95 (ms) | 实时倍率 mean / p95 | analyze / model / synth (ms) | native model (ms) |
+|---|---|---|---|---|
+| E2E FP32 t1 | 53.0 / 53.4 | 0.88x / 0.87x | 0.1 / 52.8 / 0.1 | 51.1 |
+| **E2E MIXED_INT8 t1** | **28.8 / 29.6** | **1.61x / 1.57x** | **0.1 / 28.6 / 0.1** | **26.9** |
+| E2E MIXED_INT8 t2 | 31.5 / 32.7 | 1.47x / 1.42x | 0.1 / 31.3 / 0.1 | 29.6 |
+| E2E MIXED_INT8 t3 | 32.0 / 37.1 | 1.45x / 1.25x | 0.1 / 31.9 / 0.1 | 30.1 |
+| E2E MIXED_INT8 t4 | 32.4 / 39.0 | 1.43x / 1.19x | 0.1 / 32.3 / 0.1 | 30.5 |
+| E2E MIXED_INT8 t6 | 32.6 / 33.9 | 1.42x / 1.37x | 0.1 / 32.5 / 0.1 | 30.7 |
+
+- t1 最佳：p95 29.6 ms，相对 46.44 ms 预算仍有约 **16.8 ms** 余量；线程数增加反而抖动变大。
+- 端到端 PCM 域对齐（16 chunks，零初态）：MIXED_INT8 vs FP32 **PCM SNR 45.4 dB**（err_rms 2.15e-4，max_abs 1.06e-3，ref_rms 0.0402）。
+- Native DSP 与 Python `StreamingSTFTProcessor` 离线对齐：analyze 135.9 dB、synthesize 139.2 dB、分析->合成恒等重建 137.1 dB；STFT 延迟 3072 样本，加模型前瞻 3 帧 = **6144 样本算法延迟**（44.1 kHz 下 139.3 ms）；按 StarryStream 文档实时分块流式延迟为 8192 样本（185.8 ms）。
+- STFT/iSTFT 在本机耗时各约 0.1 ms，端到端瓶颈仍是模型。
+
 ## 混合精度分档（本地对齐；模型已发布在 starrystream-litert-poc）
 
 | 量化范围（仅 CONV_2D / DEPTHWISE_CONV_2D 动态 int8） | 大小 | 合成块 SNR | Spleeter SNR | Demucs SNR |
@@ -59,12 +77,29 @@
   - `starry-stream-v1-fp32.tflite`（sha256 `7a50e936...`）
   - `starry-stream-v1-fp32_dyn_bottleneck_int8.tflite`（14,691,776 bytes，sha256 `92b29208d04539b128d3eb4a542e392fe4e51bbf4761bdb9ffb4e5f879f4d325`）
   - 其余分档模型、`report.md`、`report.json`、`parity_chunks_fp32.bin`
-- 真机 APK：https://github.com/Havenmab/Lumison/releases/tag/starry-tflite-bench（v0.3，66,622,283 bytes，sha256 `e52b1545...`）
-- 代码：`scripts/starry_stream_litert_poc.py`；workflow：`.github/workflows/starry-stream-litert-poc.yml`；APK 工程：`poc/tflite-bench-app/`；workflow：`.github/workflows/starry-tflite-bench-apk.yml`。
+- 真机 APK：https://github.com/Havenmab/Lumison/releases/tag/starry-tflite-bench（v0.4，67,523,547 bytes，sha256 `1c1f5004902696910d375bd3f662fc03b1485223c6e9d994d889fc25b99e3772`）
+- 端到端 PCM：`e2e_pcm_spleeter_tail2s.f32`（705,600 bytes，44.1 kHz stereo float32）
+- 代码：`scripts/starry_stream_litert_poc.py`；workflow：`.github/workflows/starry-stream-litert-poc.yml`；APK 工程：`poc/tflite-bench-app/`；workflow：`.github/workflows/starry-tflite-bench-apk.yml`；native DSP：`app/src/main/cpp/sing/starry_stream_dsp.{h,cpp}`。
+
+## 生产管线接入评估（现有 KaraokeVocalProcessor）
+
+现有链路：`KaraokeVocalProcessor`（Media3 BaseAudioProcessor）内部重采样到 48 kHz，按 4096 帧（85.33 ms）调用 `BandscnetDsp`（kissfft，STFT 2048/hop 512）和 `BandscnetModel`（ONNX Runtime，28 个状态），`LATENCY_SAMPLES=1536`（32 ms），另有多声道 Atmos 的 `MaskDsp` 分支；文档记录的整体延迟约 40–60 ms。
+
+StarryStream profile 差异：44.1 kHz、每步 2048 帧（46.44 ms）、9 个显式状态、TFLite/LiteRT 运行、滑块/旁路/seek 逻辑可沿用；算法延迟 6144 样本（139.3 ms），实时分块延迟 8192 样本（185.8 ms）。
+
+接入所需改动（尚未在 POC 分支完成）：
+
+1. **DSP/JNI/模型桥**：`starry_stream_dsp.{h,cpp}` 已在 `app/src/main/cpp/sing/`，bench APK 直接编译同一份源码 + 生产 kissfft 并验证；生产侧还需新增 JNI 包装、CMake target、`StarryStreamDsp.kt`、`StarryStreamModel.kt`（LiteRT Interpreter + 9 状态双缓冲 + reset）。
+2. **处理器参数化**：`KaraokeVocalProcessor` 里 45 处直接引用 `BandscnetDsp.{SAMPLE_RATE,BLOCK,LATENCY_SAMPLES,INPUT_SIZE,OUTPUT_SIZE,...}`，需抽成模型 profile（采样率/块长/延迟/张量大小），并同步重采样目标率、`stemReadyEnd` 与 `writeStemsLocked` 的延迟偏移（Starry：输出块覆盖 `[start - 6144, start - 4096)`，写位置 `start - 6144`）、ring/淡入淡出/饿死阈值等按模型采样率推导。
+3. **多声道/Atmos**：StarryStream 为 44.1 kHz 立体声；当前 12 声道 Atmos 走 `MaskDsp`（48 kHz 假设）。接入时需保留 Band-SCNet 处理多声道，或 StarryStream 模式仅立体声旁路/回退。
+4. **延迟**：StarryStream 实时延迟 185.8 ms，明显高于当前约 40–60 ms；对卡拉 OK 歌词/唇音同步的影响需产品侧确认（这是接入前最大的 UX 风险）。
+5. **模型与许可**：混合模型 14.69 MB（Band-SCNet 约 5 MB）；StarryStream 代码 MIT，权重 Modified MIT，对外需署名 “Powered by StarryStream by Mrs4s”；现有模型导入路径只认 `band_scnet.onnx`，需增加引擎选择/校验/导入或内置资产策略。
+6. **CPU/线程**：MIXED_INT8 t1 单核约 62% 实时占用（28.8/46.44 ms），t1 比 t2–t6 更稳；LiteRT 运行时与模型会增加 APK 体积（bench APK 约 65 MB，其中模型 14.69 MB、FP32 37.58 MB）；生产包可只带混合模型。
+7. **精度**：设备端 PCM SNR 45.4 dB（0.74 s 尾段）、STFT SNR 38.7 dB；CI 全段 Spleeter 38.5 dB、Demucs 32.6 dB；尚未听感验收、整曲长时漂移和与 Band-SCNet 的主观对比。
 
 ## 待确认
 
-- 听感测试：38.7 dB 是 STFT 域相对 FP32 的误差，尚未转成音频做主观/客观分离质量评估。
-- 长时稳定性：真机 parity 只跑 16 个 chunk（约 0.74 s），CI 跑 2 s 尾段；整首歌/数分钟下的状态漂移和音质尚未验证。
-- 端到端预算：混合 INT8 留出约 15–16 ms 给 STFT/iSTFT 与播放管线；需在实际管线中验证。
+- 听感测试：38.7 dB（STFT）/ 45.4 dB（PCM）是相对 FP32 的误差，尚未转成音频做主观/客观分离质量评估。
+- 长时稳定性：真机 parity/benchmark 只跑 16–40 个 chunk（约 0.74–1.86 s），CI 跑 2 s 尾段；整首歌/数分钟下的状态漂移和音质尚未验证。
+- 生产接入：上述 processor profile 化、JNI/模型桥、多声道降级与模型导入/许可尚未落地；当前 native DSP 仅在 bench APK 中编译运行。
 
