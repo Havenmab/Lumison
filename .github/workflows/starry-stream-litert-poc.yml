@@ -68,4 +68,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release view starrystream-litert-poc >/dev/null 2>&1 || gh release create starrystream-litert-poc --title "StarryStream LiteRT Torch POC artifacts" --notes "LiteRT Torch conversion POC for StarryStream v1." --prerelease
-          find litert-poc-out -type f \( -name '*.tflite' -o -name 'report.*' -o -name '*.bin' -o -name 'run.log' \) -print -exec gh release upload starrystream-litert-poc {} --clobber \;
+          find litert-poc-out -type f \( -name '*.tflite' -o -name 'report.*' -o -name '*.bin' -o -name '*.f32' -o -name 'run.log' \) -print -exec gh release upload starrystream-litert-poc {} --clobber \;

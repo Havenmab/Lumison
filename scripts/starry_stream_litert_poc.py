@@ -333,6 +333,16 @@ def save_parity_chunks(path, chunks):
     return {"file": path.name, "chunks": len(chunks), "bytes": path.stat().st_size, "sha256": sha256_file(path), "source": "spleeter_audio_example.mp3 tail 2.0s, first 16 chunks, zero initial state"}
 
 
+def save_e2e_pcm(path, audio_path, tail_seconds=2.0):
+    import soundfile as sf
+    data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    if sr != 44100 or data.shape[1] < 2:
+        raise ValueError(f"{audio_path}: expected 44.1 kHz stereo, got {sr} Hz / {data.shape[1]} ch")
+    tail = np.ascontiguousarray(data[-int(tail_seconds * sr):, :2], dtype=np.float32)
+    tail.astype("<f4").tofile(path)
+    return {"file": path.name, "frames": int(tail.shape[0]), "sample_rate": 44100, "channels": 2, "bytes": path.stat().st_size, "sha256": sha256_file(path), "source": "spleeter_audio_example.mp3 tail 2.0s, raw float32 interleaved stereo PCM", "chunk_frames": 2048, "full_chunks": int(tail.shape[0] // 2048)}
+
+
 def model_meta(path, seconds):
     return {"file": path.name, "bytes": path.stat().st_size, "mib": round(path.stat().st_size / (1024 * 1024), 2), "sha256": sha256_file(path), "seconds": round(seconds, 2)}
 
@@ -359,6 +369,8 @@ def write_report_md(path, report):
     if "parity_chunks" in report:
         out.append("")
         out.append(f"- APK parity chunks: {report['parity_chunks']['file']} ({report['parity_chunks']['chunks']} chunks, {report['parity_chunks']['bytes']} bytes, sha256 {report['parity_chunks']['sha256']})")
+    if "e2e_pcm" in report:
+        out.append(f"- APK e2e PCM: {report['e2e_pcm']['file']} ({report['e2e_pcm']['frames']} frames, 44.1 kHz stereo, {report['e2e_pcm']['full_chunks']} full 2048-frame chunks, sha256 {report['e2e_pcm']['sha256']})")
     out.append("\nNote: x86 timings are CI-host reference only; real device timings come from the TFLite benchmark APK.")
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
@@ -442,6 +454,10 @@ def main() -> int:
     print("fp32 parity done:", json.dumps({k: v for k, v in report["models"]["fp32"].items() if k.startswith("parity_")}, indent=2), flush=True)
     parity_chunks = (songs.get("spleeter_example") or [stft_np])[:PARITY_CHUNK_COUNT]
     report["parity_chunks"] = save_parity_chunks(out_dir / "parity_chunks_fp32.bin", parity_chunks)
+    e2e_src = args.audio_dir / "spleeter_audio_example.mp3" if args.audio_dir else None
+    if e2e_src is not None and e2e_src.is_file():
+        report["e2e_pcm"] = save_e2e_pcm(out_dir / "e2e_pcm_spleeter_tail2s.f32", e2e_src)
+        print("e2e pcm:", json.dumps(report["e2e_pcm"]), flush=True)
     all_chunks = [stft_np] + [c for chunks in songs.values() for c in chunks]
     calib_indices = {0}
     if "spleeter_example" in songs:
