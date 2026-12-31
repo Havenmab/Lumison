@@ -66,7 +66,8 @@ cp -f "$BUILT" "$OUT"
 
 # Verify what gets packaged: arm64 ELF, Android bionic dependencies only (no Apple/Cadence
 # libraries), 16 KB-compatible LOAD alignment, and the exact JNI entry points Kotlin binds.
-"$BIN/llvm-readelf" -h "$OUT" | grep -q 'Machine:.*AArch64' \
+elf_header="$("$BIN/llvm-readelf" -h "$OUT")"
+grep -q 'Machine:.*AArch64' <<<"$elf_header" \
     || { echo "not an AArch64 ELF: $OUT" >&2; exit 1; }
 
 needed="$("$BIN/llvm-readelf" -d "$OUT" | grep 'NEEDED' | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p' || true)"
