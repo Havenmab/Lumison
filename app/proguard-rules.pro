@@ -189,3 +189,6 @@
 -keep class org.bytedeco.javacpp.** { *; }
 -dontwarn org.bytedeco.**
 
+
+# StarryStream JNI：native 方法名必须与 libstarry_stream_dsp.so 的符号一致。
+-keep class com.ljyh.mei.sing.StarryStreamDsp { *; }

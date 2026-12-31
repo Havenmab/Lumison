@@ -100,7 +100,7 @@ app/                     Android 应用模块
     widget/                桌面小组件
     mcp/                   本地 MCP 服务
   src/main/java/app/cadence/backend/   vendored Cadence 后端
-  src/main/cpp/            Band-SCNet、kissfft 与 native 音频输出
+  src/main/cpp/            StarryStream DSP、kissfft 与 native 音频输出
 automix/                 自动过渡决策、规划与调度模块
 lyrics/                  LyricKt 歌词模块
 docs/                    接入记录、实测报告与排障文档

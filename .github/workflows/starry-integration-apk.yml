@@ -1,0 +1,94 @@
+name: StarryStream Integration POC APK
+
+on:
+  push:
+    branches:
+      - poc/starry-stream
+    paths:
+      - 'poc/starry-integration/**'
+      - 'app/src/main/java/com/ljyh/mei/sing/**'
+      - 'app/src/main/assets/starry-stream-v1-fp32_dyn_bottleneck_int8.tflite'
+      - 'app/src/main/cpp/sing/starry_stream_dsp.*'
+      - 'app/src/main/cpp/sing/starry_stream_jni.cpp'
+      - 'app/src/main/cpp/CMakeLists.txt'
+      - '.github/workflows/starry-integration-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check out Glasmio source (pinned 7dcec5a)
+        uses: actions/checkout@v7
+        with:
+          repository: NEORUAA/Glasmio
+          ref: 7dcec5a4e0170f0fd78aa5aa8fc0155b735a5c7d
+          path: .glasmio-ci
+          persist-credentials: false
+
+      - name: Place Glasmio beside the app checkout
+        run: mv "$GITHUB_WORKSPACE/.glasmio-ci" "$GITHUB_WORKSPACE/../Glasmio"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-37.1" "platforms;android-37.2" "build-tools;37.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+
+      - name: Cache the Cadence engine libraries
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a
+          key: cadence-native-v1-${{ runner.os }}-${{ hashFiles('scripts/cadence-native.sha256', 'scripts/fetch-cadence-native.sh') }}
+
+      - name: Stage the Cadence engine libraries
+        run: scripts/fetch-cadence-native.sh
+
+      - name: Build isolated integration debug APK
+        run: ./gradlew :app:assembleDebug -Pmei.applicationId=com.havenmab.amclient.starrypoc --no-daemon --build-cache
+
+      - name: Rename APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk starry-integration-poc-arm64.apk
+          ls -lh starry-integration-poc-arm64.apk
+          sha256sum starry-integration-poc-arm64.apk
+
+      - name: Upload integration POC APK artifact
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: starry-integration-poc-apk
+          path: starry-integration-poc-arm64.apk
+          if-no-files-found: error
+
+      - name: Publish integration POC APK to prerelease
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -f starry-integration-poc-arm64.apk ]; then
+            gh release view starry-integration >/dev/null 2>&1 || gh release create starry-integration --title "StarryStream integration POC APK" --notes "Isolated-applicationId build (com.havenmab.amclient.starrypoc) of the Lumison app with StarryStream v1 mixed-int8 karaoke engine; installs alongside the main app. Branch poc/starry-stream." --prerelease
+            gh release upload starry-integration starry-integration-poc-arm64.apk --clobber
+          fi
