@@ -38,9 +38,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
           python -m pip install litert-torch==0.12.0 ai-edge-litert==2.5.0
+          # torchao is optional for litert-torch (optional import) but pip pulls a build that requires torch>=2.11.
+          python -m pip uninstall -y torchao
+          python -c "import litert_torch, ai_edge_litert; print('litert_torch', getattr(litert_torch, '__version__', 'ok'), 'ai_edge_litert', getattr(ai_edge_litert, '__version__', 'ok'))"
 
       - name: Convert to TFLite and verify parity
         run: |
+          set -o pipefail
           mkdir -p tflite-poc-out
           python scripts/starry_stream_tflite_poc.py --starry-dir .starry-stream --out-dir tflite-poc-out 2>&1 | tee tflite-poc-out/run.log
 
