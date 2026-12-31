@@ -159,6 +159,9 @@ internal object HiroSubPlayback {
             // This is Hiro's store FPS request, not the main-process Widevine/catalog transport.
             val body = JSONObject().put("guid", session.guid).put("offline", "true").put("adamId", adamId.toString())
                 .put("spc", HiroCrypto.b64(spc)).put("keyUri", keyUri).toString().toByteArray(Charsets.UTF_8)
+            Log.d(TAG, "FPS request adam=$adamId key=${keyUri.substringAfterLast('/')} spc=${spc.size}B " +
+                "guidLen=${session.guid.length} dsidLen=${session.dsid.length} pwdLen=${session.passwordToken.length} " +
+                "sap=${client.sap != null} region=${session.storefront}")
             val response = try {
                 client.request(session, FPS, body, "POST", mapOf("Content-Type" to "application/json"))
             } catch (failure: HiroError) {
@@ -280,5 +283,8 @@ internal object HiroSubPlayback {
         Log.w(TAG, "$diagnostic wrapped ${failure.diagnostic} (status=${failure.httpStatus}, network=${failure.networkFailure})")
         throw HiroError(diagnostic, failure.httpStatus, failure.networkFailure)
     } catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
-    catch (_: Exception) { throw HiroError(diagnostic) }
+    catch (failure: Exception) {
+        Log.w(TAG, "$diagnostic threw ${failure.javaClass.simpleName}")
+        throw HiroError(diagnostic)
+    }
 }
