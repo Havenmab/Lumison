@@ -160,8 +160,11 @@ public class MainActivity extends Activity {
         }
 
         void setStft(float[] data) {
-            FloatBuffer fb = stft.asFloatBuffer();
-            fb.position(0);
+            // ByteBuffer.asFloatBuffer() derives its limit from remaining bytes; after TFLite reads a
+            // direct input buffer, position may sit at the end. Work on a freshly cleared duplicate.
+            ByteBuffer dup = stft.duplicate().order(ByteOrder.nativeOrder());
+            dup.clear();
+            FloatBuffer fb = dup.asFloatBuffer();
             fb.put(data);
         }
 
@@ -191,8 +194,11 @@ public class MainActivity extends Activity {
 
         float[] readOutput(ByteBuffer buffer, int floats) {
             float[] out = new float[floats];
-            FloatBuffer fb = buffer.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
-            fb.position(0);
+            // After TFLite copies an output into a direct ByteBuffer, its position is at the end.
+            // asFloatBuffer() would then yield limit=0, so clear a duplicate first.
+            ByteBuffer dup = buffer.duplicate().order(ByteOrder.nativeOrder());
+            dup.clear();
+            FloatBuffer fb = dup.asFloatBuffer();
             fb.get(out);
             return out;
         }
@@ -337,7 +343,7 @@ public class MainActivity extends Activity {
                 out.append(parityLine("CONV_INT8 vs FP32", ref, runParity(models.get("CONV_INT8"), parityChunks), parityChunks.length)).append(NL);
             } catch (Throwable t) {
                 Log.e(TAG, "parity check failed", t);
-                out.append("Parity check FAILED: " + t).append(NL);
+                out.append("Parity check FAILED: " + Log.getStackTraceString(t)).append(NL);
             }
         }
         out.append(NL);
