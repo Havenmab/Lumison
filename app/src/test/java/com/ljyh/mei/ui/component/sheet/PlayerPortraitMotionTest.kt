@@ -134,6 +134,14 @@ class PlayerPortraitMotionTest {
         }
     }
 
+    @Test fun aHiddenPortraitCardIsNotFadedBackOverTheWallpaperByTheSharedLayer() {
+        assertEquals(0f, playerPortraitArtworkAlpha(0f, 0f), 0f)
+        assertEquals(0f, playerPortraitArtworkAlpha(0f, 0.5f), 0f)
+        assertEquals(0f, playerPortraitArtworkAlpha(0f, 1f), 0f)
+        assertEquals(1f, playerPortraitArtworkAlpha(1f, 0f), 0f)
+        assertEquals(0.5f, playerPortraitArtworkAlpha(0.5f, 1f), 0f)
+    }
+
     @Test fun exposedCornersRemainRoundedEvenWhenThePageIsStillFullWidth() {
         assertEquals(24f, playerPortraitCornerRadius(24f, 16f, 0f, 720f), 0f)
         assertEquals(20f, playerPortraitCornerRadius(24f, 16f, 0.5f, 432f), 0f)

@@ -319,7 +319,9 @@ internal class PlayerSheetLayers(
     }
 
     val targetArtworkLayoutSize get() = targetArtworkGeometry.layoutSize
-    val targetArtworkOpacity get() = targetArtworkGeometry.opacity
+    // Read the live geometry opacity: the artwork may decide to hide its still card mid-transition
+    // (e.g. the portrait wallpaper becomes ready), and a frozen opacity would keep drawing it.
+    val targetArtworkOpacity get() = fullArtworkGeometry?.invoke()?.opacity ?: targetArtworkGeometry.opacity
     val targetArtworkClipBounds get() = targetArtworkGeometry.clipBounds
     val visibleArtworkBounds: Rect
         get() {
@@ -1095,10 +1097,11 @@ internal fun PlayerSheetArtworkOverlay(layers: PlayerSheetLayers) {
                     }
                     val progress = layers.motionProgress
                     val portrait = layers.targetPortrait
+                    val targetOpacity = layers.targetArtworkOpacity
                     alpha = if (portrait != null) {
-                        playerArtworkOpacity(layers.targetArtworkOpacity, playerPortraitReveal(progress))
-                    } else if (layers.targetArtworkOpacity <= 0.001f) 0f
-                    else playerArtworkOpacity(layers.targetArtworkOpacity, progress)
+                        playerPortraitArtworkAlpha(targetOpacity, playerPortraitReveal(progress))
+                    } else if (targetOpacity <= 0.001f) 0f
+                    else playerArtworkOpacity(targetOpacity, progress)
                     val target = layers.targetArtwork
                     val artworkBounds = layers.movingCard()
                     val bounds = artworkBounds.translate(layers.motionOffset)

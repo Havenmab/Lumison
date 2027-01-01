@@ -288,6 +288,14 @@ internal data class PlayerArtworkGeometry(
 internal fun playerArtworkOpacity(targetOpacity: Float, progress: Float): Float =
     mix(1f, targetOpacity.coerceIn(0f, 1f), progress.coerceIn(0f, 1f))
 
+/**
+ * The portrait transition's shared still card. When the card is already hidden for the moving
+ * wallpaper ([targetOpacity] is 0), the shared layer must not fade the card back in over the video;
+ * only the full-bleed portrait is drawn.
+ */
+internal fun playerPortraitArtworkAlpha(targetOpacity: Float, reveal: Float): Float =
+    if (targetOpacity <= 0.001f) 0f else playerArtworkOpacity(targetOpacity, reveal)
+
 /** Expand the viewport continuously as the shared cover returns to the mini-player. */
 internal fun playerArtworkClipRect(targetClip: Rect, host: Rect, progress: Float): Rect =
     playerContainerRect(host, targetClip, progress).translate(-host.topLeft)
