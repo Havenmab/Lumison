@@ -631,9 +631,7 @@ class AutoMixController internal constructor(
         // Preparing it on the standby deck can create a second DRM session and turn a
         // transient source failure into a service-wide playback failure.
         if (player.currentMediaItem?.metadata?.stationStream != null ||
-            player.currentMediaItem?.metadata?.appleWidevine == true ||
-            nextItem.metadata?.stationStream != null ||
-            nextItem.metadata?.appleWidevine == true
+            nextItem.metadata?.stationStream != null
         ) {
             clearStandby(resetRetry = true)
             return
@@ -1188,7 +1186,9 @@ class AutoMixController internal constructor(
             ?.let { playbackPositionToStereoMs(it, inPolicy) } ?: 0L
         val outgoingKnownMs = autoMixPlanningDurationMs(outgoingMetadataMs, 0L, outObservedStereoMs)
         val incomingKnownMs = autoMixPlanningDurationMs(incomingMetadataMs, 0L, inObservedStereoMs)
-        val outgoingLocal = if (autoMixShouldUseLocalLoudness(outgoingApple, outgoingKnownMs)) {
+        val outgoingLocal = if (outgoing.metadata?.appleWidevine != true &&
+            autoMixShouldUseLocalLoudness(outgoingApple, outgoingKnownMs)
+        ) {
             localLoudness?.curve(
                 outgoing.mediaId,
                 autoMixPlanningDurationMs(outgoingMetadataMs, 0L, outgoingDurationMs),
@@ -1196,7 +1196,9 @@ class AutoMixController internal constructor(
         } else {
             null
         }
-        val incomingLocal = if (autoMixShouldUseLocalLoudness(incomingApple, incomingKnownMs)) {
+        val incomingLocal = if (incoming.metadata?.appleWidevine != true &&
+            autoMixShouldUseLocalLoudness(incomingApple, incomingKnownMs)
+        ) {
             localLoudness?.curve(
                 incoming.mediaId,
                 autoMixPlanningDurationMs(incomingMetadataMs, 0L, incomingDurationMs),
@@ -1369,12 +1371,16 @@ class AutoMixController internal constructor(
                 localDurationMs = 0L,
                 observedDurationMs = inObservedStereoMs,
             )
-            val outgoingLocal = if (autoMixShouldUseLocalLoudness(outgoingApple, outgoingKnownMs)) {
+            val outgoingLocal = if (outgoing.metadata?.appleWidevine != true &&
+                autoMixShouldUseLocalLoudness(outgoingApple, outgoingKnownMs)
+            ) {
                 localLoudness?.cached(outgoing.mediaId)
             } else {
                 null
             }
-            val incomingLocal = if (autoMixShouldUseLocalLoudness(incomingApple, incomingKnownMs)) {
+            val incomingLocal = if (incoming.metadata?.appleWidevine != true &&
+                autoMixShouldUseLocalLoudness(incomingApple, incomingKnownMs)
+            ) {
                 localLoudness?.cached(incoming.mediaId)
             } else {
                 null
@@ -1646,14 +1652,14 @@ class AutoMixController internal constructor(
             .distinct()
         val items = indices.mapNotNull { player.getMediaItemAtOrNull(it) }
         val keep = items
-            .filter { it.metadata?.stationStream == null && it.metadata?.appleWidevine != true }
+            .filter { it.metadata?.stationStream == null }
             .map { it.mediaId }
             .toSet()
         prefetchJobs.keys.filter { it !in keep }.forEach { mediaId ->
             prefetchJobs.remove(mediaId)?.cancel()
         }
         for (item in items) {
-            if (item.metadata?.stationStream != null || item.metadata?.appleWidevine == true) continue
+            if (item.metadata?.stationStream != null) continue
             val mediaId = item.mediaId
             if (prefetchJobs[mediaId]?.isActive == true) continue
             val durationHintMs = autoMixPlanningDurationMs(
@@ -1674,7 +1680,9 @@ class AutoMixController internal constructor(
                         }
                     }
                     val apple = appleAudioAnalysis?.cachedAnalysis(ref)
-                    if (autoMixShouldUseLocalLoudness(apple, durationHintMs)) {
+                    if (item.metadata?.appleWidevine != true &&
+                        autoMixShouldUseLocalLoudness(apple, durationHintMs)
+                    ) {
                         try {
                             localLoudness?.curve(mediaId, durationHintMs)
                         } catch (cancelled: CancellationException) {
