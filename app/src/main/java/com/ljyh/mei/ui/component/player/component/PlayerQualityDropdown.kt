@@ -7,10 +7,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
@@ -27,7 +30,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
@@ -202,6 +208,24 @@ fun PlayerQualityDropdown(
             // Animatable follows the system animator duration scale, including disabled motion.
             titleAlpha.animateTo(1f, tween(160))
         }
+        val isDolby = !isPlayingLocalSource && quality?.tier == StreamQuality.Tier.ATMOS
+        val isLossless = !isPlayingLocalSource &&
+            (quality?.tier == StreamQuality.Tier.LOSSLESS || quality?.tier == StreamQuality.Tier.HIRES)
+        if (isDolby) {
+            // Apple's official double-D + Dolby Atmos wordmark, shown bare and intentionally not
+            // clickable: only the lossless/quality badge opens the quality menu.
+            Image(
+                painter = painterResource(R.drawable.ic_apple_music_dolby_atmos),
+                contentDescription = title,
+                colorFilter = ColorFilter.tint(color),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .height(15.dp)
+                    .aspectRatio(83f / 15f)
+                    .graphicsLayer { alpha = titleAlpha.value },
+            )
+            return@AnimatedContent
+        }
         val detailTitle = quality?.takeIf { !isPlayingLocalSource }?.let { streamQualityTitle(it, includeSpec = true) }
 
         GlasmioMenu(
@@ -230,13 +254,26 @@ fun PlayerQualityDropdown(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
                 ) {
-                    SfIcon(
-                        systemName = "waveform",
-                        contentDescription = null,
-                        tint = color,
-                        size = 10.dp,
-                        modifier = Modifier.padding(end = 4.dp),
-                    )
+                    if (isLossless) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_apple_music_lossless),
+                            contentDescription = null,
+                            colorFilter = ColorFilter.tint(color),
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .height(10.dp)
+                                .aspectRatio(14f / 9f),
+                        )
+                    } else {
+                        SfIcon(
+                            systemName = "waveform",
+                            contentDescription = null,
+                            tint = color,
+                            size = 10.dp,
+                            modifier = Modifier.padding(end = 4.dp),
+                        )
+                    }
                     Text(
                         text = title,
                         style = style,

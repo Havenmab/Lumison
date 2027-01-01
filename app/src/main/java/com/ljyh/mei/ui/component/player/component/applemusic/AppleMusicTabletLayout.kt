@@ -143,8 +143,11 @@ fun AppleMusicTabletLayout(
         val tabletHandleTopInset = AppleMusicDimensions.handleTopInset
         val tabletQueueTopInset = tabletHandleTopInset + 24.dp
         val nearSquare = rememberDeviceInfo().isNearSquare
-        // Reserve the entire action row across both panes.
-        val controlsBottom = maxHeight - actionBottom - PLAYER_ACTION_BUTTON_SIZE - 32.dp
+        // Reserve the entire action row across both panes. The metadata/progress/transport/volume
+        // block starts at cover bottom and is dropped by this gap so its bottom meets the action
+        // row, halving the visible space between the volume rail and the AirPlay button.
+        val actionRowGap = 32.dp
+        val controlsBottom = maxHeight - actionBottom - PLAYER_ACTION_BUTTON_SIZE - actionRowGap
         val minPaneWidth = if (nearSquare) {
             val halfContentWidth = (maxWidth - tabletMargin * 3) / 2
             val controlsWidth = 48.dp * 2 + 64.dp * 3
@@ -206,6 +209,7 @@ fun AppleMusicTabletLayout(
 
                 Column(
                     modifier = Modifier.fillMaxWidth()
+                        .offset { IntOffset(0, actionRowGap.roundToPx()) }
                         .wrapContentHeight(unbounded = true)
                         .onSizeChanged { footerHeightPx = it.height },
                     horizontalAlignment = Alignment.CenterHorizontally,
