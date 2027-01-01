@@ -110,29 +110,3 @@ class MotionPlayerCache {
         rendered = false
     }
 }
-
-/**
- * One [MotionPlayerCache] per clip URL, so the outgoing and incoming AutoMix covers can run at the same
- * time and the incoming clip's player is handed straight to the base cover when the decks promote.
- */
-@Stable
-internal class MotionPlayerCachePool {
-    private val caches = HashMap<String, MotionPlayerCache>()
-
-    fun forUrl(url: String?): MotionPlayerCache? = url?.takeIf { it.isNotBlank() }?.let { key ->
-        caches.getOrPut(key) { MotionPlayerCache() }
-    }
-
-    fun isRendered(url: String?): Boolean = url != null && caches[url]?.isRendered(url) == true
-
-    /** Release clips that are neither the current nor the AutoMix incoming cover any more. */
-    fun retain(urls: Set<String>) {
-        val stale = caches.keys.filter { it !in urls }
-        stale.forEach { key -> caches.remove(key)?.release() }
-    }
-
-    fun release() {
-        caches.values.forEach(MotionPlayerCache::release)
-        caches.clear()
-    }
-}

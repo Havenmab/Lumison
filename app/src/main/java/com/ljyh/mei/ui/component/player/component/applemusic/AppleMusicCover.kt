@@ -2,12 +2,11 @@ package com.ljyh.mei.ui.component.player.component.applemusic
 
 import androidx.annotation.OptIn
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,8 +20,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -50,12 +51,10 @@ import com.kyant.capsule.ContinuousRoundedRectangle
 import com.ljyh.mei.constants.OriginalCoverKey
 import com.ljyh.mei.data.model.MediaMetadata
 import com.ljyh.mei.playback.PlayerConnection
+import com.ljyh.mei.source.api.SourceMotionArtwork
 import com.ljyh.mei.source.api.TrackRef
 import com.ljyh.mei.ui.component.MotionArtwork
-import com.ljyh.mei.ui.component.MotionPlayerCachePool
-import com.ljyh.mei.ui.component.player.AutoMixIncomingArtwork
 import com.ljyh.mei.ui.component.player.LocalAutoMixArtworkFrame
-import com.ljyh.mei.ui.component.player.PlayerArtworkTransition
 import com.ljyh.mei.ui.component.utils.rememberDeviceInfo
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.ui.component.sheet.playerArtwork
@@ -68,6 +67,13 @@ import kotlinx.coroutines.launch
 import net.engawapg.lib.zoomable.rememberZoomState
 import net.engawapg.lib.zoomable.zoomable
 
+/** One cover in the AutoMix stack: its still artwork and, when present, its moving clip. */
+private data class CoverMotionLayer(
+    val url: String,
+    val motionUrl: String?,
+    val painter: Painter?,
+)
+
 @OptIn(UnstableApi::class)
 @Composable
 fun Cover(
@@ -79,7 +85,6 @@ fun Cover(
     onClick: (() -> Unit)? = null,
     onDoubleClick: (Offset, Int) -> Unit = { _, _ -> }
 ) {
-    val context = LocalContext.current
     val sheet = LocalPlayerSheet.current
     val sheetExpanded by remember(sheet) {
         derivedStateOf { sheet == null || sheet.state.isExpanded }
@@ -92,29 +97,82 @@ fun Cover(
     // A phone shows the tall clip in a tall frame; every other layout is square and takes the square clip.
     val motion by playerConnection.service.currentMotionArtwork.collectAsStateWithLifecycle()
     val device = rememberDeviceInfo()
-    val tallMotion = !device.isLandscape && !device.isTablet && motion?.tallUrl != null
-    val motionUrl = motion?.let { if (tallMotion) it.tallUrl else it.squareUrl ?: it.tallUrl }
     val mixFrame = LocalAutoMixArtworkFrame.current
+    // The completed mix frame can still carry the incoming clip before currentMotionArtwork catches
+    // up with the promotion, so remember each resolved mix clip by its cover URL and prefer it while
+    // the keyed layer crosses the handoff.
+    val mixMotionByUrl = remember { mutableMapOf<String, SourceMotionArtwork>() }
+    SideEffect {
+        val frame = mixFrame ?: return@SideEffect
+        val mixMotion = frame.motion ?: return@SideEffect
+        mixMotionByUrl[frame.url] = mixMotion
+    }
+    val currentMotion = mixFrame?.takeIf { it.url == mediaMetadata.coverUrl }?.motion
+        ?: mixMotionByUrl[mediaMetadata.coverUrl]
+        ?: motion
+    val tallMotion = !device.isLandscape && !device.isTablet && currentMotion?.tallUrl != null
+    val motionUrl = currentMotion?.let { if (tallMotion) it.tallUrl else it.squareUrl ?: it.tallUrl }
     val incomingMotionUrl = mixFrame?.motion?.let {
         if (tallMotion) it.tallUrl ?: it.squareUrl else it.squareUrl ?: it.tallUrl
     }
-    val motionPool = remember { MotionPlayerCachePool() }
-    DisposableEffect(motionPool) { onDispose { motionPool.release() } }
-    var baseMotionRendered by remember(motionUrl) {
-        mutableStateOf(motionPool.isRendered(motionUrl))
+    // AutoMix is a stack of keyed cover layers. Keeping the incoming layer mounted and moving it to
+    // the top of the stack at promotion preserves its TextureView and player, so there is no
+    // static/white frame while the new cover takes over. A manual (non-AutoMix) cover change keeps
+    // the previous layer for the original 500ms fade.
+    val currentLayer = CoverMotionLayer(
+        url = mediaMetadata.coverUrl,
+        motionUrl = motionUrl,
+        painter = mixFrame?.takeIf { it.url == mediaMetadata.coverUrl }?.painter,
+    )
+    val incomingLayer = mixFrame?.url?.takeIf { it != currentLayer.url }?.let { url ->
+        CoverMotionLayer(url = url, motionUrl = incomingMotionUrl, painter = mixFrame?.painter)
     }
-    // Keep the incoming layer over the outgoing clip while AutoMix runs, and after promotion until
-    // the base cover has taken over the incoming clip's player. A static incoming cover (no clip)
-    // can keep its image overlay for the completed mix as the original player does.
-    val overlayActive = mixFrame != null && (
-        incomingMotionUrl == null ||
-            !mixFrame.completed ||
-            motionUrl != incomingMotionUrl ||
-            !baseMotionRendered
-        )
-    val baseMotionCache = motionPool.forUrl(motionUrl)
-    val incomingMotionCache = motionPool.forUrl(incomingMotionUrl)
-    SideEffect { motionPool.retain(setOfNotNull(motionUrl, incomingMotionUrl)) }
+    var lastLayer by remember { mutableStateOf(currentLayer) }
+    var retainedLayer by remember { mutableStateOf<CoverMotionLayer?>(null) }
+    val manualFade = remember { Animatable(1f) }
+    val autoMixSeen = remember { booleanArrayOf(false) }
+    val previous = lastLayer
+    // The first composition of a manual track change already draws the previous layer under the
+    // incoming one at alpha 0, so the crossfade does not flash the new cover for a frame first.
+    val manualSwitchPending = currentLayer.url != previous.url && !autoMixSeen[0]
+    val visibleRetained = if (manualSwitchPending) previous else retainedLayer
+    LaunchedEffect(currentLayer.url, mixFrame != null) {
+        if (mixFrame != null) {
+            autoMixSeen[0] = true
+        } else if (currentLayer.url == lastLayer.url) {
+            // A mix that was cancelled before promotion must not swallow the next manual fade.
+            autoMixSeen[0] = false
+        }
+        val previousLayer = lastLayer
+        if (currentLayer.url != previousLayer.url) {
+            // Promotion can clear the AutoMix frame in the same composition that switches the
+            // current cover; that is a keyed-layer handoff, not a manual track change.
+            if (!autoMixSeen[0]) {
+                retainedLayer = previousLayer
+                manualFade.snapTo(0f)
+                try {
+                    manualFade.animateTo(1f, tween(500))
+                } finally {
+                    if (retainedLayer == previousLayer) retainedLayer = null
+                }
+            } else {
+                retainedLayer = null
+                autoMixSeen[0] = false
+            }
+        }
+        lastLayer = currentLayer
+    }
+    val layers = buildList {
+        visibleRetained?.let { add(it to { 1f }) }
+        incomingLayer?.let { add(it to { mixFrame?.fraction?.invoke() ?: 1f }) }
+        add(currentLayer to {
+            when {
+                manualSwitchPending -> 0f
+                retainedLayer != null -> manualFade.value
+                else -> 1f
+            }
+        })
+    }.distinctBy { it.first.url }
 
     val coverShape = ContinuousRoundedRectangle(12.dp)
     val animatedCoverScale by rememberAppleMusicPlaybackScale(isPlaying, sheetExpanded, pausedScale)
@@ -154,40 +212,14 @@ fun Cover(
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
         ) {
             Box(Modifier.fillMaxSize()) {
-                PlayerArtworkTransition(
-                    coverUrl = mediaMetadata.coverUrl,
-                    modifier = Modifier.fillMaxSize(),
-                    transitionSpec = { fadeIn(tween(500)) togetherWith fadeOut(tween(500)) },
-                    autoMixIncoming = false,
-                ) { coverUrl ->
-                    val url = coverUrl.orEmpty()
-                    val trackRef = mediaMetadata.trackRef.takeIf { coverUrl == mediaMetadata.coverUrl }
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .placeholderMemoryCacheKey(url.smallImage())
-                            .data(if (originalCover) url.appleArtworkEdge(3000) else url.appleArtworkEdge(1600))
-                            .crossfade(false)
-                            .build(),
-                        contentScale = ContentScale.Crop,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                // The still cover stays underneath until the first frame of the clip is drawn.
-                MotionArtwork(
-                    url = motionUrl,
-                    modifier = Modifier.fillMaxSize(),
-                    playerCache = baseMotionCache,
-                    onRevealed = { baseMotionRendered = true },
-                )
-                if (overlayActive) {
-                    AutoMixIncomingArtwork()
-                    MotionArtwork(
-                        url = incomingMotionUrl,
-                        modifier = Modifier.fillMaxSize(),
-                        playerCache = incomingMotionCache,
-                        alpha = { mixFrame?.fraction?.invoke() ?: 1f },
-                    )
+                layers.forEach { (layer, layerAlpha) ->
+                    key(layer.url) {
+                        CoverMotionLayerContent(
+                            layer = layer,
+                            alpha = layerAlpha,
+                            originalCover = originalCover,
+                        )
+                    }
                 }
             }
         }
@@ -199,6 +231,53 @@ fun Cover(
                 onDismiss = { showFullImage = false }
             )
         }
+    }
+}
+
+/**
+ * Draws one cover layer. The still artwork holds the layer until the clip's first frame is drawn,
+ * then the clip alone represents the layer (no simultaneous still + moving ghosting; the layer's
+ * AutoMix alpha does the crossfade between tracks).
+ */
+@OptIn(UnstableApi::class)
+@Composable
+private fun CoverMotionLayerContent(
+    layer: CoverMotionLayer,
+    alpha: () -> Float,
+    originalCover: Boolean,
+) {
+    val context = LocalContext.current
+    var motionRendered by remember(layer.url, layer.motionUrl) { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize()) {
+        if (!motionRendered) {
+            val painter = layer.painter
+            if (painter != null) {
+                Image(
+                    painter = painter,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha() },
+                )
+            } else {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .placeholderMemoryCacheKey(layer.url.smallImage())
+                        .data(if (originalCover) layer.url.appleArtworkEdge(3000) else layer.url.appleArtworkEdge(1600))
+                        .crossfade(false)
+                        .build(),
+                    contentScale = ContentScale.Crop,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha() },
+                )
+            }
+        }
+        MotionArtwork(
+            url = layer.motionUrl,
+            modifier = Modifier.fillMaxSize(),
+            revealed = true,
+            alpha = alpha,
+            onRevealed = { motionRendered = true },
+        )
     }
 }
 

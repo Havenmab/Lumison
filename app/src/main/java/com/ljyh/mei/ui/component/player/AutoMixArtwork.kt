@@ -42,6 +42,10 @@ internal fun PlayerArtworkTransition(
 ) {
     val frame = LocalAutoMixArtworkFrame.current
     val promoted = frame?.takeIf { it.completed }
+    // Only hide the animated content when the promoted overlay will actually draw the incoming
+    // still. A clip-only frame has no painter, and a caller that disables the overlay (the portrait
+    // wallpaper supplies the incoming cover itself) still needs the base content as its fallback.
+    val promotedOverlay = autoMixIncoming && promoted?.painter != null
     Box(modifier, propagateMinConstraints = true) {
         AnimatedContent(
             targetState = promoted?.url ?: coverUrl,
@@ -50,7 +54,7 @@ internal fun PlayerArtworkTransition(
                     (EnterTransition.None togetherWith ExitTransition.None).using(null)
                 } else transitionSpec()
             },
-            modifier = if (promoted == null) Modifier else Modifier
+            modifier = if (!promotedOverlay) Modifier else Modifier
                 .graphicsLayer { alpha = 0f }
                 .clearAndSetSemantics { },
             label = "CoverTransition",

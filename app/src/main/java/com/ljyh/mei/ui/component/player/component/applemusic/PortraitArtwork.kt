@@ -83,6 +83,9 @@ internal fun PortraitArtwork(
     val initialReady = initiallyReady || motionPlayerCache?.isRendered(url) == true
     val hasFrame = remember(url, preview, motionPlayerCache) { mutableStateOf(initialReady) }
     var ready by remember(url, preview, motionPlayerCache) { mutableStateOf(initialReady) }
+    var motionRendered by remember(url, preview, motionPlayerCache) {
+        mutableStateOf(motionPlayerCache?.isRendered(url) == true)
+    }
     val currentOnReady by rememberUpdatedState(onReady)
     LaunchedEffect(ready) { if (ready) currentOnReady() }
     if (!visible && !hasFrame.value) return
@@ -188,7 +191,7 @@ internal fun PortraitArtwork(
             }
             // Only a tall preview may draw in the 3:4 portrait frame; a square still would be
             // cropped/zoomed here and then snap back when the tall frame arrives.
-            if (!preview.isNullOrBlank()) {
+            if (!motionRendered && !preview.isNullOrBlank()) {
                 AsyncImage(
                     model = preview,
                     contentDescription = null,
@@ -202,8 +205,12 @@ internal fun PortraitArtwork(
                     url = url,
                     modifier = Modifier.fillMaxSize(),
                     play = visible,
+                    revealed = true,
                     playerCache = motionPlayerCache,
-                    onRevealed = markReady,
+                    onRevealed = {
+                        motionRendered = true
+                        markReady()
+                    },
                 )
             }
         }
