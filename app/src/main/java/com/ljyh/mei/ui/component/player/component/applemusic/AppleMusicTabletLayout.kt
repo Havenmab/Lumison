@@ -143,11 +143,10 @@ fun AppleMusicTabletLayout(
         val tabletHandleTopInset = AppleMusicDimensions.handleTopInset
         val tabletQueueTopInset = tabletHandleTopInset + 24.dp
         val nearSquare = rememberDeviceInfo().isNearSquare
-        // Reserve the entire action row across both panes. The metadata/progress/transport/volume
-        // block starts at cover bottom and is dropped by this gap so its bottom meets the action
-        // row, halving the visible space between the volume rail and the AirPlay button.
-        val actionRowGap = 32.dp
-        val controlsBottom = maxHeight - actionBottom - PLAYER_ACTION_BUTTON_SIZE - actionRowGap
+        // The metadata/progress/transport/volume block ends at the top of the action row. Its
+        // former reserved gap now goes to the cover first (up to the progress rail's width); any
+        // leftover when the cover width is capped becomes space between the cover and the block.
+        val controlsBottom = maxHeight - actionBottom - PLAYER_ACTION_BUTTON_SIZE
         val minPaneWidth = if (nearSquare) {
             val halfContentWidth = (maxWidth - tabletMargin * 3) / 2
             val controlsWidth = 48.dp * 2 + 64.dp * 3
@@ -162,6 +161,7 @@ fun AppleMusicTabletLayout(
             tabletMargin - 24.dp
         })
         val coverSize = (controlsBottom - paneTop - footerHeight).coerceIn(0.dp, paneWidth)
+        val footerGap = (controlsBottom - footerHeight - paneTop - coverSize).coerceAtLeast(0.dp)
         val paneMotion = tween<androidx.compose.ui.unit.Dp>(300, easing = FastOutSlowInEasing)
         val paneOffsetTarget = if (!showDetail) {
             (maxWidth - paneWidth) / 2 - tabletMargin
@@ -207,9 +207,10 @@ fun AppleMusicTabletLayout(
                     )
                 }
 
+                Spacer(Modifier.height(footerGap))
+
                 Column(
                     modifier = Modifier.fillMaxWidth()
-                        .offset { IntOffset(0, actionRowGap.roundToPx()) }
                         .wrapContentHeight(unbounded = true)
                         .onSizeChanged { footerHeightPx = it.height },
                     horizontalAlignment = Alignment.CenterHorizontally,
