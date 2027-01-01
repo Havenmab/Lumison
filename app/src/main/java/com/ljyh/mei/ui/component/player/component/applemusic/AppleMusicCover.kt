@@ -21,6 +21,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +52,9 @@ import com.ljyh.mei.data.model.MediaMetadata
 import com.ljyh.mei.playback.PlayerConnection
 import com.ljyh.mei.source.api.TrackRef
 import com.ljyh.mei.ui.component.MotionArtwork
+import com.ljyh.mei.ui.component.MotionPlayerCachePool
+import com.ljyh.mei.ui.component.player.AutoMixIncomingArtwork
+import com.ljyh.mei.ui.component.player.LocalAutoMixArtworkFrame
 import com.ljyh.mei.ui.component.player.PlayerArtworkTransition
 import com.ljyh.mei.ui.component.utils.rememberDeviceInfo
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
@@ -89,6 +94,25 @@ fun Cover(
     val device = rememberDeviceInfo()
     val tallMotion = !device.isLandscape && !device.isTablet && motion?.tallUrl != null
     val motionUrl = motion?.let { if (tallMotion) it.tallUrl else it.squareUrl ?: it.tallUrl }
+    val mixFrame = LocalAutoMixArtworkFrame.current
+    val incomingMotionUrl = mixFrame?.motion?.let {
+        if (tallMotion) it.tallUrl ?: it.squareUrl else it.squareUrl ?: it.tallUrl
+    }
+    val motionPool = remember { MotionPlayerCachePool() }
+    DisposableEffect(motionPool) { onDispose { motionPool.release() } }
+    var baseMotionRendered by remember(motionUrl) { mutableStateOf(false) }
+    // Keep the incoming layer over the outgoing clip while AutoMix runs, and after promotion until
+    // the base cover has taken over the incoming clip's player. A static incoming cover (no clip)
+    // can keep its image overlay for the completed mix as the original player does.
+    val overlayActive = mixFrame != null && (
+        incomingMotionUrl == null ||
+            !mixFrame.completed ||
+            motionUrl != incomingMotionUrl ||
+            !baseMotionRendered
+        )
+    val baseMotionCache = motionPool.forUrl(motionUrl)
+    val incomingMotionCache = motionPool.forUrl(incomingMotionUrl)
+    SideEffect { motionPool.retain(setOfNotNull(motionUrl, incomingMotionUrl)) }
 
     val coverShape = ContinuousRoundedRectangle(12.dp)
     val animatedCoverScale by rememberAppleMusicPlaybackScale(isPlaying, sheetExpanded, pausedScale)
@@ -127,26 +151,43 @@ fun Cover(
             shape = coverShape,
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
         ) {
-            PlayerArtworkTransition(
-                coverUrl = mediaMetadata.coverUrl,
-                modifier = Modifier.fillMaxSize(),
-                transitionSpec = { fadeIn(tween(500)) togetherWith fadeOut(tween(500)) },
-            ) { coverUrl ->
-                val url = coverUrl.orEmpty()
-                val trackRef = mediaMetadata.trackRef.takeIf { coverUrl == mediaMetadata.coverUrl }
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .placeholderMemoryCacheKey(url.smallImage())
-                        .data(if (originalCover) url.appleArtworkEdge(3000) else url.appleArtworkEdge(1600))
-                        .crossfade(false)
-                        .build(),
-                    contentScale = ContentScale.Crop,
-                    contentDescription = null,
+            Box(Modifier.fillMaxSize()) {
+                PlayerArtworkTransition(
+                    coverUrl = mediaMetadata.coverUrl,
                     modifier = Modifier.fillMaxSize(),
+                    transitionSpec = { fadeIn(tween(500)) togetherWith fadeOut(tween(500)) },
+                    autoMixIncoming = false,
+                ) { coverUrl ->
+                    val url = coverUrl.orEmpty()
+                    val trackRef = mediaMetadata.trackRef.takeIf { coverUrl == mediaMetadata.coverUrl }
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .placeholderMemoryCacheKey(url.smallImage())
+                            .data(if (originalCover) url.appleArtworkEdge(3000) else url.appleArtworkEdge(1600))
+                            .crossfade(false)
+                            .build(),
+                        contentScale = ContentScale.Crop,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                // The still cover stays underneath until the first frame of the clip is drawn.
+                MotionArtwork(
+                    url = motionUrl,
+                    modifier = Modifier.fillMaxSize(),
+                    playerCache = baseMotionCache,
+                    onRevealed = { baseMotionRendered = true },
                 )
+                if (overlayActive) {
+                    AutoMixIncomingArtwork()
+                    MotionArtwork(
+                        url = incomingMotionUrl,
+                        modifier = Modifier.fillMaxSize(),
+                        playerCache = incomingMotionCache,
+                        alpha = { mixFrame?.fraction?.invoke() ?: 1f },
+                    )
+                }
             }
-            // The still cover stays underneath until the first frame of the clip is drawn.
-            MotionArtwork(motionUrl, Modifier.fillMaxSize())
         }
 
         if (showFullImage) {

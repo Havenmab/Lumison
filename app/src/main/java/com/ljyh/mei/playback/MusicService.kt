@@ -155,6 +155,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -318,7 +319,14 @@ class MusicService : MediaLibraryService(),
 
     /** The moving clips of the playing track's cover, once they have been looked up. */
     val currentMotionArtwork = MutableStateFlow<com.ljyh.mei.source.api.SourceMotionArtwork?>(null)
+    /** The moving clips of the AutoMix incoming track, resolved before the decks swap. */
+    val upcomingMotionArtwork = MutableStateFlow<com.ljyh.mei.source.api.SourceMotionArtwork?>(null)
+    val upcomingMotionArtworkSongId = MutableStateFlow<String?>(null)
     private var motionArtworkSongId: String? = null
+    private var upcomingMotionSongId: String? = null
+    private val motionArtworkCache = HashMap<String, com.ljyh.mei.source.api.SourceMotionArtwork>()
+    private val motionArtworkCallbacks = HashMap<String, MutableList<(com.ljyh.mei.source.api.SourceMotionArtwork?) -> Unit>>()
+    private val motionArtworkJobs = HashMap<String, Job>()
 
     private val playbackFailures = PlaybackFailureTracker()
     private var failureProgressJob: Job? = null
@@ -570,6 +578,11 @@ class MusicService : MediaLibraryService(),
             autoMixEffects = autoMixEffectStates,
             autoMixSmart = autoMixSmartStates,
         )
+        // Resolve the next song's moving artwork while the outgoing song is still playing, so the
+        // AutoMix cover crossfade can use the real clip instead of waiting for promotion.
+        scope.launch {
+            autoMixController.upcoming.collect { metadata -> resolveUpcomingMotionArtwork(metadata) }
+        }
         // 唱歌开着的时候自动混音必须停（关掉唱歌会自动恢复，不改用户的设置）。
         autoMixController.setKaraokeActive(KaraokeRuntimeState.snapshot().enabled)
         audioPlayer = AudioPlayer(player) {
@@ -1804,14 +1817,52 @@ class MusicService : MediaLibraryService(),
 
     /** The cover's moving clips come from the album, which a song usually names only by title. */
     private fun resolveMotionArtwork(metadata: MediaMetadata?) {
-        val songId = metadata?.takeIf { it.stationStream == null }?.trackRef?.takeIf { it.providerId == ProviderIds.APPLE_MUSIC }?.trackId
+        val songId = appleMotionSongId(metadata)
         if (songId == motionArtworkSongId) return
         motionArtworkSongId = songId
-        currentMotionArtwork.value = null
-        if (songId == null) return
-        scope.launch {
-            val artwork = motionArtworkResolver.resolveSong(songId)
+        currentMotionArtwork.value = songId?.let(motionArtworkCache::get)
+        if (songId == null || currentMotionArtwork.value != null) return
+        requestMotionArtwork(songId) { artwork ->
             if (motionArtworkSongId == songId) currentMotionArtwork.value = artwork
+        }
+    }
+
+    private fun resolveUpcomingMotionArtwork(metadata: MediaMetadata?) {
+        val songId = appleMotionSongId(metadata)
+        if (songId == upcomingMotionSongId) return
+        upcomingMotionSongId = songId
+        upcomingMotionArtworkSongId.value = songId
+        upcomingMotionArtwork.value = songId?.let(motionArtworkCache::get)
+        if (songId == null || upcomingMotionArtwork.value != null) return
+        requestMotionArtwork(songId) { artwork ->
+            if (upcomingMotionSongId == songId) upcomingMotionArtwork.value = artwork
+        }
+    }
+
+    private fun appleMotionSongId(metadata: MediaMetadata?): String? =
+        metadata?.takeIf { it.stationStream == null }?.trackRef
+            ?.takeIf { it.providerId == ProviderIds.APPLE_MUSIC }?.trackId
+
+    /** Share one lookup between the current and incoming slots, and cache the result for promotion. */
+    private fun requestMotionArtwork(songId: String, onResult: (com.ljyh.mei.source.api.SourceMotionArtwork?) -> Unit) {
+        motionArtworkCache[songId]?.let { onResult(it); return }
+        val queued = motionArtworkCallbacks[songId]
+        if (queued != null) {
+            queued += onResult
+            return
+        }
+        motionArtworkCallbacks[songId] = mutableListOf(onResult)
+        motionArtworkJobs[songId] = scope.launch {
+            val artwork = try {
+                motionArtworkResolver.resolveSong(songId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (artwork != null) motionArtworkCache[songId] = artwork
+            motionArtworkCallbacks.remove(songId)?.forEach { callback -> callback(artwork) }
+            motionArtworkJobs.remove(songId)
         }
     }
 

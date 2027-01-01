@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -34,6 +35,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.ljyh.mei.ui.component.MotionArtwork
+import com.ljyh.mei.ui.component.MotionPlayerCache
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.ui.component.sheet.isUsable
 import com.ljyh.mei.ui.component.sheet.playerPortraitReveal
@@ -72,13 +74,17 @@ internal fun PortraitArtwork(
     revealAlpha: () -> Float = { 1f },
     /** True when this portrait was already decoded before being composed again, e.g. after collapsing. */
     initiallyReady: Boolean = false,
+    /** Keeps the moving clip's player across the AutoMix handoff from overlay to base cover. */
+    motionPlayerCache: MotionPlayerCache? = null,
     onReady: () -> Unit = {},
     artworkFrame: () -> AppleMusicArtworkFrame,
 ) {
     // Keep a decoded frame for the return gesture. A track change offscreen can wait.
-    val hasFrame = remember(url, preview) { mutableStateOf(initiallyReady) }
-    var ready by remember(url, preview) { mutableStateOf(initiallyReady) }
+    val initialReady = initiallyReady || motionPlayerCache?.isRendered(url) == true
+    val hasFrame = remember(url, preview, motionPlayerCache) { mutableStateOf(initialReady) }
+    var ready by remember(url, preview, motionPlayerCache) { mutableStateOf(initialReady) }
     val currentOnReady by rememberUpdatedState(onReady)
+    LaunchedEffect(ready) { if (ready) currentOnReady() }
     if (!visible && !hasFrame.value) return
 
     val sheet = checkNotNull(LocalPlayerSheet.current)
@@ -178,10 +184,7 @@ internal fun PortraitArtwork(
         Box(Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).aspectRatio(PORTRAIT_RATIO)) {
             val markReady: () -> Unit = {
                 hasFrame.value = true
-                if (!ready) {
-                    ready = true
-                    currentOnReady()
-                }
+                ready = true
             }
             // Only a tall preview may draw in the 3:4 portrait frame; a square still would be
             // cropped/zoomed here and then snap back when the tall frame arrives.
@@ -199,6 +202,7 @@ internal fun PortraitArtwork(
                     url = url,
                     modifier = Modifier.fillMaxSize(),
                     play = visible,
+                    playerCache = motionPlayerCache,
                     onRevealed = markReady,
                 )
             }

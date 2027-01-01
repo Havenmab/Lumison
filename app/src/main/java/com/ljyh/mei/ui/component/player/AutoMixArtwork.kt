@@ -19,10 +19,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import com.ljyh.mei.source.api.SourceMotionArtwork
 
 internal class AutoMixArtworkFrame(
     val url: String,
-    val painter: Painter,
+    val painter: Painter?,
+    val motion: SourceMotionArtwork? = null,
     val completed: Boolean,
     val fraction: () -> Float,
 )
@@ -35,6 +37,7 @@ internal fun PlayerArtworkTransition(
     modifier: Modifier,
     transitionSpec: AnimatedContentTransitionScope<String?>.() -> ContentTransform,
     contentDescription: String? = null,
+    autoMixIncoming: Boolean = true,
     content: @Composable AnimatedContentScope.(String?) -> Unit,
 ) {
     val frame = LocalAutoMixArtworkFrame.current
@@ -53,7 +56,7 @@ internal fun PlayerArtworkTransition(
             label = "CoverTransition",
             content = content,
         )
-        AutoMixIncomingArtwork(contentDescription.takeIf { promoted != null })
+        if (autoMixIncoming) AutoMixIncomingArtwork(contentDescription.takeIf { promoted != null })
     }
 }
 
@@ -63,10 +66,11 @@ internal fun BoxScope.AutoMixIncomingArtwork(
     parentFraction: () -> Float = { 1f },
 ) {
     val frame = LocalAutoMixArtworkFrame.current ?: return
+    val painter = frame.painter ?: return
     // Keep the same image node mounted as the incoming deck becomes current.
     key(frame.url) {
         Image(
-            painter = frame.painter,
+            painter = painter,
             contentDescription = contentDescription,
             contentScale = ContentScale.Crop,
             modifier = Modifier.matchParentSize().graphicsLayer {

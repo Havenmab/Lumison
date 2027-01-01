@@ -213,6 +213,9 @@ fun BottomSheetPlayer(
     val upcomingMixTrack by playerConnection.upcomingAutoMixTrack.collectAsStateWithLifecycle()
     val mixTracks by playerConnection.autoMixTracks.collectAsStateWithLifecycle()
     val mixStatus = playerConnection.autoMixStatus.collectAsStateWithLifecycle()
+    val currentMotionArtwork by playerConnection.service.currentMotionArtwork.collectAsStateWithLifecycle()
+    val upcomingMotionArtwork by playerConnection.service.upcomingMotionArtwork.collectAsStateWithLifecycle()
+    val upcomingMotionSongId by playerConnection.service.upcomingMotionArtworkSongId.collectAsStateWithLifecycle()
     // The wrapper player's cached MediaItem may lag behind the physical deck.
     val playingMetadata = playerConnection.player.activeDeck.currentMediaItem?.metadata
     val playingRef = playingMetadata?.trackRef
@@ -227,6 +230,15 @@ fun BottomSheetPlayer(
     val currentUrl = currentMetadata?.coverUrl
     val activeMix = displayedMix?.takeIf {
         !mixPromoted || (it.incoming.trackRef != currentMetadata?.trackRef && it.outgoing?.trackRef == currentMetadata?.trackRef)
+    }
+    // The incoming clip is pre-resolved from the AutoMix upcoming target; after promotion the same
+    // track is the current item, so fall back to the current artwork for the completed overlay.
+    val mixMotion = displayedMix?.let { mix ->
+        when {
+            mix.incoming.trackRef.trackId == upcomingMotionSongId -> upcomingMotionArtwork
+            mix.incoming.trackRef == currentMetadata?.trackRef -> currentMotionArtwork
+            else -> null
+        }
     }
     val upcomingArtworkMetadata = (activeMix?.incoming ?: upcomingMixTrack)?.takeIf { progressUpdatesEnabled }
     LaunchedEffect(playerConnection.service.lyricManager, upcomingArtworkMetadata?.trackRef) {
@@ -269,14 +281,15 @@ fun BottomSheetPlayer(
             )
         }
     }
-    val mixArtwork = remember(mixArtworkUrl, displayedMix, mixPromoted, readyMixPainter ?: retainedMixPainter[0], mixVisuals) {
+    val mixArtwork = remember(mixArtworkUrl, displayedMix, mixPromoted, readyMixPainter ?: retainedMixPainter[0], mixMotion, mixVisuals) {
         val painter = readyMixPainter ?: retainedMixPainter[0]
-        if (mixArtworkUrl != null && painter != null &&
+        if (mixArtworkUrl != null && (painter != null || mixMotion != null) &&
             displayedMix.outgoing?.coverUrl != mixArtworkUrl
         ) {
             AutoMixArtworkFrame(
                 url = mixArtworkUrl,
                 painter = painter,
+                motion = mixMotion,
                 completed = mixPromoted,
                 fraction = { if (mixPromoted) 1f else mixVisuals?.artworkProgress() ?: 0f },
             )

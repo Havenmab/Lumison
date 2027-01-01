@@ -61,6 +61,8 @@ fun MotionArtwork(
     play: Boolean = true,
     fadeMillis: Int = MOTION_FADE_MILLIS,
     preferHighestQuality: Boolean = false,
+    /** Extra layer opacity, e.g. the AutoMix crossfade fraction for the incoming cover. */
+    alpha: () -> Float = { 1f },
 ) {
     if (url.isNullOrBlank()) return
     val context = LocalContext.current
@@ -100,6 +102,10 @@ fun MotionArtwork(
             }
         }
         player.addListener(listener)
+        if (playerCache?.isRendered(url) == true) {
+            rendered = true
+            currentOnRevealed()
+        }
         onDispose {
             player.removeListener(listener)
             // The page owns a reused player; only one this composable built itself dies here.
@@ -133,7 +139,10 @@ fun MotionArtwork(
             onRelease = { player.clearVideoTextureView(it) },
             // The clip is a picture, not a control: its view is left out of pointer hit testing so a drag
             // that starts on it still reaches the page's own scrolling and gestures.
-            modifier = modifier.graphicsLayer { shape = NotHit }.alpha(clipAlpha),
+            modifier = modifier.graphicsLayer {
+                shape = NotHit
+                this.alpha = clipAlpha * alpha()
+            },
         )
     }
 }

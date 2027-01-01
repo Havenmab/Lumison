@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.State
 import androidx.compose.runtime.withFrameNanos
@@ -65,6 +66,8 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.foundation.Image
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ljyh.mei.ui.component.player.LocalPlayerArtwork
+import com.ljyh.mei.ui.component.MotionPlayerCachePool
+import com.ljyh.mei.ui.component.player.LocalAutoMixArtworkFrame
 import com.ljyh.mei.ui.component.utils.rememberDeviceInfo
 import com.ljyh.mei.utils.appleArtworkEdge
 import com.ljyh.mei.ui.component.player.PlayerArtworkTransition
@@ -165,14 +168,31 @@ internal fun AppleMusicPlayer(
     val device = rememberDeviceInfo()
     val portraitUrl = playerMotion?.tallUrl?.takeIf { !device.usesWideLayout && !device.isTablet && it.isNotBlank() }
     val portraitPreviewUrl = playerMotion?.tallPreviewUrl?.takeIf { it.isNotBlank() }
+    val mixFrame = LocalAutoMixArtworkFrame.current
+    val incomingMotion = mixFrame?.motion
+    val incomingTallUrl = incomingMotion?.tallUrl?.takeIf {
+        !device.usesWideLayout && !device.isTablet && it.isNotBlank()
+    }
+    val incomingTallPreviewUrl = incomingMotion?.tallPreviewUrl?.takeIf { it.isNotBlank() }
+    val motionCachePool = remember { MotionPlayerCachePool() }
+    DisposableEffect(motionCachePool) { onDispose { motionCachePool.release() } }
     // The full-bleed wallpaper waits for a tall frame. Showing the square still cover in the 3:4
     // portrait frame while the preview loads makes the cover look zoomed/stretched, then snap back
     // when the tall image or the moving clip arrives.
-    var portraitReady by remember(portraitUrl, portraitPreviewUrl) { mutableStateOf(false) }
-    val portraitReveal = remember(portraitUrl, portraitPreviewUrl) { Animatable(0f) }
+    // If the incoming clip's player already rendered during AutoMix, promotion hands it straight to
+    // the base cover: there is no static placeholder gap and no second decoder.
+    var portraitReady by remember(portraitUrl, portraitPreviewUrl) {
+        mutableStateOf(motionCachePool.isRendered(portraitUrl))
+    }
+    val portraitReveal = remember(portraitUrl, portraitPreviewUrl) {
+        Animatable(if (portraitReady) 1f else 0f)
+    }
+    var portraitSettled by remember(portraitUrl, portraitPreviewUrl) { mutableStateOf(portraitReady) }
     LaunchedEffect(portraitReady, portraitUrl, portraitPreviewUrl) {
         portraitReveal.animateTo(if (portraitReady) 1f else 0f, tween(durationMillis = 320))
+        portraitSettled = portraitReady
     }
+    SideEffect { motionCachePool.retain(setOfNotNull(portraitUrl, incomingTallUrl)) }
     val showQueue = page == AppleMusicPlayerPage.Queue
     val showDetail = page != AppleMusicPlayerPage.Artwork
     val queueEndpointSelected by stateContainer.queueSelected
@@ -203,6 +223,7 @@ internal fun AppleMusicPlayer(
     // --- 从状态容器获取数据 ---
     val sharedArtwork = LocalPlayerArtwork.current
     val mediaMetadata by stateContainer.mediaMetadata
+    val coverUrl = mediaMetadata?.coverUrl
     val isPlaying by stateContainer.isPlaying
     val playbackState by stateContainer.playbackState
     val isDragging by remember { derivedStateOf { stateContainer.isDragging } }
@@ -218,6 +239,19 @@ internal fun AppleMusicPlayer(
         derivedStateOf { state.isContentVisible || sheetLayers?.isTransitioning == true }
     }
     val wallpaperShown = portraitUrl != null
+    // AutoMix hands the cover from the outgoing track to the incoming track before the decks swap.
+    // The incoming clip is already resolved/cached, so its layer fades in at the same artwork
+    // progress the original player used for static covers instead of waiting for promotion.
+    val baseOwnsIncoming = mixFrame != null && coverUrl == mixFrame.url
+    val outgoingFade: () -> Float = {
+        val frame = mixFrame
+        when {
+            frame == null -> 0f
+            frame.completed -> if (baseOwnsIncoming) 0f else 1f
+            else -> frame.fraction()
+        }
+    }
+    val incomingFraction: () -> Float = { mixFrame?.fraction?.invoke() ?: 0f }
 
     // --- Apple Music 特定的 LaunchedEffect ---
     BackHandler(enabled = sheetExpanded && showDetail) {
@@ -392,11 +426,20 @@ internal fun AppleMusicPlayer(
         val headerArtworkOpacity = { 1f - (1f - queueTarget().opacity) * queueHeaderFraction.value }
         val artworkOpacity = {
             val p = lyricAnimFraction.value
-            val cardAlpha = if (wallpaperShown) {
-                val base = portraitCardAlpha(p)
+            val base = portraitCardAlpha(p)
+            val cardBase = when {
+                !wallpaperShown -> 1f
+                // After promotion the incoming tall clip owns the page; never flash the card back
+                // over its wallpaper just because the new base portrait is still settling.
+                baseOwnsIncoming && incomingTallUrl != null && portraitReady -> base
                 // Keep the card while the tall frame loads, then cross-fade it into the wallpaper.
-                base + (1f - base) * (1f - portraitReveal.value)
-            } else 1f
+                else -> base + (1f - base) * (1f - portraitReveal.value)
+            }
+            val cardAlpha = when {
+                incomingTallUrl != null -> cardBase * (1f - outgoingFade())
+                mixFrame != null -> cardBase + (1f - cardBase) * outgoingFade()
+                else -> cardBase
+            }
             cardAlpha * (1f - (1f - headerArtworkOpacity()) * p)
         }
         val inlineHeaderVisible = showQueue && headerInteractive && queueHeaderSettled
@@ -449,7 +492,6 @@ internal fun AppleMusicPlayer(
             )
         }
 
-        val coverUrl = mediaMetadata?.coverUrl
         // --- 3. UI Structure ---
         BottomSheet(
             state = state,
@@ -487,9 +529,27 @@ internal fun AppleMusicPlayer(
                             titleTop = if (showAlbumInfo) albumTop else maxHeightPx * 0.63f,
                             progress = lyricProgress,
                             visible = showWallpaperLayer,
-                            revealAlpha = { if (portraitReady) portraitReveal.value else 0f },
+                            revealAlpha = {
+                                (if (portraitReady) portraitReveal.value else 0f) * (1f - outgoingFade())
+                            },
                             initiallyReady = portraitReady,
+                            motionPlayerCache = motionCachePool.forUrl(portraitUrl),
                             onReady = { portraitReady = true },
+                            artworkFrame = artworkFrame,
+                        )
+                    }
+                    if (incomingTallUrl != null && mixFrame != null && sheetContentVisible &&
+                        !(baseOwnsIncoming && portraitSettled)
+                    ) {
+                        PortraitArtwork(
+                            url = incomingTallUrl,
+                            preview = incomingTallPreviewUrl,
+                            titleTop = if (showAlbumInfo) albumTop else maxHeightPx * 0.63f,
+                            progress = lyricProgress,
+                            visible = !headerInteractive,
+                            revealAlpha = { incomingFraction() },
+                            initiallyReady = false,
+                            motionPlayerCache = motionCachePool.forUrl(incomingTallUrl),
                             artworkFrame = artworkFrame,
                         )
                     }
