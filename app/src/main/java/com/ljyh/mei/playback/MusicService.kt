@@ -326,7 +326,6 @@ class MusicService : MediaLibraryService(),
     private var upcomingMotionSongId: String? = null
     private val motionArtworkCache = HashMap<String, com.ljyh.mei.source.api.SourceMotionArtwork>()
     private val motionArtworkCallbacks = HashMap<String, MutableList<(com.ljyh.mei.source.api.SourceMotionArtwork?) -> Unit>>()
-    private val motionArtworkJobs = HashMap<String, Job>()
 
     private val playbackFailures = PlaybackFailureTracker()
     private var failureProgressJob: Job? = null
@@ -1852,7 +1851,7 @@ class MusicService : MediaLibraryService(),
             return
         }
         motionArtworkCallbacks[songId] = mutableListOf(onResult)
-        motionArtworkJobs[songId] = scope.launch {
+        scope.launch {
             val artwork = try {
                 motionArtworkResolver.resolveSong(songId)
             } catch (cancelled: CancellationException) {
@@ -1862,7 +1861,6 @@ class MusicService : MediaLibraryService(),
             }
             if (artwork != null) motionArtworkCache[songId] = artwork
             motionArtworkCallbacks.remove(songId)?.forEach { callback -> callback(artwork) }
-            motionArtworkJobs.remove(songId)
         }
     }
 

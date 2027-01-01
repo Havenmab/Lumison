@@ -100,7 +100,9 @@ fun Cover(
     }
     val motionPool = remember { MotionPlayerCachePool() }
     DisposableEffect(motionPool) { onDispose { motionPool.release() } }
-    var baseMotionRendered by remember(motionUrl) { mutableStateOf(false) }
+    var baseMotionRendered by remember(motionUrl) {
+        mutableStateOf(motionPool.isRendered(motionUrl))
+    }
     // Keep the incoming layer over the outgoing clip while AutoMix runs, and after promotion until
     // the base cover has taken over the incoming clip's player. A static incoming cover (no clip)
     // can keep its image overlay for the completed mix as the original player does.

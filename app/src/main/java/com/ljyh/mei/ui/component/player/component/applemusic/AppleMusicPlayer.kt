@@ -174,6 +174,7 @@ internal fun AppleMusicPlayer(
         !device.usesWideLayout && !device.isTablet && it.isNotBlank()
     }
     val incomingTallPreviewUrl = incomingMotion?.tallPreviewUrl?.takeIf { it.isNotBlank() }
+    var incomingOverlayReady by remember(incomingTallUrl) { mutableStateOf(false) }
     val motionCachePool = remember { MotionPlayerCachePool() }
     DisposableEffect(motionCachePool) { onDispose { motionCachePool.release() } }
     // The full-bleed wallpaper waits for a tall frame. Showing the square still cover in the 3:4
@@ -242,7 +243,8 @@ internal fun AppleMusicPlayer(
     // AutoMix hands the cover from the outgoing track to the incoming track before the decks swap.
     // The incoming clip is already resolved/cached, so its layer fades in at the same artwork
     // progress the original player used for static covers instead of waiting for promotion.
-    val baseOwnsIncoming = mixFrame != null && coverUrl == mixFrame.url
+    val baseOwnsIncoming = mixFrame != null && coverUrl == mixFrame.url &&
+        if (incomingTallUrl != null) portraitUrl == incomingTallUrl else portraitUrl == null
     val outgoingFade: () -> Float = {
         val frame = mixFrame
         when {
@@ -431,7 +433,7 @@ internal fun AppleMusicPlayer(
                 !wallpaperShown -> 1f
                 // After promotion the incoming tall clip owns the page; never flash the card back
                 // over its wallpaper just because the new base portrait is still settling.
-                baseOwnsIncoming && incomingTallUrl != null && portraitReady -> base
+                baseOwnsIncoming && incomingTallUrl != null && (portraitReady || incomingOverlayReady) -> base
                 // Keep the card while the tall frame loads, then cross-fade it into the wallpaper.
                 else -> base + (1f - base) * (1f - portraitReveal.value)
             }
@@ -550,6 +552,7 @@ internal fun AppleMusicPlayer(
                             revealAlpha = { incomingFraction() },
                             initiallyReady = false,
                             motionPlayerCache = motionCachePool.forUrl(incomingTallUrl),
+                            onReady = { incomingOverlayReady = true },
                             artworkFrame = artworkFrame,
                         )
                     }
