@@ -164,7 +164,9 @@ fun Cover(
     }
     val layers = buildList {
         visibleRetained?.let { add(it to { 1f }) }
-        incomingLayer?.let { add(it to { mixFrame?.fraction?.invoke() ?: 1f }) }
+        // Box draws children in order: the outgoing cover stays at the bottom, and the incoming
+        // AutoMix layer must be above it to fade in. During a manual change the retained previous
+        // cover is the bottom layer and the new current cover fades in over it.
         add(currentLayer to {
             when {
                 manualSwitchPending -> 0f
@@ -172,6 +174,7 @@ fun Cover(
                 else -> 1f
             }
         })
+        incomingLayer?.let { add(it to { mixFrame?.fraction?.invoke() ?: 1f }) }
     }.distinctBy { it.first.url }
 
     val coverShape = ContinuousRoundedRectangle(12.dp)
