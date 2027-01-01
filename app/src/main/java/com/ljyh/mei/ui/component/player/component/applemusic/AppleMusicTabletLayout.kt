@@ -143,10 +143,11 @@ fun AppleMusicTabletLayout(
         val tabletHandleTopInset = AppleMusicDimensions.handleTopInset
         val tabletQueueTopInset = tabletHandleTopInset + 24.dp
         val nearSquare = rememberDeviceInfo().isNearSquare
-        // The metadata/progress/transport/volume block ends at the top of the action row. Its
-        // former reserved gap now goes to the cover first (up to the progress rail's width); any
-        // leftover when the cover width is capped becomes space between the cover and the block.
-        val controlsBottom = maxHeight - actionBottom - PLAYER_ACTION_BUTTON_SIZE
+        // Halve the original 32dp clearance above the action row so the block moves down without
+        // touching the AirPlay button. The freed 16dp goes to the cover first (up to the progress
+        // rail's width); any leftover when the cover width is capped becomes cover/block space.
+        val actionRowGap = 32.dp
+        val controlsBottom = maxHeight - actionBottom - PLAYER_ACTION_BUTTON_SIZE - actionRowGap / 2f
         val minPaneWidth = if (nearSquare) {
             val halfContentWidth = (maxWidth - tabletMargin * 3) / 2
             val controlsWidth = 48.dp * 2 + 64.dp * 3
