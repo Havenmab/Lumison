@@ -164,6 +164,15 @@ internal fun AppleMusicPlayer(
     val playerMotion by stateContainer.playerConnection.service.currentMotionArtwork.collectAsStateWithLifecycle()
     val device = rememberDeviceInfo()
     val portraitUrl = playerMotion?.tallUrl?.takeIf { !device.usesWideLayout && !device.isTablet && it.isNotBlank() }
+    val portraitPreviewUrl = playerMotion?.tallPreviewUrl?.takeIf { it.isNotBlank() }
+    // The full-bleed wallpaper waits for a tall frame. Showing the square still cover in the 3:4
+    // portrait frame while the preview loads makes the cover look zoomed/stretched, then snap back
+    // when the tall image or the moving clip arrives.
+    var portraitReady by remember(portraitUrl, portraitPreviewUrl) { mutableStateOf(false) }
+    val portraitReveal = remember(portraitUrl, portraitPreviewUrl) { Animatable(0f) }
+    LaunchedEffect(portraitReady, portraitUrl, portraitPreviewUrl) {
+        portraitReveal.animateTo(if (portraitReady) 1f else 0f, tween(durationMillis = 320))
+    }
     val showQueue = page == AppleMusicPlayerPage.Queue
     val showDetail = page != AppleMusicPlayerPage.Artwork
     val queueEndpointSelected by stateContainer.queueSelected
@@ -383,7 +392,11 @@ internal fun AppleMusicPlayer(
         val headerArtworkOpacity = { 1f - (1f - queueTarget().opacity) * queueHeaderFraction.value }
         val artworkOpacity = {
             val p = lyricAnimFraction.value
-            val cardAlpha = if (wallpaperShown) portraitCardAlpha(p) else 1f
+            val cardAlpha = if (wallpaperShown) {
+                val base = portraitCardAlpha(p)
+                // Keep the card while the tall frame loads, then cross-fade it into the wallpaper.
+                base + (1f - base) * (1f - portraitReveal.value)
+            } else 1f
             cardAlpha * (1f - (1f - headerArtworkOpacity()) * p)
         }
         val inlineHeaderVisible = showQueue && headerInteractive && queueHeaderSettled
@@ -427,7 +440,7 @@ internal fun AppleMusicPlayer(
             appleMusicArtworkFrame(
                 normalBounds, headerBounds(), normalRadius, headerRadius, normalShadow,
                 when {
-                    wallpaperShown -> 1f
+                    wallpaperShown && portraitReady -> 1f
                     currentExpanded.value -> animatedPlaybackCoverScale.value
                     currentPlaying.value -> 1f
                     else -> 0.75f
@@ -470,10 +483,13 @@ internal fun AppleMusicPlayer(
                     if (portraitUrl != null && sheetContentVisible) {
                         PortraitArtwork(
                             url = portraitUrl,
-                            preview = playerMotion?.tallPreviewUrl ?: coverUrl?.appleArtworkEdge(1600),
+                            preview = portraitPreviewUrl,
                             titleTop = if (showAlbumInfo) albumTop else maxHeightPx * 0.63f,
                             progress = lyricProgress,
                             visible = showWallpaperLayer,
+                            revealAlpha = { if (portraitReady) portraitReveal.value else 0f },
+                            initiallyReady = portraitReady,
+                            onReady = { portraitReady = true },
                             artworkFrame = artworkFrame,
                         )
                     }

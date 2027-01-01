@@ -8,9 +8,12 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -31,7 +34,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.ljyh.mei.ui.component.MotionArtwork
-import com.ljyh.mei.ui.component.player.LocalPlayerArtwork
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.ui.component.sheet.isUsable
 import com.ljyh.mei.ui.component.sheet.playerPortraitReveal
@@ -66,14 +68,20 @@ internal fun PortraitArtwork(
     titleTop: Float,
     progress: State<Float>,
     visible: Boolean,
+    /** 0..1 handoff from the card to the full-bleed wallpaper; the caller animates it once a tall frame is ready. */
+    revealAlpha: () -> Float = { 1f },
+    /** True when this portrait was already decoded before being composed again, e.g. after collapsing. */
+    initiallyReady: Boolean = false,
+    onReady: () -> Unit = {},
     artworkFrame: () -> AppleMusicArtworkFrame,
 ) {
     // Keep a decoded frame for the return gesture. A track change offscreen can wait.
-    val hasFrame = remember(url) { mutableStateOf(false) }
+    val hasFrame = remember(url, preview) { mutableStateOf(initiallyReady) }
+    var ready by remember(url, preview) { mutableStateOf(initiallyReady) }
+    val currentOnReady by rememberUpdatedState(onReady)
     if (!visible && !hasFrame.value) return
 
     val sheet = checkNotNull(LocalPlayerSheet.current)
-    val still = LocalPlayerArtwork.current?.second
     val source = rememberGraphicsLayer()
     val blurred = rememberGraphicsLayer()
     val band = rememberGraphicsLayer()
@@ -97,7 +105,7 @@ internal fun PortraitArtwork(
                     target == null -> 0f
                     else -> playerPortraitReveal(sheet.motionProgress)
                 }
-                alpha = reveal * (1f - portraitCardAlpha(p))
+                alpha = reveal * revealAlpha() * (if (ready) 1f else 0f) * (1f - portraitCardAlpha(p))
                 val lyricRadius = 36.dp.toPx() * (p * 8f).coerceAtMost(1f)
                 val radius = if (moving) {
                     val mini = sheet.miniArtworkCornerRadius.toPx()
@@ -168,20 +176,30 @@ internal fun PortraitArtwork(
             },
     ) {
         Box(Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).aspectRatio(PORTRAIT_RATIO)) {
-            AsyncImage(
-                model = preview,
-                placeholder = still,
-                error = still,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
+            val markReady: () -> Unit = {
+                hasFrame.value = true
+                if (!ready) {
+                    ready = true
+                    currentOnReady()
+                }
+            }
+            // Only a tall preview may draw in the 3:4 portrait frame; a square still would be
+            // cropped/zoomed here and then snap back when the tall frame arrives.
+            if (!preview.isNullOrBlank()) {
+                AsyncImage(
+                    model = preview,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    onSuccess = { markReady() },
+                )
+            }
             key(url) {
                 MotionArtwork(
                     url = url,
                     modifier = Modifier.fillMaxSize(),
                     play = visible,
-                    onRevealed = { hasFrame.value = true },
+                    onRevealed = markReady,
                 )
             }
         }
