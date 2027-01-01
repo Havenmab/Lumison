@@ -290,6 +290,9 @@ internal fun AppleMusicPlayer(
     val lyricVisibilityAlpha = remember { derivedStateOf { appleMusicLyricsAlpha(lyricAnimFraction.value) } }
     val albumInteractive by remember { derivedStateOf { lyricAnimFraction.value == 0f } }
     val headerInteractive by remember { derivedStateOf { lyricAnimFraction.value == 1f } }
+    // Queue and lyrics pages keep the normal header card: only the full-bleed artwork page owns the
+    // AutoMix wallpaper crossfade.
+    val artworkMixFade: () -> Float = { if (headerInteractive) 0f else outgoingFade() }
     val showWallpaperLayer = wallpaperShown && !headerInteractive
     val queueHeaderSettled by remember { derivedStateOf { queueHeaderFraction.value == 1f } }
     val animateQueueEntryScroll by remember {
@@ -438,8 +441,8 @@ internal fun AppleMusicPlayer(
                 else -> base + (1f - base) * (1f - portraitReveal.value)
             }
             val cardAlpha = when {
-                incomingTallUrl != null -> cardBase * (1f - outgoingFade())
-                mixFrame != null -> cardBase + (1f - cardBase) * outgoingFade()
+                incomingTallUrl != null -> cardBase * (1f - artworkMixFade())
+                mixFrame != null -> cardBase + (1f - cardBase) * artworkMixFade()
                 else -> cardBase
             }
             cardAlpha * (1f - (1f - headerArtworkOpacity()) * p)
@@ -532,7 +535,7 @@ internal fun AppleMusicPlayer(
                             progress = lyricProgress,
                             visible = showWallpaperLayer,
                             revealAlpha = {
-                                (if (portraitReady) portraitReveal.value else 0f) * (1f - outgoingFade())
+                                (if (portraitReady) portraitReveal.value else 0f) * (1f - artworkMixFade())
                             },
                             initiallyReady = portraitReady,
                             motionPlayerCache = motionCachePool.forUrl(portraitUrl),
