@@ -5,7 +5,7 @@
  */
 package com.ljyh.mei.source.apple.hiro
 
-import android.util.Log
+import timber.log.Timber
 import org.json.JSONObject
 
 internal class HiroSubscriptionLease(
@@ -68,13 +68,13 @@ internal object HiroSubPlayback {
                 "Content-Type" to "application/json", "Origin" to "https://music.apple.com", "User-Agent" to session.userAgent)
             val response = try { requestWeb(client.http, WEB_PLAYBACK, body, headers) } finally { body.fill(0) }
             if (response.status != 200) {
-                Log.w(TAG, "webPlayback HTTP ${response.status}")
+                Timber.tag(TAG).w("webPlayback HTTP ${response.status}")
                 throw HiroError("apple_playback_authorization_rejected", response.status)
             }
             val document = try {
                 HiroPlist.decode(response.body)
             } catch (failed: HiroError) {
-                Log.w(TAG, "webPlayback decode failed (${failed.diagnostic}, ${response.body.size}B, " +
+                Timber.tag(TAG).w("webPlayback decode failed (${failed.diagnostic}, ${response.body.size}B, " +
                     "content-type=${response.header("Content-Type")})")
                 throw HiroError("apple_playback_authorization_rejected")
             }
@@ -86,7 +86,7 @@ internal object HiroSubPlayback {
                     val asset = raw.hiroMap()
                     (asset?.get("URL") as? String)?.takeIf { asset?.get("flavor") == "28:ctrp256" && it.isNotEmpty() }
                 } ?: run {
-                    Log.w(TAG, "webPlayback reply carried no HLS URL (keys=${document.keys.take(12)})")
+                    Timber.tag(TAG).w("webPlayback reply carried no HLS URL (keys=${document.keys.take(12)})")
                     throw HiroError("apple_playback_authorization_rejected")
                 }
             HiroAuthorization(HiroUrls.requireApple(hls).toString(), adamId, false, document, null, null, null)
@@ -150,7 +150,7 @@ internal object HiroSubPlayback {
     fun acquireCkc(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, authorization: HiroAuthorization, spc: ByteArray, keyUri: String, adamId: Long): ByteArray =
         protocol("apple_fps_failed") {
             if (adamId != authorization.adamId && adamId != 0L || spc.isEmpty() || spc.size > 1_048_576 || !keyUri.startsWith("skd://") || keyUri.length > 16_384 || tokens.musicUserToken.isEmpty()) {
-                Log.w(TAG, "FPS precheck failed: adam=$adamId authAdam=${authorization.adamId} spc=${spc.size} " +
+                Timber.tag(TAG).w("FPS precheck failed: adam=$adamId authAdam=${authorization.adamId} spc=${spc.size} " +
                     "keyOk=${keyUri.startsWith("skd://")} keyLen=${keyUri.length} mutLen=${tokens.musicUserToken.length}")
                 throw HiroError("apple_fps_failed")
             }
@@ -159,31 +159,31 @@ internal object HiroSubPlayback {
             // This is Hiro's store FPS request, not the main-process Widevine/catalog transport.
             val body = JSONObject().put("guid", session.guid).put("offline", "true").put("adamId", adamId.toString())
                 .put("spc", HiroCrypto.b64(spc)).put("keyUri", keyUri).toString().toByteArray(Charsets.UTF_8)
-            Log.d(TAG, "FPS request adam=$adamId key=${keyUri.substringAfterLast('/')} spc=${spc.size}B " +
+            Timber.tag(TAG).d("FPS request adam=$adamId key=${keyUri.substringAfterLast('/')} spc=${spc.size}B " +
                 "guidLen=${session.guid.length} dsidLen=${session.dsid.length} pwdLen=${session.passwordToken.length} " +
                 "sap=${client.sap != null} region=${session.storefront}")
             val response = try {
                 client.request(session, FPS, body, "POST", mapOf("Content-Type" to "application/json"))
             } catch (failure: HiroError) {
-                Log.w(TAG, "FPS request error: ${failure.diagnostic} status=${failure.httpStatus} " +
+                Timber.tag(TAG).w("FPS request error: ${failure.diagnostic} status=${failure.httpStatus} " +
                     "network=${failure.networkFailure} for adam=$adamId")
                 throw failure
             }
             finally { body.fill(0) }
             if (response.status != 200) {
-                Log.w(TAG, "FPS HTTP ${response.status} for adam=$adamId key=${keyUri.substringAfterLast('/')}")
+                Timber.tag(TAG).w("FPS HTTP ${response.status} for adam=$adamId key=${keyUri.substringAfterLast('/')}")
                 throw HiroError("apple_fps_failed", response.status)
             }
             val document = try {
                 HiroPlist.decode(response.body)
             } catch (failed: HiroError) {
-                Log.w(TAG, "FPS decode failed (${failed.diagnostic}, ${response.body.size}B, " +
+                Timber.tag(TAG).w("FPS decode failed (${failed.diagnostic}, ${response.body.size}B, " +
                     "content-type=${response.header("Content-Type")})")
                 throw HiroError("apple_fps_failed")
             }
             validateReply(document, "apple_fps_failed", "FPS")
             decodeBinary(document["ckc"]) ?: run {
-                Log.w(TAG, "FPS reply carried no CKC for adam=$adamId keys=${document.keys.take(12)}")
+                Timber.tag(TAG).w("FPS reply carried no CKC for adam=$adamId keys=${document.keys.take(12)}")
                 throw HiroError("apple_fps_failed")
             }
         }
@@ -234,7 +234,7 @@ internal object HiroSubPlayback {
         if (document["m-allowed"] == false || document["failureType"].hiroString().isNotBlank() ||
             document["errorCode"].hiroString() !in setOf("", "0") || document["status"].hiroString() !in setOf("", "0")) {
             // Fixed reply metadata only: never tokens, keys or message bodies.
-            Log.w(TAG, "$endpoint rejected: m-allowed=${document["m-allowed"]} failure=${document["failureType"]} " +
+            Timber.tag(TAG).w("$endpoint rejected: m-allowed=${document["m-allowed"]} failure=${document["failureType"]} " +
                 "error=${document["errorCode"]} status=${document["status"]} keys=${document.keys.take(12)}")
             throw HiroError(diagnostic)
         }
@@ -254,11 +254,11 @@ internal object HiroSubPlayback {
         is String -> if (value.isBlank()) null else try {
             decodeBase64(value).takeIf { it.isNotEmpty() } ?: throw HiroError("apple_fps_failed")
         } catch (_: Exception) {
-            Log.w(TAG, "decodeBinary failed for base64 string (len=${value.length})")
+            Timber.tag(TAG).w("decodeBinary failed for base64 string (len=${value.length})")
             throw HiroError("apple_fps_failed")
         }
         else -> {
-            Log.w(TAG, "decodeBinary unexpected type ${value.javaClass.simpleName}")
+            Timber.tag(TAG).w("decodeBinary unexpected type ${value.javaClass.simpleName}")
             throw HiroError("apple_fps_failed")
         }
     }
@@ -280,11 +280,11 @@ internal object HiroSubPlayback {
         if (failure.diagnostic in setOf("apple_login_cancelled", "apple_store_session_rejected")) throw failure
         // Keep download lease denials distinct from malformed FPS responses.
         if (failure.diagnostic == "apple_download_authorization_rejected") throw failure
-        Log.w(TAG, "$diagnostic wrapped ${failure.diagnostic} (status=${failure.httpStatus}, network=${failure.networkFailure})")
+        Timber.tag(TAG).w("$diagnostic wrapped ${failure.diagnostic} (status=${failure.httpStatus}, network=${failure.networkFailure})")
         throw HiroError(diagnostic, failure.httpStatus, failure.networkFailure)
     } catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
     catch (failure: Exception) {
-        Log.w(TAG, "$diagnostic threw ${failure.javaClass.simpleName}")
+        Timber.tag(TAG).w("$diagnostic threw ${failure.javaClass.simpleName}")
         throw HiroError(diagnostic)
     }
 }
