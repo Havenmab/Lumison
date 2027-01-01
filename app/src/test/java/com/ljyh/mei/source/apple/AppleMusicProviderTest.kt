@@ -92,11 +92,15 @@ class AppleMusicProviderTest {
         }
         val provider = AppleMusicProvider(backend)
         assertEquals(SourceStatus.READY, provider.status)
-        val search = async(start = CoroutineStart.UNDISPATCHED) { provider.search("harbor", ContentType.TRACK, page) }
+        val search = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { provider.search("harbor", ContentType.TRACK, page) }
+        }
         assertFalse(search.isCompleted)
 
         gate.complete(Unit)
-        assertCodeOf(SourceErrorCode.AUTH_REQUIRED) { search.await() }
+        val failed = search.await()
+        assertTrue(failed.isFailure)
+        assertEquals(SourceErrorCode.AUTH_REQUIRED, (failed.exceptionOrNull() as? SourceException)?.code)
         assertEquals(SourceStatus.NEEDS_CONFIGURATION, provider.status)
     }
 
