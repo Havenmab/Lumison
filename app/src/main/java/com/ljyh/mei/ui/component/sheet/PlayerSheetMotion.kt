@@ -293,8 +293,18 @@ internal fun playerArtworkOpacity(targetOpacity: Float, progress: Float): Float 
  * wallpaper ([targetOpacity] is 0), the shared layer must not fade the card back in over the video;
  * only the full-bleed portrait is drawn.
  */
-internal fun playerPortraitArtworkAlpha(targetOpacity: Float, reveal: Float): Float =
-    if (targetOpacity <= 0.001f) 0f else playerArtworkOpacity(targetOpacity, reveal)
+internal fun playerPortraitArtworkAlpha(
+    targetOpacity: Float,
+    reveal: Float,
+    closing: Boolean,
+): Float = when {
+    targetOpacity > 0.001f -> playerArtworkOpacity(targetOpacity, reveal)
+    // On the way back to the mini player the shared card has to fade in as the wallpaper fades
+    // out, otherwise the mini artwork slot is empty until the transition ends. On the way out it
+    // stays hidden so the prepared wallpaper is the only portrait image.
+    closing -> playerArtworkOpacity(0f, reveal)
+    else -> 0f
+}
 
 /** Expand the viewport continuously as the shared cover returns to the mini-player. */
 internal fun playerArtworkClipRect(targetClip: Rect, host: Rect, progress: Float): Rect =

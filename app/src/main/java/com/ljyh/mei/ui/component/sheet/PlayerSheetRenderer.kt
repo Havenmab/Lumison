@@ -126,6 +126,8 @@ internal class PlayerSheetLayers(
     val trackSwipe = com.ljyh.mei.ui.component.player.PlayerTrackSwipeState(scope)
     val hdrArtworkBounds = mutableStateMapOf<Modifier.Node, Rect>()
     private val motionPath = PlayerSheetMotionPath(state.isExpanded)
+    /** True while the sheet is travelling back towards the mini player. */
+    val closingTransition get() = motionPath.closing
     var coverSwipeEnabled by mutableStateOf(false)
     var metadataSwipeActive by mutableStateOf(false)
 
@@ -1099,7 +1101,9 @@ internal fun PlayerSheetArtworkOverlay(layers: PlayerSheetLayers) {
                     val portrait = layers.targetPortrait
                     val targetOpacity = layers.targetArtworkOpacity
                     alpha = if (portrait != null) {
-                        playerPortraitArtworkAlpha(targetOpacity, playerPortraitReveal(progress))
+                        playerPortraitArtworkAlpha(
+                            targetOpacity, playerPortraitReveal(progress), layers.closingTransition,
+                        )
                     } else if (targetOpacity <= 0.001f) 0f
                     else playerArtworkOpacity(targetOpacity, progress)
                     val target = layers.targetArtwork
