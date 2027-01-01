@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -40,6 +41,8 @@ import com.kyant.shapes.Capsule
 import com.ljyh.mei.ui.component.player.component.LyricScreen
 import io.github.zennmn.lyrickt.LyricTypography
 import com.ljyh.mei.ui.component.player.component.PlayerActionToolbar
+import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BUTTON_SIZE
+import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_CIRCLE_SIZE
 import com.ljyh.mei.ui.component.player.component.PlayerControls
 import com.ljyh.mei.ui.component.player.component.PlayerProgressSection
 import com.ljyh.mei.ui.component.player.component.SystemVolumeSlider
@@ -47,6 +50,12 @@ import com.ljyh.mei.ui.component.player.overlay.PlayerOverlayHandler
 import com.ljyh.mei.ui.component.player.state.PlayerStateContainer
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import kotlin.math.roundToInt
+
+private val LandscapeProgressInset = 1.dp
+// The selected circle sits 6dp inside the 48dp action button; overhanging the toolbar by the
+// remainder after the 1dp progress inset puts the circle's outer edge on the progress rail's end.
+private val LandscapeActionEdgeOverhang =
+    (PLAYER_ACTION_BUTTON_SIZE - PLAYER_ACTION_CIRCLE_SIZE) / 2f - LandscapeProgressInset
 
 /** Phone landscape layout with artwork left and portrait detail behavior on the right. */
 @Composable
@@ -197,11 +206,13 @@ internal fun NarrowLandscapePlayer(
             Box(Modifier.fillMaxWidth().height(bodyHeight)
                 .offset { IntOffset(0, (topPx + with(density) { 32.dp.toPx() + titleHeight.toPx() + 16.dp.toPx() }).roundToInt()) }
                 .narrowPlayerLayer(opacity = { 1f - detailProgress() }, enabled = active && !showDetail)) {
-                Column(Modifier.align(Alignment.Center).offset(y = (-12).dp).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                LandscapeControlStack(
+                    modifier = Modifier.align(Alignment.Center).offset(y = (-12).dp).fillMaxWidth(),
+                ) {
                     PlayerProgressSection(
                         position = { state.sliderPosition.toLong() }, duration = { state.duration },
-                        isPlaying = playing, playerConnection = state.playerConnection, horizontalPadding = 1.dp,
+                        isPlaying = playing, playerConnection = state.playerConnection,
+                        horizontalPadding = LandscapeProgressInset,
                         onQualityMenuVisibilityChanged = { state.qualityMenuVisible = it },
                         onSeekPreviewChanged = { state.seekPreviewMs = it },
                     )
@@ -210,7 +221,10 @@ internal fun NarrowLandscapePlayer(
                         canSkipNext = state.canSkipNext.value, isPlaying = playing, playbackState = playbackState,
                         showSideSpacers = false, evenSpacing = true,
                     )
-                    SystemVolumeSlider(horizontalPadding = 1.dp)
+                    SystemVolumeSlider(
+                        modifier = Modifier.playerAdditiveBlend(),
+                        horizontalPadding = LandscapeProgressInset,
+                    )
                 }
             }
 
@@ -313,12 +327,46 @@ internal fun NarrowLandscapePlayer(
                 PlayerActionToolbar(
                     modifier = Modifier.playerAdditiveBlend(),
                     evenSpacing = true,
+                    edgeOverhang = LandscapeActionEdgeOverhang,
                     lyricsVisible = showLyrics, queueVisible = showQueue,
                     onLyricClick = { onPageSelected(if (showLyrics) AppleMusicPlayerPage.Artwork else AppleMusicPlayerPage.Lyrics) },
                     onPlaylistClick = { onPageSelected(if (showQueue) AppleMusicPlayerPage.Artwork else AppleMusicPlayerPage.Queue) },
                     onAudioOutputClick = overlay::showAudioOutput,
                 )
             }
+        }
+    }
+}
+
+/**
+ * Stacks the progress section, transport controls and volume row, but centres the transport row
+ * between the progress rail and the volume rail. Centring between the whole progress section and
+ * the volume row would leave the buttons low because the time labels sit below the progress rail.
+ */
+@Composable
+private fun LandscapeControlStack(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Layout(modifier = modifier, content = content) { measurables, constraints ->
+        val progress = measurables[0].measure(constraints)
+        val controls = measurables[1].measure(constraints)
+        val volume = measurables[2].measure(constraints)
+        val gap = 16.dp.roundToPx()
+        val volumeTop = progress.height + gap + controls.height + gap
+        val totalHeight = volumeTop + volume.height
+        // AppleMusicProgressSlider's rail is the first 20dp box, centred 10dp from the top.
+        val progressCenter = 10.dp.roundToPx().toFloat()
+        // SystemVolumeSlider's track is centred in its 40dp row.
+        val volumeCenter = volumeTop + volume.height / 2f
+        val middle = (progressCenter + volumeCenter) / 2f
+        val controlsTop = (middle - controls.height / 2f).roundToInt()
+            .coerceAtLeast(progress.height + 2.dp.roundToPx())
+            .coerceAtMost(volumeTop - controls.height)
+        layout(constraints.maxWidth, totalHeight) {
+            progress.place(0, 0)
+            controls.place(0, controlsTop)
+            volume.place(0, volumeTop)
         }
     }
 }

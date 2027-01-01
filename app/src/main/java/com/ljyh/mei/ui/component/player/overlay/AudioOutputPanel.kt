@@ -68,7 +68,12 @@ internal fun AudioOutputPanel(state: PlayerStateContainer, onDismiss: () -> Unit
     val service = state.playerConnection.service
     val outputs = service.outputDevices
     val choices by outputs.choices.collectAsStateWithLifecycle(OutputChoices(emptyList(), null, null))
-    val tablet = rememberDeviceInfo().usesTabletLayout
+    val device = rememberDeviceInfo()
+    val tablet = device.usesTabletLayout
+    // A phone in landscape uses the iOS-style split picker: artwork on the left, outputs on the
+    // right, and the panel itself grows from the screen centre. Portrait and tablet keep their
+    // existing anchored panels.
+    val landscapePhone = device.usesWideLayout && !device.isTablet
     val progress = remember { Animatable(0f).apply { updateBounds(lowerBound = 0f) } }
     var closing by remember { mutableStateOf(false) }
     val close = { closing = true }
@@ -80,19 +85,45 @@ internal fun AudioOutputPanel(state: PlayerStateContainer, onDismiss: () -> Unit
     val direction = LocalLayoutDirection.current
     val safe = WindowInsets.safeDrawing.asPaddingValues()
     val edge = maxOf(40.dp, safe.calculateStartPadding(direction), safe.calculateEndPadding(direction))
-    val bottom = if (tablet) maxOf(24.dp, safe.calculateBottomPadding()) + 48.dp
-        else maxOf(32.dp, safe.calculateBottomPadding() + 6.dp)
+    val bottom = when {
+        tablet -> maxOf(24.dp, safe.calculateBottomPadding()) + 48.dp
+        landscapePhone -> maxOf(28.dp, safe.calculateBottomPadding() + 8.dp)
+        else -> maxOf(32.dp, safe.calculateBottomPadding() + 6.dp)
+    }
+    val top = if (landscapePhone) maxOf(28.dp, safe.calculateTopPadding() + 8.dp)
+        else safe.calculateTopPadding() + 8.dp
     val label = stringResource(R.string.player_action_airplay)
     BoxWithConstraints(
         Modifier.fillMaxSize().zIndex(10f)
             .pointerInput(Unit) { detectTapGestures { close() } }
-            .padding(top = safe.calculateTopPadding() + 8.dp, bottom = bottom, start = if (tablet) edge else 0.dp),
-        contentAlignment = if (tablet) Alignment.BottomStart else Alignment.BottomCenter,
+            .padding(
+                top = top,
+                bottom = bottom,
+                start = if (tablet || landscapePhone) edge else 0.dp,
+                end = if (landscapePhone) edge else 0.dp,
+            ),
+        contentAlignment = when {
+            tablet -> Alignment.BottomStart
+            landscapePhone -> Alignment.Center
+            else -> Alignment.BottomCenter
+        },
     ) {
-        val width = if (tablet) 350.dp else minOf(350.dp, maxWidth * .79f)
-        val height = if (tablet) 312.dp else minOf(366.dp, width * 1.04f)
+        val width = when {
+            tablet -> 350.dp
+            landscapePhone -> minOf(660.dp, maxWidth)
+            else -> minOf(350.dp, maxWidth * .79f)
+        }
+        val height = when {
+            tablet -> 312.dp
+            landscapePhone -> minOf(310.dp, maxHeight)
+            else -> minOf(366.dp, width * 1.04f)
+        }
         val shape = ContinuousRoundedRectangle(34.dp)
-        val origin = TransformOrigin(if (tablet) .07f else .5f, 1f)
+        val origin = when {
+            tablet -> TransformOrigin(.07f, 1f)
+            landscapePhone -> TransformOrigin(.5f, .5f)
+            else -> TransformOrigin(.5f, 1f)
+        }
         var host by remember { mutableStateOf<LayoutCoordinates?>(null) }
         val sampling = rememberStationaryBackdrop(LocalGlassBackdrop.current, remember { { host } })
         Box(
@@ -105,69 +136,180 @@ internal fun AudioOutputPanel(state: PlayerStateContainer, onDismiss: () -> Unit
                 }
         ) {
             PanelBlur(Modifier.matchParentSize(), origin) { progress.value }
-            Column(
-                Modifier.fillMaxSize()
-                    .navigationGlassBackground(
-                        backdrop = sampling,
-                        layerBlock = {
-                            transformOrigin = origin
-                            scaleX = outputPanelScale(progress.value)
-                            scaleY = scaleX
-                        },
-                        shape = { shape },
-                        containerColor = Color(0xFF424246).copy(alpha = .48f),
-                        navigationMaterial = true,
-                        innerShadows = rememberNavigationInnerShadows(true),
-                        isDark = true,
-                        appearance = LocalGlassAppearance.current,
-                        blurRadius = 25.dp,
-                    )
-                    .clip(shape)
-                    .pointerInput(Unit) { detectTapGestures {} }
-                    .semantics {
-                        paneTitle = label
-                        dismiss {
-                            close()
-                            true
-                        }
+            val track = state.mediaMetadata.value
+            val title = track?.title?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.player_output_music)
+            val artist = track?.artists?.joinToString { it.name }?.takeIf { it.isNotBlank() }
+            val coverUrl = track?.coverUrl
+            val panelContent = Modifier.fillMaxSize()
+                .navigationGlassBackground(
+                    backdrop = sampling,
+                    layerBlock = {
+                        transformOrigin = origin
+                        scaleX = outputPanelScale(progress.value)
+                        scaleY = scaleX
+                    },
+                    shape = { shape },
+                    containerColor = Color(0xFF424246).copy(alpha = .48f),
+                    navigationMaterial = true,
+                    innerShadows = rememberNavigationInnerShadows(true),
+                    isDark = true,
+                    appearance = LocalGlassAppearance.current,
+                    blurRadius = 25.dp,
+                )
+                .clip(shape)
+                .pointerInput(Unit) { detectTapGestures {} }
+                .semantics {
+                    paneTitle = label
+                    dismiss {
+                        close()
+                        true
                     }
-                    .padding(horizontal = 16.dp, vertical = 18.dp),
-            ) {
-                val track = state.mediaMetadata.value
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 4.dp, end = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    val coverShape = ContinuousRoundedRectangle(8.dp)
-                    Box(
-                        Modifier.size(64.dp).clip(coverShape)
-                            .background(Color.White.copy(alpha = .12f), coverShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (!track?.coverUrl.isNullOrBlank()) AsyncImage(
-                            model = track.coverUrl.appleArtworkEdge(300),
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxSize().clip(coverShape),
-                            contentScale = ContentScale.Crop,
-                        )
-                    }
-                    Text(
-                        track?.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.player_output_music),
-                        Modifier.weight(1f), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    )
-                    OutputWaveform(service.beatMeter, state.isPlaying.value)
                 }
-                Spacer(Modifier.height(20.dp))
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).selectableGroup()) {
-                    choices.devices.forEach { device ->
-                        key(device.id) {
-                            OutputRow(device, tablet, choices.selected == device.id, choices.pending == device.id) {
-                                outputs.select(device.id)
-                            }
-                        }
-                    }
+            if (landscapePhone) {
+                Row(
+                    panelContent.padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    LandscapeOutputArtwork(
+                        title = title,
+                        artist = artist,
+                        coverUrl = coverUrl,
+                        meter = service.beatMeter,
+                        playing = state.isPlaying.value,
+                        modifier = Modifier.weight(.36f).fillMaxHeight(),
+                    )
+                    OutputDeviceList(
+                        choices = choices,
+                        tablet = false,
+                        onSelect = outputs::select,
+                        modifier = Modifier.weight(.64f).fillMaxHeight(),
+                    )
+                }
+            } else {
+                Column(panelContent.padding(horizontal = 16.dp, vertical = 18.dp)) {
+                    OutputHeader(
+                        title = title,
+                        artist = artist,
+                        coverUrl = coverUrl,
+                        meter = service.beatMeter,
+                        playing = state.isPlaying.value,
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    OutputDeviceList(
+                        choices = choices,
+                        tablet = tablet,
+                        onSelect = outputs::select,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OutputHeader(
+    title: String,
+    artist: String?,
+    coverUrl: String?,
+    meter: PlaybackBeatMeter,
+    playing: Boolean,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 4.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutputCover(coverUrl, Modifier.size(64.dp))
+        OutputTrackLabel(title, artist, Modifier.weight(1f), titleMaxLines = 2)
+        OutputWaveform(meter, playing)
+    }
+}
+
+@Composable
+private fun OutputTrackLabel(
+    title: String,
+    artist: String?,
+    modifier: Modifier = Modifier,
+    titleMaxLines: Int = 1,
+) {
+    Column(modifier, verticalArrangement = Arrangement.Center) {
+        Text(
+            title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+            maxLines = titleMaxLines, overflow = TextOverflow.Ellipsis,
+        )
+        if (!artist.isNullOrBlank()) {
+            Text(
+                artist, color = Color.White.copy(alpha = .62f), fontSize = 13.sp,
+                fontWeight = FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OutputCover(
+    coverUrl: String?,
+    modifier: Modifier = Modifier,
+    large: Boolean = false,
+) {
+    val corner = if (large) 16.dp else 8.dp
+    val coverShape = ContinuousRoundedRectangle(corner)
+    Box(
+        modifier.clip(coverShape).background(Color.White.copy(alpha = .12f), coverShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (!coverUrl.isNullOrBlank()) AsyncImage(
+            model = coverUrl.appleArtworkEdge(if (large) 600 else 300),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize().clip(coverShape),
+            contentScale = ContentScale.Crop,
+        )
+    }
+}
+
+@Composable
+private fun LandscapeOutputArtwork(
+    title: String,
+    artist: String?,
+    coverUrl: String?,
+    meter: PlaybackBeatMeter,
+    playing: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        BoxWithConstraints(
+            Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center,
+        ) {
+            val side = minOf(maxWidth, maxHeight)
+            OutputCover(coverUrl, Modifier.size(side), large = true)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutputTrackLabel(title, artist, Modifier.weight(1f), titleMaxLines = 2)
+            OutputWaveform(meter, playing)
+        }
+    }
+}
+
+@Composable
+private fun OutputDeviceList(
+    choices: OutputChoices,
+    tablet: Boolean,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+        choices.devices.forEach { device ->
+            key(device.id) {
+                OutputRow(device, tablet, choices.selected == device.id, choices.pending == device.id) {
+                    onSelect(device.id)
                 }
             }
         }

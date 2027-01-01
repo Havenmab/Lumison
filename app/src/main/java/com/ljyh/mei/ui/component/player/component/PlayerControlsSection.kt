@@ -107,6 +107,10 @@ fun PlayerControlsSection(
             onLyricClick = onLyricClick,
             onPlaylistClick = onPlaylistClick,
             onAudioOutputClick = onAudioOutputClick,
+            // Align the visible lyrics/queue glyphs with the previous/next glyph edges: the skip
+            // glyph is about 37.5dp wide, the lyrics glyph about 20dp and the queue glyph about
+            // 19dp, so the outer buttons sit about 9.5dp further out than the transport centres.
+            outerShift = 9.5.dp,
         )
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
         if (!isCompact) Spacer(Modifier.height(18.dp))

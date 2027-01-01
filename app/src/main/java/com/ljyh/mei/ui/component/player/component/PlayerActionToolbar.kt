@@ -7,6 +7,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.Role
@@ -35,6 +37,8 @@ import com.ljyh.mei.R
 import com.ljyh.mei.ui.local.LocalPlayerConnection
 
 internal val PLAYER_ACTION_BUTTON_SIZE = 48.dp
+/** Diameter of the selected-state circle behind the lyrics and queue glyphs. */
+internal val PLAYER_ACTION_CIRCLE_SIZE = 36.dp
 internal const val PLAYER_ACTION_OPACITY = 0.5f
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -47,17 +51,41 @@ internal fun PlayerActionToolbar(
     onPlaylistClick: () -> Unit,
     modifier: Modifier = Modifier,
     evenSpacing: Boolean = false,
+    /** Move the first/last weighted button outward by this distance (portrait glyph alignment). */
+    outerShift: Dp = 0.dp,
+    /** Extend an evenly spaced row by this distance on both sides (landscape circle alignment). */
+    edgeOverhang: Dp = 0.dp,
 ) {
     val connection = LocalPlayerConnection.current ?: return
     val lyricsAvailable = rememberLyricsAvailable(connection)
+    val edgeAligned = edgeOverhang > 0.dp
+    val rowModifier = if (edgeAligned) Modifier.layout { measurable, constraints ->
+        val overhang = edgeOverhang.roundToPx()
+        val width = constraints.maxWidth + overhang * 2
+        val placeable = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+        layout(constraints.maxWidth, placeable.height) { placeable.place(-overhang, 0) }
+    } else Modifier.fillMaxWidth()
     Row(
-        modifier.fillMaxWidth().alpha(PLAYER_ACTION_OPACITY),
-        horizontalArrangement = if (evenSpacing) Arrangement.SpaceEvenly else Arrangement.Start,
+        modifier.then(rowModifier).alpha(PLAYER_ACTION_OPACITY),
+        horizontalArrangement = when {
+            edgeAligned -> Arrangement.SpaceBetween
+            evenSpacing -> Arrangement.SpaceEvenly
+            else -> Arrangement.Start
+        },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val slot = if (evenSpacing) Modifier.width(TransportButtonSize) else Modifier.weight(1f)
+        val slot = when {
+            edgeAligned -> Modifier.width(PLAYER_ACTION_BUTTON_SIZE)
+            evenSpacing -> Modifier.width(TransportButtonSize)
+            else -> Modifier.weight(1f)
+        }
         if (!evenSpacing) Spacer(Modifier.weight(TransportEdgeWeight))
-        Box(slot, contentAlignment = Alignment.Center) {
+        Box(
+            slot.then(
+                if (!edgeAligned && outerShift != 0.dp) Modifier.offset(x = -outerShift) else Modifier
+            ),
+            contentAlignment = Alignment.Center,
+        ) {
             PlayerPageActionButton(
                 systemName = if (lyricsVisible) "quote.bubble.fill" else "quote.bubble",
                 contentDescription = stringResource(R.string.player_action_lyrics),
@@ -70,7 +98,12 @@ internal fun PlayerActionToolbar(
         Box(slot, contentAlignment = Alignment.Center) {
             AudioOutputButton(onClick = onAudioOutputClick)
         }
-        Box(slot, contentAlignment = Alignment.Center) {
+        Box(
+            slot.then(
+                if (!edgeAligned && outerShift != 0.dp) Modifier.offset(x = outerShift) else Modifier
+            ),
+            contentAlignment = Alignment.Center,
+        ) {
             PlayerPageActionButton(
                 systemName = "list.bullet",
                 contentDescription = stringResource(R.string.player_action_queue),
@@ -120,7 +153,7 @@ internal fun PlayerPageActionButton(
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
+                .size(PLAYER_ACTION_CIRCLE_SIZE)
                 .then(
                     if (selectedBackground) Modifier.graphicsLayer {
                         // Keep the glyph cutout inside the button background.

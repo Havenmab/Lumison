@@ -315,7 +315,10 @@ fun AppleMusicTabletLayout(
                         )
                     }
                     Spacer(Modifier.height(16.dp))
-                    SystemVolumeSlider(horizontalPadding = 0.dp)
+                    SystemVolumeSlider(
+                        modifier = Modifier.playerAdditiveBlend(),
+                        horizontalPadding = 0.dp,
+                    )
                 }
             }
 
