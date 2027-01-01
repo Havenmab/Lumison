@@ -11,10 +11,12 @@ import app.cadence.backend.engine.media.WrapperKeyClient
 import com.google.gson.JsonObject
 import com.ljyh.mei.source.api.SourceErrorCode
 import com.ljyh.mei.source.api.SourceException
+import com.ljyh.mei.source.api.isLossyOnlyAudioTraits
 import com.ljyh.mei.source.apple.web.AppleMusicHttp
 import com.ljyh.mei.source.apple.web.child
 import com.ljyh.mei.source.apple.web.children
 import com.ljyh.mei.source.apple.web.integerNumber
+import com.ljyh.mei.source.apple.web.strings
 import com.ljyh.mei.source.apple.web.text
 import com.ljyh.mei.source.apple.web.wholeNumber
 
@@ -52,6 +54,17 @@ internal object AppleCatalog {
         return sequenceOf("plus", "lightweightPlus", "lightweight")
             .mapNotNull { assets.text(it) }
             .firstOrNull { it.startsWith("https://") }
+    }
+
+    /**
+     * Whether this track has no encrypted master and should be played through Apple's web player
+     * Widevine AAC HLS instead. `audioTraits` is authoritative when present; older payloads without
+     * it fall back to the same shape the old AAC-only detection used (no enhancedHls, lossy asset).
+     */
+    fun isWidevineOnly(attributes: JsonObject): Boolean {
+        val traits = attributes.strings("audioTraits")
+        if (traits.isNotEmpty()) return isLossyOnlyAudioTraits(traits)
+        return enhancedHls(attributes) == null && lossyUrl(attributes) != null
     }
 
     /** The track as the engine's key client wants it: identity, labels and the master URL. */

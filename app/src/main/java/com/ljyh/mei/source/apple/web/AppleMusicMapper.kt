@@ -45,6 +45,9 @@ class AppleMusicMapper @Inject constructor() {
             hasLyrics = attributes.flag("hasLyrics"),
             // A video resource shares the song shape but is not a playable track for this host.
             isMusicVideo = resource.text("type") == MUSIC_VIDEO_TYPE,
+            // Apple publishes this on the song itself; lossy-only tracks lack an encrypted master
+            // and play through the Widevine web player fallback instead of FairPlay.
+            audioTraits = attributes.strings("audioTraits"),
         )
     }
 

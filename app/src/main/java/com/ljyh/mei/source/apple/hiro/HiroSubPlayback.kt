@@ -54,43 +54,134 @@ internal class HiroAuthorization(
     }
 }
 
+/** The Widevine HLS playlist Apple's web player hands out for an AAC-only track. */
+internal data class HiroWidevineManifest(val playlistUrl: String, val licenseUrl: String?)
+
+/** One playable HLS URL parsed from a `webPlayback` reply, with the license URL when Apple gave one. */
+internal data class HiroWebPlaybackSource(val hlsUrl: String, val licenseUrl: String?, val origin: String)
+
 internal object HiroSubPlayback {
     private const val DISPATCH = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/subPlaybackDispatch"
     private const val WEB_PLAYBACK = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
     private const val FPS = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps"
     private const val TAG = "AppleMusicEngine"
+    /** The browser identity the old Cadence Widevine player used for the web playback endpoints. */
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
 
     fun webPlayback(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, adamId: Long): HiroAuthorization =
         protocol("apple_playback_authorization_rejected") {
-            if (adamId <= 0) throw HiroError("apple_playback_authorization_rejected")
-            val body = JSONObject().put("salableAdamId", adamId.toString()).toString().toByteArray(Charsets.UTF_8)
-            val headers = mapOf("Authorization" to "Bearer " + tokens.apiToken, "media-user-token" to tokens.musicUserToken,
-                "Content-Type" to "application/json", "Origin" to "https://music.apple.com", "User-Agent" to session.userAgent)
-            val response = try { requestWeb(client.http, WEB_PLAYBACK, body, headers) } finally { body.fill(0) }
-            if (response.status != 200) {
-                Timber.tag(TAG).w("webPlayback HTTP ${response.status}")
-                throw HiroError("apple_playback_authorization_rejected", response.status)
-            }
-            val document = try {
-                HiroPlist.decode(response.body)
-            } catch (failed: HiroError) {
-                Timber.tag(TAG).w("webPlayback decode failed (${failed.diagnostic}, ${response.body.size}B, " +
-                    "content-type=${response.header("Content-Type")})")
-                throw HiroError("apple_playback_authorization_rejected")
-            }
-            validateReply(document, "apple_playback_authorization_rejected", "webPlayback")
-            val item = document["data"].hiroList().firstOrNull().hiroMap() ?: throw HiroError("apple_playback_authorization_rejected")
-            val attributes = item["attributes"].hiroMap() ?: throw HiroError("apple_playback_authorization_rejected")
-            val hls = (attributes["hls"] as? String)?.takeIf { it.isNotEmpty() }
-                ?: attributes["assets"].hiroList().firstNotNullOfOrNull { raw ->
-                    val asset = raw.hiroMap()
-                    (asset?.get("URL") as? String)?.takeIf { asset?.get("flavor") == "28:ctrp256" && it.isNotEmpty() }
-                } ?: run {
-                    Timber.tag(TAG).w("webPlayback reply carried no HLS URL (keys=${document.keys.take(12)})")
-                    throw HiroError("apple_playback_authorization_rejected")
-                }
-            HiroAuthorization(HiroUrls.requireApple(hls).toString(), adamId, false, document, null, null, null)
+            val (document, source) = webPlaybackReply(client, tokens, adamId, session.userAgent)
+            HiroAuthorization(HiroUrls.requireApple(source.hlsUrl).toString(), adamId, false, document, null, null, null)
         }
+
+    /** Resolves the Widevine HLS asset Apple's web player offers for AAC-only tracks. */
+    fun webPlaybackWidevine(
+        client: HiroStoreClient,
+        tokens: HiroTokenState,
+        adamId: Long,
+    ): HiroWidevineManifest = protocol("apple_playback_authorization_rejected") {
+        val (_, source) = webPlaybackReply(client, tokens, adamId, BROWSER_UA)
+        HiroWidevineManifest(
+            playlistUrl = HiroUrls.requireApple(source.hlsUrl).toString(),
+            licenseUrl = source.licenseUrl?.let { runCatching { HiroUrls.requireApple(it).toString() }.getOrNull() },
+        )
+    }
+
+    private fun webPlaybackReply(
+        client: HiroStoreClient,
+        tokens: HiroTokenState,
+        adamId: Long,
+        userAgent: String,
+    ): Pair<Map<String, Any?>, HiroWebPlaybackSource> {
+        if (adamId <= 0) throw HiroError("apple_playback_authorization_rejected")
+        val body = JSONObject().put("salableAdamId", adamId.toString()).toString().toByteArray(Charsets.UTF_8)
+        val headers = mapOf("Authorization" to "Bearer " + tokens.apiToken, "media-user-token" to tokens.musicUserToken,
+            "Content-Type" to "application/json", "Origin" to "https://music.apple.com", "User-Agent" to userAgent)
+        val response = try { requestWeb(client.http, WEB_PLAYBACK, body, headers) } finally { body.fill(0) }
+        if (response.status != 200) {
+            Timber.tag(TAG).w("webPlayback HTTP ${response.status}")
+            throw HiroError("apple_playback_authorization_rejected", response.status)
+        }
+        val document = try {
+            HiroPlist.decode(response.body)
+        } catch (failed: HiroError) {
+            Timber.tag(TAG).w("webPlayback decode failed (${failed.diagnostic}, ${response.body.size}B, " +
+                "content-type=${response.header("Content-Type")})")
+            throw HiroError("apple_playback_authorization_rejected")
+        }
+        validateReply(document, "apple_playback_authorization_rejected", "webPlayback")
+        val source = parseWebPlaybackReply(document) ?: run {
+            Timber.tag(TAG).w("webPlayback reply carried no HLS URL (${webPlaybackShape(document)})")
+            throw HiroError("apple_playback_authorization_rejected")
+        }
+        Timber.tag(TAG).d("webPlayback track=$adamId source=${source.origin} license=${source.licenseUrl != null}")
+        return document to source
+    }
+
+    /**
+     * Exchanges a Widevine challenge for `adamId` through Apple's web playback license endpoint
+     * (the same exchange the old Cadence web player used). The reply's `license` is base64 Widevine
+     * bytes consumed directly by the platform MediaDrm.
+     */
+    fun widevineLicense(
+        client: HiroStoreClient,
+        session: HiroStoreSession,
+        tokens: HiroTokenState,
+        adamId: Long,
+        licenseUrl: String,
+        keyUri: String,
+        challenge: ByteArray,
+    ): ByteArray = protocol("apple_widevine_license_rejected") {
+        if (adamId <= 0L || challenge.isEmpty() || keyUri.isBlank() || tokens.musicUserToken.isEmpty()) {
+            Timber.tag(TAG).w("Widevine license precheck failed adam=$adamId challenge=${challenge.size} " +
+                "keyUri=${keyUri.isNotBlank()} mut=${tokens.musicUserToken.isNotEmpty()}")
+            throw HiroError("apple_widevine_license_rejected")
+        }
+        val url = HiroUrls.requireApple(licenseUrl).toString()
+        val payload = JSONObject()
+            .put("challenge", java.util.Base64.getEncoder().encodeToString(challenge))
+            .put("key-system", "com.widevine.alpha")
+            .put("uri", keyUri)
+            .put("adamId", adamId.toString())
+            .put("isLibrary", false)
+            .put("user-initiated", true)
+            .toString()
+        val body = payload.toByteArray(Charsets.UTF_8)
+        val headers = mapOf(
+            "Authorization" to "Bearer " + tokens.apiToken,
+            "media-user-token" to tokens.musicUserToken,
+            "Content-Type" to "application/json",
+            "Origin" to "https://music.apple.com",
+            "Referer" to "https://music.apple.com/",
+            "User-Agent" to BROWSER_UA,
+        )
+        val response = try { requestWeb(client.http, url, body, headers) } finally { body.fill(0) }
+        if (response.status != 200) {
+            Timber.tag(TAG).w("Widevine license HTTP ${response.status} for adam=$adamId")
+            throw HiroError("apple_widevine_license_rejected", response.status)
+        }
+        val document = try {
+            HiroPlist.decode(response.body)
+        } catch (failed: HiroError) {
+            Timber.tag(TAG).w("Widevine license decode failed (${failed.diagnostic}, ${response.body.size}B, " +
+                "content-type=${response.header("Content-Type")})")
+            throw HiroError("apple_widevine_license_rejected")
+        }
+        val errorCode = document["errorCode"].hiroString().trim().toIntOrNull() ?: 0
+        val status = document["status"].hiroString().trim().toIntOrNull() ?: 0
+        if (errorCode != 0 || status != 0) {
+            Timber.tag(TAG).w("Widevine license rejected for adam=$adamId errorCode=$errorCode status=$status " +
+                "keys=${document.keys.take(12)}")
+            throw HiroError("apple_widevine_license_rejected")
+        }
+        val license = decodeBinary(document["license"]) ?: run {
+            Timber.tag(TAG).w("Widevine license reply carried no license for adam=$adamId keys=${document.keys.take(12)}")
+            throw HiroError("apple_widevine_license_rejected")
+        }
+        Timber.tag(TAG).d("Widevine license ok for adam=$adamId bytes=${license.size}")
+        license
+    }
 
     fun download(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, adamId: Long): HiroAuthorization =
         protocol("apple_download_authorization_rejected") {
@@ -292,4 +383,70 @@ internal object HiroSubPlayback {
         Timber.tag(TAG).w("$diagnostic threw ${failure.javaClass.simpleName}")
         throw HiroError(diagnostic)
     }
+}
+
+/**
+ * Reads either shape `webPlayback` has been observed to answer with: the modern `data[0].attributes`
+ * (`hls` or `assets`) and the older `songList[0]` (`hls-playlist-url`/`mp-hls-playlist-url` or
+ * `assets`). AAC-only tracks answer in the `songList` shape with a `28:ctrp256` Widevine asset;
+ * the pre-Hiro engine parsed the same shape for its Widevine player. Pure so the reply shapes can be
+ * unit tested without a network or Android runtime.
+ */
+internal fun parseWebPlaybackReply(document: Map<String, Any?>): HiroWebPlaybackSource? {
+    val dataAttributes = document["data"].hiroList().firstOrNull().hiroMap()?.get("attributes").hiroMap()
+    val songItem = document["songList"].hiroList().firstOrNull().hiroMap()
+
+    fun licenseFrom(asset: Map<String, Any?>?): String? =
+        (asset?.get("license-url") ?: asset?.get("licenseUrl")).hiroString().trim().takeIf(String::isNotEmpty)
+
+    fun urlOf(asset: Map<String, Any?>): String =
+        (asset["URL"] ?: asset["url"]).hiroString().trim()
+
+    fun assetsOf(container: Map<String, Any?>?): List<Map<String, Any?>> =
+        container?.get("assets").hiroList().mapNotNull { it.hiroMap() }
+
+    fun chooseAsset(assets: List<Map<String, Any?>>): Triple<String, String?, String?>? {
+        fun isPlaylist(asset: Map<String, Any?>): Boolean {
+            val url = urlOf(asset)
+            val flavor = asset["flavor"].hiroString()
+            return url.isNotEmpty() && (flavor == "28:ctrp256" || flavor.startsWith("28:") || url.contains(".m3u8", true))
+        }
+        val preferred = assets.firstOrNull { it["flavor"].hiroString() == "28:ctrp256" && urlOf(it).isNotEmpty() }
+        val chosen = preferred ?: assets.firstOrNull { isPlaylist(it) } ?: return null
+        return Triple(urlOf(chosen), licenseFrom(chosen), chosen["flavor"].hiroString().ifEmpty { "asset" })
+    }
+
+    val dataAssets = assetsOf(dataAttributes)
+    (dataAttributes?.get("hls") as? String)?.trim()?.takeIf(String::isNotEmpty)?.let { hls ->
+        val license = licenseFrom(dataAttributes) ?: dataAssets.firstNotNullOfOrNull { licenseFrom(it) }
+        return HiroWebPlaybackSource(hls, license, "data.hls")
+    }
+    chooseAsset(dataAssets)?.let { (url, license, flavor) ->
+        return HiroWebPlaybackSource(url, license, "data.assets:$flavor")
+    }
+    val songAssets = assetsOf(songItem)
+    chooseAsset(songAssets)?.let { (url, license, flavor) ->
+        return HiroWebPlaybackSource(url, license, "songList.assets:$flavor")
+    }
+    val songLicense = listOf("license-url", "licenseUrl", "hls-key-server-url", "mp-hls-key-server-url")
+        .firstNotNullOfOrNull { key -> songItem?.get(key).hiroString().trim().takeIf(String::isNotEmpty) }
+        ?: songAssets.firstNotNullOfOrNull { licenseFrom(it) }
+    for (key in listOf("hls-playlist-url", "mp-hls-playlist-url", "hlsUrl")) {
+        val url = songItem?.get(key).hiroString().trim().takeIf(String::isNotEmpty) ?: continue
+        return HiroWebPlaybackSource(url, songLicense, "songList.$key")
+    }
+    return null
+}
+
+/** Fixed reply metadata for diagnostics: counts, keys and asset flavors only, never URLs or tokens. */
+internal fun webPlaybackShape(document: Map<String, Any?>): String {
+    val dataAttributes = document["data"].hiroList().firstOrNull().hiroMap()?.get("attributes").hiroMap()
+    val songItem = document["songList"].hiroList().firstOrNull().hiroMap()
+    fun flavors(container: Map<String, Any?>?): List<String> =
+        container?.get("assets").hiroList().mapNotNull { raw ->
+            raw.hiroMap()?.get("flavor").hiroString().ifEmpty { "?" }
+        }.take(12)
+    return "keys=${document.keys.take(12)} data=${document["data"].hiroList().size} " +
+        "songList=${document["songList"].hiroList().size} dataHls=${dataAttributes?.get("hls") is String} " +
+        "dataFlavors=${flavors(dataAttributes)} songFlavors=${flavors(songItem)}"
 }

@@ -306,6 +306,10 @@ class MusicService : MediaLibraryService(),
     @Inject
     lateinit var appleStreaming: com.ljyh.mei.source.apple.engine.AppleStreaming
 
+    /** Serves AAC-only Apple Music tracks through the web player's Widevine HLS stream. */
+    @Inject
+    lateinit var appleWidevinePlayback: AppleWidevinePlayback
+
     @Inject
     lateinit var soundCheckLoudnessRepository: SoundCheckLoudnessRepository
 
@@ -408,8 +412,11 @@ class MusicService : MediaLibraryService(),
             .setStuckBufferingDetectionTimeoutMs(STUCK_BUFFERING_TIMEOUT_MS)
             // Keep next-period loading on the deck that will consume those bytes.
             .setMediaSourceFactory(
-                StationMediaSourceFactory(DefaultMediaSourceFactory(createDataSourceFactory())
-                    .setLoadErrorHandlingPolicy(MusicLoadErrorHandlingPolicy())),
+                StationMediaSourceFactory(
+                    DefaultMediaSourceFactory(createDataSourceFactory())
+                        .setLoadErrorHandlingPolicy(MusicLoadErrorHandlingPolicy()),
+                    appleWidevinePlayback,
+                ),
             )
             //渲染器工厂
             .setRenderersFactory(createRenderersFactory(deckSlot = 0))
@@ -428,8 +435,11 @@ class MusicService : MediaLibraryService(),
             .experimentalSetDynamicSchedulingEnabled(false)
             .setStuckBufferingDetectionTimeoutMs(STUCK_BUFFERING_TIMEOUT_MS)
             .setMediaSourceFactory(
-                StationMediaSourceFactory(DefaultMediaSourceFactory(createDataSourceFactory())
-                    .setLoadErrorHandlingPolicy(MusicLoadErrorHandlingPolicy())),
+                StationMediaSourceFactory(
+                    DefaultMediaSourceFactory(createDataSourceFactory())
+                        .setLoadErrorHandlingPolicy(MusicLoadErrorHandlingPolicy()),
+                    appleWidevinePlayback,
+                ),
             )
             .setRenderersFactory(createRenderersFactory(deckSlot = 1))
             .setHandleAudioBecomingNoisy(false)
@@ -887,9 +897,15 @@ class MusicService : MediaLibraryService(),
                 val (preferences, restoredState) = withContext(Dispatchers.IO) {
                     val preferences = context.dataStore.data.firstOrNull() ?: return@withContext null
                     val restored = playbackPersistence.load()?.withRestorePreferences(preferences)?.let { snapshot ->
-                        val items = playbackPersistence.restoreItems(snapshot)
-                        val current = items.getOrNull(snapshot.currentIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0)))
                         val online = getSystemService(ConnectivityManager::class.java)?.let { it.activeNetwork != null } ?: true
+                        val savedItems = playbackPersistence.restoreItems(snapshot)
+                        // Snapshots written before audio traits existed cannot tell which Apple
+                        // tracks need Widevine. Hydrate them once here so the restored queue uses
+                        // the right media source instead of failing on an old progressive source.
+                        val items = if (snapshot.schemaVersion < PlaybackSnapshot.SCHEMA_VERSION && online) {
+                            hydrateAppleAudioTraits(savedItems, sourceRouter, snapshot.currentIndex)
+                        } else savedItems
+                        val current = items.getOrNull(snapshot.currentIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0)))
                         val prepare = current != null && (online || mediaUriProvider.hasLocalSource(current.mediaId) ||
                             fullyCachedPlaybackKey(CacheManager.getSimpleCache(context), current.mediaId,
                                 normalizePlaybackQuality(preferences[AudioQualityKey] ?: AudioQuality.HIGH.text)) != null)
@@ -1872,16 +1888,17 @@ class MusicService : MediaLibraryService(),
         scope.launch {
             val chosen = chosenQualityRequest()
             val index = player.currentMediaItemIndex
-            fun appleTrackAt(offset: Int): Pair<String, String>? = (index + offset)
-                .takeIf { it in 0 until player.mediaItemCount }
-                ?.let { player.getMediaItemAt(it)?.mediaId }
-                ?.let { mediaId ->
-                    TrackRefCodec.decode(mediaId)
-                        ?.takeIf { ref ->
-                            ref.providerId == ProviderIds.APPLE_MUSIC && ref.trackId.all { it in '0'..'9' }
-                        }
-                        ?.let { ref -> mediaId to ref.trackId }
-                }
+            fun appleTrackAt(offset: Int): Pair<String, String>? {
+                val item = (index + offset)
+                    .takeIf { it in 0 until player.mediaItemCount }
+                    ?.let { player.getMediaItemAt(it) }
+                    ?: return null
+                // Lossy-only tracks stream through Widevine HLS, not the FairPlay segment cache.
+                if (item.metadata?.appleWidevine == true) return null
+                val ref = TrackRefCodec.decode(item.mediaId) ?: return null
+                if (ref.providerId != ProviderIds.APPLE_MUSIC || !ref.trackId.all { it in '0'..'9' }) return null
+                return item.mediaId to ref.trackId
+            }
             // A track whose request was stepped down after a decode failure is not prefetched in a
             // rendition it will not play; it is fetched when the player asks for it.
             fun inWindow(offset: Int): String? = appleTrackAt(offset)

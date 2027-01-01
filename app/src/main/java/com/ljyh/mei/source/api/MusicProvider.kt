@@ -36,7 +36,24 @@ data class Track(
     val hasLyrics: Boolean? = null,
     /** A music video lists under an artist's videos rather than songs, and plays nothing this app can serve. */
     val isMusicVideo: Boolean = false,
+    /** What the source declares about the available audio formats (Apple Music's `audioTraits`). */
+    val audioTraits: List<String> = emptyList(),
+    /**
+     * The id the source needs to fetch bytes when it differs from the content identity: an Apple
+     * library row keeps its own ref for navigation while playback needs its catalog twin.
+     */
+    val playbackId: String? = null,
 )
+
+/**
+ * Apple marks tracks that only ship as lossy stereo with `audioTraits: ["lossy-stereo"]`. A track
+ * that also carries a lossless, Dolby Atmos or spatial trait has an encrypted master and must stay on
+ * the FairPlay path; only the lossy-only ones need the Widevine web player fallback.
+ */
+fun isLossyOnlyAudioTraits(traits: Collection<String>): Boolean = traits.isNotEmpty() && traits.none { trait ->
+    val name = trait.lowercase()
+    "lossless" in name || "atmos" in name || "spatial" in name || "dolby" in name
+}
 data class PageRequest(val offset: Int = 0, val limit: Int = 30, val cursor: String? = null, val refresh: Boolean = false) {
     init { require(offset >= 0 && limit in 1..100 && (cursor == null || cursor.length <= 4096)) }
 }

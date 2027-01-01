@@ -100,7 +100,7 @@ internal fun PlaybackSnapshot.withRestorePreferences(preferences: Preferences): 
 )
 
 data class PlaybackSnapshot(
-    val schemaVersion: Int = 3,
+    val schemaVersion: Int = SCHEMA_VERSION,
     val savedAtEpochMs: Long = System.currentTimeMillis(),
     val items: List<PlaybackItemSnapshot> = emptyList(),
     val currentIndex: Int = 0,
@@ -115,6 +115,12 @@ data class PlaybackSnapshot(
 ) {
     companion object {
         const val SOURCE_QUEUE = "queue"
+        /**
+         * 4 adds the audio traits/playback identity needed to route AAC-only Apple tracks to
+         * Widevine. Older snapshots are still readable, and the service hydrates their missing
+         * Apple traits once at restore so their queued tracks use the right media source.
+         */
+        const val SCHEMA_VERSION = 4
     }
 }
 
@@ -137,6 +143,8 @@ data class PlaybackItemSnapshot(
     val recordingVersion: String? = null,
     @field:SerializedName("hasAlternateVersion")
     val hasAlternateVersion: Boolean = false,
+    val audioTraits: List<String> = emptyList(),
+    val playbackId: String? = null,
 )
 
 data class PlaybackArtistSnapshot(
@@ -228,7 +236,7 @@ class PlaybackPersistence(
         val encoded = context.dataStore.data.first()[PlaybackSnapshotKey] ?: return null
         return runCatching {
             gson.fromJson(encoded, PlaybackSnapshot::class.java)
-                ?.takeIf { it.schemaVersion in 1..3 }
+                ?.takeIf { it.schemaVersion in 1..PlaybackSnapshot.SCHEMA_VERSION }
                 ?.let { snapshot ->
                     val checkpoint = runCatching {
                         context.playbackProgressStore.data.first()[ProgressKey]
@@ -283,6 +291,8 @@ class PlaybackPersistence(
             isrc = domainMetadata?.isrc,
             recordingVersion = domainMetadata?.recordingVersion,
             hasAlternateVersion = hasAlternateVersion,
+            audioTraits = domainMetadata?.audioTraits.orEmpty(),
+            playbackId = domainMetadata?.playbackId,
         )
     }
 
@@ -334,6 +344,8 @@ class PlaybackPersistence(
             isrc = isrc,
             recordingVersion = recordingVersion,
             hasAlternateVersion = hasAlternateVersion,
+            audioTraits = audioTraits.orEmpty(),
+            playbackId = playbackId,
         )
         val displayMetadata = androidx.media3.common.MediaMetadata.Builder()
             .setTitle(domainMetadata.title)

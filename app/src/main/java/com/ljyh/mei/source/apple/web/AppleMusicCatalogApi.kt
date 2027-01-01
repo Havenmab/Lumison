@@ -105,7 +105,9 @@ class AppleMusicCatalogApi @Inject constructor(
                 if (error.code != SourceErrorCode.NOT_FOUND) throw error
                 null
             }
-            catalog?.children("data")?.firstOrNull()?.let { mapper.track(it) }?.let { return it.copy(ref = ref) }
+            catalog?.children("data")?.firstOrNull()?.let { mapper.track(it) }?.let {
+                return it.copy(ref = ref, playbackId = twin)
+            }
         }
         return mapper.track(row)?.copy(ref = ref)
     }

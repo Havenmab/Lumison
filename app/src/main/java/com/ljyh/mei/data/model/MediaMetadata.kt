@@ -16,6 +16,7 @@ import com.ljyh.mei.source.api.TrackRefCodec
 import com.ljyh.mei.source.api.Track
 import com.ljyh.mei.source.api.SourceAlbum
 import com.ljyh.mei.source.api.SourceArtist
+import com.ljyh.mei.source.api.isLossyOnlyAudioTraits
 
 
 @Immutable
@@ -38,8 +39,15 @@ data class MediaMetadata(
     /** What the source already knows about lyrics; null when it cannot tell before a lookup. */
     val hasLyrics: Boolean? = null,
     @Transient val stationStream: com.ljyh.mei.source.api.StationPlayback.Stream? = null,
+    /** What the source declares about the master's formats; Apple's `audioTraits` drives Widevine fallback. */
+    @Transient val audioTraits: List<String> = emptyList(),
+    /** The source id that yields bytes when it differs from [trackRef] (Apple library row -> catalog twin). */
+    @Transient val playbackId: String? = null,
 ) {
     val isLiveRadio: Boolean get() = stationStream?.live == true
+    /** An Apple track without lossless/Atmos/spatial assets plugs into the Widevine AAC HLS player. */
+    val appleWidevine: Boolean get() = trackRef.providerId == ProviderIds.APPLE_MUSIC &&
+        isLossyOnlyAudioTraits(audioTraits)
 
     data class Artist(
         val id: Long,
@@ -202,6 +210,8 @@ fun Track.toMediaMetadata() = MediaMetadata(
     recordingVersion = version,
     hasAlternateVersion = hasAlternateVersion,
     hasLyrics = hasLyrics,
+    audioTraits = audioTraits,
+    playbackId = playbackId,
 )
 
 fun MediaMetadata.toSourceTrack() = Track(
@@ -216,6 +226,8 @@ fun MediaMetadata.toSourceTrack() = Track(
     version = recordingVersion,
     hasAlternateVersion = hasAlternateVersion,
     hasLyrics = hasLyrics,
+    audioTraits = audioTraits,
+    playbackId = playbackId,
 )
 
 val MediaMetadata.supportsNeteaseSongActions: Boolean

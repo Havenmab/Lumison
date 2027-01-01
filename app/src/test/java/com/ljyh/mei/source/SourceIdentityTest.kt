@@ -67,16 +67,16 @@ class SourceIdentityTest {
         assertEquals(TrackRef("netease", "-42"), podcast.trackRef)
     }
 
-    @Test fun versionThreeSnapshotPreservesRefsAndLegacySnapshotsRemainReadable() {
+    @Test fun currentSnapshotPreservesRefsAndLegacySnapshotsRemainReadable() {
         val ref = TrackRef("demo", "same:42/歌曲")
         val gson = Gson()
         val snapshot = PlaybackSnapshot(items = listOf(PlaybackItemSnapshot(
             TrackRefCodec.mediaId(ref), trackRef = TrackRefCodec.encode(ref), albumRef = AlbumRef("demo", "album:one"),
             hasAlternateVersion = true,
         )))
-        assertEquals(3, snapshot.schemaVersion)
+        assertEquals(PlaybackSnapshot.SCHEMA_VERSION, snapshot.schemaVersion)
         assertEquals(snapshot, gson.fromJson(gson.toJson(snapshot), PlaybackSnapshot::class.java))
-        listOf(1, 2).forEach { version ->
+        listOf(1, 2, 3).forEach { version ->
             val old = gson.fromJson("""{"schemaVersion":$version,"items":[{"mediaId":"42"}]}""", PlaybackSnapshot::class.java)
             assertEquals("42", old.items.single().mediaId)
             assertNull(old.items.single().trackRef)

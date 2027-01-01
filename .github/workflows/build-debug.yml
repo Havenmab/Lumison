@@ -107,8 +107,13 @@ jobs:
         run: |
           ./gradlew :app:testDebugUnitTest \
             --tests 'com.ljyh.mei.source.apple.AppleMusicProviderTest' \
+            --tests 'com.ljyh.mei.source.apple.engine.AppleCatalogWidevineTest' \
+            --tests 'com.ljyh.mei.source.apple.hiro.HiroWebPlaybackParserTest' \
+            --tests 'com.ljyh.mei.source.apple.web.AppleMusicMapperTest' \
             --tests 'com.ljyh.mei.source.apple.web.AppleMusicStationsTest' \
+            --tests 'com.ljyh.mei.playback.AppleWidevinePlaylistTest' \
             --tests 'com.ljyh.mei.playback.PlaylistPagingTest' \
+            --tests 'com.ljyh.mei.source.SourceIdentityTest' \
             --no-daemon --max-workers=1
 
       # The artifact store has a small account-wide quota and this APK is ~100 MB, so a failing upload

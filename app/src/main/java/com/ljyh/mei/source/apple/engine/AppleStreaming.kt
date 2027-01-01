@@ -95,7 +95,7 @@ class AppleStreaming @Inject constructor(
     data class Prepared(val uri: String, val quality: String)
 
     /** Whether [uri] is a streaming resource this class produced. */
-    fun isStreaming(uri: String): Boolean = trackIdOf(uri) != null
+    fun isStreaming(uri: String): Boolean = trackIdOf(uri) != null || widevineTrackIdOf(uri) != null
 
     /**
      * Confirms the track has an encrypted master, and picks the rendition [quality] asks for. The
@@ -106,7 +106,24 @@ class AppleStreaming @Inject constructor(
         if (!engine.ensureStarted()) {
             throw SourceException(SourceErrorCode.UNAVAILABLE, "The Apple Music engine did not start")
         }
-        val manifest = manifestFor(trackId)
+        var catalogFailure: Exception? = null
+        val catalog = try {
+            AppleCatalog.attributes(http, trackId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Exception) {
+            catalogFailure = failed
+            null
+        }
+        if (catalog != null) rememberCatalog(trackId, catalog)
+        if (catalog != null && AppleCatalog.isWidevineOnly(catalog)) {
+            // AAC-only tracks have no encrypted master. Apple's web player serves them as a Widevine
+            // HLS stream; the media source factory builds that player from the metadata flag, so the
+            // preparation only has to announce the rendition it will really serve.
+            Timber.tag(TAG).d("streaming %s as Widevine AAC (lossy-only track)", trackId)
+            return Prepared(widevineUriFor(trackId), WIDEVINE_QUALITY)
+        }
+        val manifest = manifestFor(trackId, catalog, catalogFailure)
         // The master is read here, once, and kept for the open: choosing the rendition and opening the
         // stream must not each fetch it.
         val master = try {
@@ -141,18 +158,9 @@ class AppleStreaming @Inject constructor(
      * playback endpoint as a fallback. The webPlayback endpoint has been seen to reject valid tokens
      * on some regions; it must not be on the critical path when the catalogue already answered.
      */
-    private suspend fun manifestFor(trackId: String): String {
-        var failure: Exception? = null
-        val attributes = try {
-            AppleCatalog.attributes(http, trackId)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failed: Exception) {
-            failure = failed
-            null
-        }
+    private suspend fun manifestFor(trackId: String, attributes: JsonObject?, catalogFailure: Exception?): String {
+        var failure: Exception? = catalogFailure
         if (attributes != null) {
-            rememberCatalog(trackId, attributes)
             AppleCatalog.enhancedHls(attributes)?.let { return it }
         }
         val adamId = trackId.toLongOrNull()
@@ -257,6 +265,20 @@ class AppleStreaming @Inject constructor(
 
         fun trackIdOf(uri: String): String? {
             if (!uri.startsWith(PREFIX)) return null
+            return Uri.parse(uri).lastPathSegment?.takeIf(String::isNotBlank)
+        }
+
+        const val WIDEVINE_SCHEME = "mei-apple-widevine"
+        private const val WIDEVINE_PREFIX = "$WIDEVINE_SCHEME://track/"
+
+        /** Apple's web player serves AAC-only tracks as 256 kbps HLS. */
+        const val WIDEVINE_QUALITY = "high:256"
+
+        /** The resource URI a lossy-only track presents to the resolver; the media source uses metadata. */
+        fun widevineUriFor(trackId: String): String = WIDEVINE_PREFIX + trackId
+
+        fun widevineTrackIdOf(uri: String): String? {
+            if (!uri.startsWith(WIDEVINE_PREFIX)) return null
             return Uri.parse(uri).lastPathSegment?.takeIf(String::isNotBlank)
         }
     }

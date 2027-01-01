@@ -30,6 +30,7 @@ import com.ljyh.mei.source.apple.hiro.HiroStoreClient
 import com.ljyh.mei.source.apple.hiro.HiroStoreSession
 import com.ljyh.mei.source.apple.hiro.HiroSubPlayback
 import com.ljyh.mei.source.apple.hiro.HiroTokenState
+import com.ljyh.mei.source.apple.hiro.HiroWidevineManifest
 import com.ljyh.mei.source.apple.hiro.storeLanguage
 import com.ljyh.mei.source.apple.web.normalizeMediaUserToken
 import com.ljyh.mei.source.apple.web.tokenPresence
@@ -144,6 +145,51 @@ class HiroEngine @Inject constructor(@ApplicationContext private val context: Co
             }
             rememberAuthorizationLocked(AuthorizationKey(adamId, download), authorization)
             authorization.manifestUrl
+        }
+    }
+
+    /**
+     * Resolves the Widevine HLS playlist Apple's web player offers for an AAC-only track. Unlike
+     * [manifestUrl], the URL is not an encrypted FairPlay master: it is a Widevine `28:ctrp256`
+     * asset whose key is exchanged through [widevineLicense].
+     */
+    internal fun widevineManifest(adamId: Long): HiroWidevineManifest = guarded {
+        if (adamId <= 0L) throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Apple Music track id is invalid")
+        if (!ensureStarted()) throw SourceException(SourceErrorCode.UNAVAILABLE, "The Apple Music engine did not start")
+        operationLock.withLock {
+            val prepared = prepareClientLocked()
+            val activeTokens = ensureTokensLocked(prepared)
+            try {
+                HiroSubPlayback.webPlaybackWidevine(prepared.client, activeTokens, adamId)
+            } catch (failure: HiroError) {
+                noteEngineFailureLocked(adamId, failure)
+                throw failure
+            }
+        }
+    }
+
+    /** Exchanges a Widevine challenge for [adamId] with Apple's web playback license endpoint. */
+    internal fun widevineLicense(
+        adamId: Long,
+        licenseUrl: String,
+        keyUri: String,
+        challenge: ByteArray,
+    ): ByteArray = guarded {
+        if (adamId <= 0L || licenseUrl.isBlank() || keyUri.isBlank() || challenge.isEmpty()) {
+            throw SourceException(SourceErrorCode.INVALID_RESPONSE, "Apple Music Widevine license request is invalid")
+        }
+        if (!ensureStarted()) throw SourceException(SourceErrorCode.UNAVAILABLE, "The Apple Music engine did not start")
+        operationLock.withLock {
+            val prepared = prepareClientLocked()
+            val activeTokens = ensureTokensLocked(prepared)
+            try {
+                HiroSubPlayback.widevineLicense(
+                    prepared.client, prepared.session, activeTokens, adamId, licenseUrl, keyUri, challenge,
+                )
+            } catch (failure: HiroError) {
+                noteEngineFailureLocked(adamId, failure)
+                throw failure
+            }
         }
     }
 
@@ -524,6 +570,7 @@ class HiroEngine @Inject constructor(@ApplicationContext private val context: Co
             diagnostic == "apple_http_failed" ->
                 if (failure.networkFailure == HiroNetworkFailure.Timeout) SourceErrorCode.TIMEOUT else SourceErrorCode.NETWORK
             diagnostic == "apple_playback_authorization_rejected" ||
+                diagnostic == "apple_widevine_license_rejected" ||
                 diagnostic == "apple_download_authorization_rejected" ||
                 diagnostic == "apple_fps_failed" || diagnostic.startsWith("apple_fps_") -> when {
                 failure.networkFailure != null ->

@@ -45,8 +45,12 @@ import timber.log.Timber
 @UnstableApi
 internal class StationMediaSourceFactory(
     private val songs: MediaSource.Factory,
+    private val appleWidevine: AppleWidevinePlayback? = null,
 ) : MediaSource.Factory by songs {
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+        if (mediaItem.metadata?.appleWidevine == true && appleWidevine != null) {
+            return appleWidevine.createMediaSource(mediaItem)
+        }
         val stream = mediaItem.metadata?.stationStream ?: return songs.createMediaSource(mediaItem)
         val headers = stationMediaHeaders()
         val hls = if (stream.live) {

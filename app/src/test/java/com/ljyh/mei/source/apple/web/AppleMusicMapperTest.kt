@@ -50,6 +50,20 @@ class AppleMusicMapperTest {
         assertEquals(false, withoutLyrics?.hasLyrics)
     }
 
+    @Test fun trackCarriesAudioTraitsForThePlaybackFallback() {
+        val track = mapper.track(gson.fromJson(TRACK_LOSSY_ONLY, JsonObject::class.java))
+
+        assertEquals(listOf("lossy-stereo"), track?.audioTraits)
+    }
+
+    @Test fun libraryRowOpensThroughItsCatalogTwinAndCarriesTraits() {
+        val track = mapper.track(gson.fromJson(LIBRARY_TRACK_WITH_TWIN, JsonObject::class.java))
+
+        assertEquals("1305659453", track?.ref?.trackId)
+        assertNull(track?.playbackId)
+        assertEquals(listOf("lossy-stereo"), track?.audioTraits)
+    }
+
     @Test fun libraryKeyIsToldApartFromACatalogId() {
         assertTrue(isAppleLibraryKey("p.5Yf3e7k2Q"))
         assertTrue(isAppleLibraryKey("i.6d5B0b2b2b2b"))
@@ -123,6 +137,8 @@ class AppleMusicMapperTest {
     private companion object {
         const val TRACK = """{"id":"1440857781","type":"songs","attributes":{"name":"Song","artistName":"Artist","durationInMillis":1000,"hasLyrics":true,"artwork":{"url":"https://is1-ssl.mzstatic.com/image/thumb/Music/{w}x{h}bb.{f}"}}}"""
         const val TRACK_WITHOUT_LYRICS = """{"id":"1440857785","type":"songs","attributes":{"name":"Noise","artistName":"Artist","durationInMillis":1000,"hasLyrics":false}}"""
+        const val TRACK_LOSSY_ONLY = """{"id":"1440857786","type":"songs","attributes":{"name":"AAC Only","artistName":"Artist","durationInMillis":1000,"audioTraits":["lossy-stereo"]}}"""
+        const val LIBRARY_TRACK_WITH_TWIN = """{"id":"p.5Yf3e7k2Q","type":"library-songs","attributes":{"name":"AAC Only","artistName":"Artist","durationInMillis":1000,"audioTraits":["lossy-stereo"]},"relationships":{"catalog":{"data":[{"id":"1305659453","type":"songs"}]}}}"""
         const val ALBUM_WITHOUT_ARTWORK = """{"id":"1440857782","type":"albums","attributes":{"name":"Album"}}"""
         const val LIBRARY_ALBUM_WITH_TWIN = """{"id":"p.5Yf3e7k2Q","type":"library-albums","attributes":{"name":"Album"},"relationships":{"catalog":{"data":[{"id":"1440857782","type":"albums"}]}}}"""
         const val LIBRARY_ALBUM_WITHOUT_TWIN = """{"id":"p.5Yf3e7k2Q","type":"library-albums","attributes":{"name":"Album","playParams":{"id":"p.5Yf3e7k2Q","isLibrary":true,"kind":"album"}}}"""

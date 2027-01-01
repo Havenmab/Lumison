@@ -107,7 +107,8 @@ class DeckSoundCheckController(
 
     private fun isMusicItem(item: MediaItem): Boolean {
         val meta = item.metadata
-        if (meta?.isPodcast == true || meta?.isLiveRadio == true || meta?.stationStream != null) return false
+        if (meta?.isPodcast == true || meta?.isLiveRadio == true || meta?.stationStream != null ||
+            meta?.appleWidevine == true) return false
         return true
     }
 

@@ -560,6 +560,9 @@ class PlaybackQueueManager(
                     }
                     cached ?: createPlaceholder(item.first)
                 }
+                // History and restored rows may predate Apple's audio traits; resolve them before
+                // the media source is chosen so AAC-only tracks get the Widevine HLS source.
+                val preparedItems = hydrateAppleAudioTraits(mediaItems, sourceRouter, startIndex)
 
                 val stationSource = (queue as? ListQueue)?.stationSource
                 if (stationSource != null && (sourceRouter == null || !stationSource.current(sourceRouter.registry))) {
@@ -580,7 +583,7 @@ class PlaybackQueueManager(
 
                 // 设置列表并直接跳转 此时 shuffle 是 false，所以 status.mediaItemIndex 绝对对应 list 里的第 N 个
                 val startPosition = if (selectedItem.metadata?.isLiveRadio == true) C.TIME_UNSET else status.position.toLong()
-                player.setMediaItems(mediaItems, startIndex, startPosition)
+                player.setMediaItems(preparedItems, startIndex, startPosition)
                 station = stationSource?.takeIf { selectedItem.metadata?.stationStream == null }
                 playlistSource = queue.playlistSource
                 isAlbumPlayEvent = SoundCheckPlayContext.isAlbumPlayEvent(
@@ -876,13 +879,14 @@ class PlaybackQueueManager(
      */
     fun addToQueue(items: List<MediaItem>) {
         scope.launch(Dispatchers.Main) {
+            val prepared = hydrateAppleAudioTraits(items, sourceRouter, 0)
             val ids = _queueAutoplayEntryIds.value
             val order = player.playbackOrderIndices()
             val current = order.indexOf(player.currentMediaItemIndex)
             val boundary = if (ids.isEmpty()) order.size else order.indices.firstOrNull {
                 it > current && player.getMediaItemAt(order[it]).queueEntryId in ids
             } ?: order.size
-            insertQueueItems(items, order, boundary, order.getOrNull(boundary) ?: order.size)
+            insertQueueItems(prepared, order, boundary, order.getOrNull(boundary) ?: order.size)
         }
     }
 
@@ -891,10 +895,11 @@ class PlaybackQueueManager(
      */
     fun playNext(items: List<MediaItem>) {
         scope.launch(Dispatchers.Main) {
+            val prepared = hydrateAppleAudioTraits(items, sourceRouter, 0)
             val order = player.playbackOrderIndices()
             val position = order.indexOf(player.currentMediaItemIndex) + 1
             val index = if (order.isEmpty()) 0 else player.currentMediaItemIndex + 1
-            insertQueueItems(items, order, position, index)
+            insertQueueItems(prepared, order, position, index)
         }
     }
 
@@ -995,4 +1000,3 @@ internal fun repairQueueArtworkMetadata(existing: MediaMetadata, refreshed: Medi
     if (existing.isLocal || existing.isPodcast || existing.trackRef != refreshed.trackRef ||
         refreshed.coverUrl.isBlank() || existing.coverUrl == refreshed.coverUrl) existing
     else existing.copy(coverUrl = refreshed.coverUrl)
-
