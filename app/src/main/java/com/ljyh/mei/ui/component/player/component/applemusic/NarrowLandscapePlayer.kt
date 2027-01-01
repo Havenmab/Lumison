@@ -21,11 +21,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
@@ -111,6 +111,21 @@ internal fun NarrowLandscapePlayer(
         label = "NarrowToolbarVisibility",
     )
     val density = LocalDensity.current
+    // Keep the original progress/volume column positions and move only the transport row up to
+    // the midpoint of the two rails. Measuring the unshifted row lets us preserve the existing
+    // gap between the progress rail and the title/artist block.
+    var progressRailTop by remember { mutableStateOf<Float?>(null) }
+    var transportCenterY by remember { mutableStateOf<Float?>(null) }
+    var volumeCenterY by remember { mutableStateOf<Float?>(null) }
+    val transportShiftPx = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(progressRailTop, transportCenterY, volumeCenterY, density) {
+        val railTop = progressRailTop ?: return@LaunchedEffect
+        val transport = transportCenterY ?: return@LaunchedEffect
+        val volume = volumeCenterY ?: return@LaunchedEffect
+        // AppleMusicProgressSlider's rail is the first 20dp box of its section, centred 10dp below its top.
+        val railCenter = railTop + with(density) { 10.dp.toPx() }
+        transportShiftPx.floatValue = (railCenter + volume) / 2f - transport
+    }
     val titleHeight = with(density) { maxOf(42.sp.toDp(), 34.dp) }
     val detailHorizontalInset = AppleMusicDimensions.albumMarqueeEdgeWidth
     var toolbarHeightPx by remember { mutableIntStateOf(0) }
@@ -206,25 +221,45 @@ internal fun NarrowLandscapePlayer(
             Box(Modifier.fillMaxWidth().height(bodyHeight)
                 .offset { IntOffset(0, (topPx + with(density) { 32.dp.toPx() + titleHeight.toPx() + 16.dp.toPx() }).roundToInt()) }
                 .narrowPlayerLayer(opacity = { 1f - detailProgress() }, enabled = active && !showDetail)) {
-                LandscapeControlStack(
-                    modifier = Modifier.align(Alignment.Center).offset(y = (-12).dp).fillMaxWidth(),
+                Column(
+                    Modifier.align(Alignment.Center).offset(y = (-12).dp).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    PlayerProgressSection(
-                        position = { state.sliderPosition.toLong() }, duration = { state.duration },
-                        isPlaying = playing, playerConnection = state.playerConnection,
-                        horizontalPadding = LandscapeProgressInset,
-                        onQualityMenuVisibilityChanged = { state.qualityMenuVisible = it },
-                        onSeekPreviewChanged = { state.seekPreviewMs = it },
-                    )
-                    PlayerControls(
-                        playerConnection = state.playerConnection, canSkipPrevious = state.canSkipPrevious.value,
-                        canSkipNext = state.canSkipNext.value, isPlaying = playing, playbackState = playbackState,
-                        showSideSpacers = false, evenSpacing = true,
-                    )
-                    SystemVolumeSlider(
-                        modifier = Modifier.playerAdditiveBlend(),
-                        horizontalPadding = LandscapeProgressInset,
-                    )
+                    Box(
+                        Modifier.fillMaxWidth().onGloballyPositioned {
+                            progressRailTop = it.positionInRoot().y
+                        }
+                    ) {
+                        PlayerProgressSection(
+                            position = { state.sliderPosition.toLong() }, duration = { state.duration },
+                            isPlaying = playing, playerConnection = state.playerConnection,
+                            horizontalPadding = LandscapeProgressInset,
+                            onQualityMenuVisibilityChanged = { state.qualityMenuVisible = it },
+                            onSeekPreviewChanged = { state.seekPreviewMs = it },
+                        )
+                    }
+                    Box(
+                        Modifier.fillMaxWidth().onGloballyPositioned {
+                            transportCenterY = it.positionInRoot().y + it.size.height / 2f
+                        }
+                    ) {
+                        PlayerControls(
+                            playerConnection = state.playerConnection, canSkipPrevious = state.canSkipPrevious.value,
+                            canSkipNext = state.canSkipNext.value, isPlaying = playing, playbackState = playbackState,
+                            showSideSpacers = false, evenSpacing = true,
+                            modifier = Modifier.offset { IntOffset(0, transportShiftPx.floatValue.roundToInt()) },
+                        )
+                    }
+                    Box(
+                        Modifier.fillMaxWidth().onGloballyPositioned {
+                            volumeCenterY = it.positionInRoot().y + it.size.height / 2f
+                        }
+                    ) {
+                        SystemVolumeSlider(
+                            modifier = Modifier.playerAdditiveBlend(),
+                            horizontalPadding = LandscapeProgressInset,
+                        )
+                    }
                 }
             }
 
@@ -334,39 +369,6 @@ internal fun NarrowLandscapePlayer(
                     onAudioOutputClick = overlay::showAudioOutput,
                 )
             }
-        }
-    }
-}
-
-/**
- * Stacks the progress section, transport controls and volume row, but centres the transport row
- * between the progress rail and the volume rail. Centring between the whole progress section and
- * the volume row would leave the buttons low because the time labels sit below the progress rail.
- */
-@Composable
-private fun LandscapeControlStack(
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
-) {
-    Layout(modifier = modifier, content = content) { measurables, constraints ->
-        val progress = measurables[0].measure(constraints)
-        val controls = measurables[1].measure(constraints)
-        val volume = measurables[2].measure(constraints)
-        val gap = 16.dp.roundToPx()
-        val volumeTop = progress.height + gap + controls.height + gap
-        val totalHeight = volumeTop + volume.height
-        // AppleMusicProgressSlider's rail is the first 20dp box, centred 10dp from the top.
-        val progressCenter = 10.dp.roundToPx().toFloat()
-        // SystemVolumeSlider's track is centred in its 40dp row.
-        val volumeCenter = volumeTop + volume.height / 2f
-        val middle = (progressCenter + volumeCenter) / 2f
-        val controlsTop = (middle - controls.height / 2f).roundToInt()
-            .coerceAtLeast(progress.height + 2.dp.roundToPx())
-            .coerceAtMost(volumeTop - controls.height)
-        layout(constraints.maxWidth, totalHeight) {
-            progress.place(0, 0)
-            controls.place(0, controlsTop)
-            volume.place(0, volumeTop)
         }
     }
 }
