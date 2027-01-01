@@ -68,6 +68,9 @@ class HiroAppleMusicSession @Inject constructor(
     private val singleFlight = Mutex()
     private val mutableSession = MutableStateFlow<AppleMusicSessionState>(AppleMusicSessionState.SignedOut)
     private val mutableSignIn = MutableStateFlow<NativeSignInState>(NativeSignInState.Idle)
+    private val restored = CompletableDeferred<Unit>()
+
+    @Volatile private var restoring = true
 
     /** The in-flight exchange, held so [submitCode] can answer its prompt. */
     private var activeAttempt: LoginAttempt? = null
@@ -78,6 +81,11 @@ class HiroAppleMusicSession @Inject constructor(
     override val state: StateFlow<AppleMusicSessionState> = mutableSession.asStateFlow()
 
     override val current: AppleMusicSessionState get() = mutableSession.value
+
+    /** The persisted account is read off the main thread; consumers wait for it instead of guessing signed out. */
+    override val isRestoring: Boolean get() = restoring
+
+    override suspend fun awaitRestored() { restored.await() }
 
     /** What the account screen renders: idle, signing in, waiting for a code, done or failed. */
     val signInState: StateFlow<NativeSignInState> = mutableSignIn.asStateFlow()
@@ -92,6 +100,9 @@ class HiroAppleMusicSession @Inject constructor(
                 throw cancelled
             } catch (failed: Exception) {
                 Timber.tag(TAG).d("Apple Music session restore failed (%s)", failureLabel(failed))
+            } finally {
+                restoring = false
+                restored.complete(Unit)
             }
         }
     }

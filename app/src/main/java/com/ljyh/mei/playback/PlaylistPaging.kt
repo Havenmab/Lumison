@@ -25,10 +25,19 @@ internal fun playlistTerms(query: String) = query.trim().split(Regex("\\s+")).fi
 /** Session restoration can finish after Media3 has already restored the queue. */
 internal suspend fun ProviderRegistry.playlistOwner(id: String, revision: String?): MusicProvider? {
     awaitInitialized()
-    provider(id)?.let { return it }
+    val candidate = providers.value.firstOrNull { it.id == id } ?: return null
+    if (candidate.status == SourceStatus.READY) {
+        // A restoring session reports READY so the queue's playback resolves, but its revision is
+        // unknown until the restore settles. Read the revision first; Apple's flow waits for that.
+        if (candidate is AccountRevisionCapability) {
+            val current = candidate.accountRevision.first()
+            if (provider(id) !== candidate) return null
+            if (revision != null && current != revision) return null
+        }
+        return candidate
+    }
     if (revision == null) return null
-    val restoring = providers.value.firstOrNull { it.id == id && it.status == SourceStatus.NEEDS_CONFIGURATION }
-        as? AccountRevisionCapability ?: return null
+    val restoring = candidate as? AccountRevisionCapability ?: return null
     val restored = restoring.accountRevision.first { it != null }
     return provider(id)?.takeIf { it === restoring && restored == revision }
 }

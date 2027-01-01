@@ -101,6 +101,16 @@ jobs:
             --tests 'com.ljyh.mei.playback.SpatialDapCompensationTest' \
             --no-daemon --max-workers=1
 
+      # Cold-start session restore and live-radio endpoint regressions. The test sources are already
+      # compiled by the run above; this invocation only executes the Apple Music and queue tests.
+      - name: Run Apple Music session and live radio unit tests
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            --tests 'com.ljyh.mei.source.apple.AppleMusicProviderTest' \
+            --tests 'com.ljyh.mei.source.apple.web.AppleMusicStationsTest' \
+            --tests 'com.ljyh.mei.playback.PlaylistPagingTest' \
+            --no-daemon --max-workers=1
+
       # The artifact store has a small account-wide quota and this APK is ~100 MB, so a failing upload
       # must not fail the build: the APK is also published to the rolling prerelease below.
       - name: Upload debug APK

@@ -61,6 +61,8 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -94,9 +96,14 @@ class AppleMusicProvider @Inject constructor(private val backend: AppleMusicBack
 
     /** The registry resolves by status, so a signed-out source must advertise a configuration gap. */
     override val status: SourceStatus
-        get() = when (backend.session.current) {
-            is AppleMusicSessionState.SignedIn -> SourceStatus.READY
-            is AppleMusicSessionState.SignedOut -> SourceStatus.NEEDS_CONFIGURATION
+        get() = when {
+            // A cold start restores the persisted session asynchronously. Reporting NEEDS_CONFIGURATION
+            // during that window makes the home feed and the restored playback queue treat the account
+            // as signed out before the first request is even made. Entry points await the restore, so
+            // the source is effectively ready while it settles.
+            backend.session.isRestoring -> SourceStatus.READY
+            backend.session.current is AppleMusicSessionState.SignedIn -> SourceStatus.READY
+            else -> SourceStatus.NEEDS_CONFIGURATION
         }
 
     override val searchTypes: Set<ContentType> = setOf(
@@ -112,8 +119,14 @@ class AppleMusicProvider @Inject constructor(private val backend: AppleMusicBack
     /** No verified saved-state read yet, so claiming one would make the UI guess. */
     override val canReadCollections = false
 
-    override val accountRevision: Flow<String?> = backend.session.state.map { state ->
-        (state as? AppleMusicSessionState.SignedIn)?.revision
+    override val accountRevision: Flow<String?> = flow {
+        // The first value is published only after a cold-start restore settles. Publishing a null
+        // revision while restoring and the real revision right after would look like an account
+        // replacement to the player and invalidate work (or even pause a live station) mid-start.
+        backend.session.awaitRestored()
+        emitAll(backend.session.state.map { state ->
+            (state as? AppleMusicSessionState.SignedIn)?.revision
+        })
     }
 
     private val sessionLock = Any()
@@ -329,7 +342,9 @@ class AppleMusicProvider @Inject constructor(private val backend: AppleMusicBack
         }
     }
 
-    private fun requireSignedIn() {
+    private suspend fun requireSignedIn() {
+        backend.session.awaitRestored()
+        syncSession()
         if (backend.session.current !is AppleMusicSessionState.SignedIn) {
             throw SourceException(SourceErrorCode.AUTH_REQUIRED, "Apple Music session is not signed in")
         }

@@ -15,6 +15,15 @@ interface AppleMusicSession {
     /** `MusicProvider.status` is read synchronously, so a collector must not be required. */
     val current: AppleMusicSessionState
 
+    /**
+     * True until the one cold-start restore attempt has settled. A session that cannot be restored
+     * locally (signed out, or no restore in progress) stays false and its [current] value is final.
+     */
+    val isRestoring: Boolean get() = false
+
+    /** Suspends until the initial restore attempt has settled; no-op for sessions without one. */
+    suspend fun awaitRestored() {}
+
     suspend fun signIn(host: ComponentActivity)
 
     suspend fun signOut()

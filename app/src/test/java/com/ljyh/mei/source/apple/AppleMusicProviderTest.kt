@@ -1,10 +1,12 @@
 package com.ljyh.mei.source.apple
 
+import androidx.activity.ComponentActivity
 import com.ljyh.mei.source.api.AlbumRef
 import com.ljyh.mei.source.api.ArtistRef
 import com.ljyh.mei.source.api.AudioResource
 import com.ljyh.mei.source.api.CachePolicy
 import com.ljyh.mei.source.api.ContentType
+import com.ljyh.mei.source.api.FeedKind
 import com.ljyh.mei.source.api.PageRequest
 import com.ljyh.mei.source.api.PlaylistRef
 import com.ljyh.mei.source.api.ProviderIds
@@ -20,6 +22,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,6 +46,58 @@ class AppleMusicProviderTest {
         assertEquals(SourceStatus.NEEDS_CONFIGURATION, provider.status)
         assertNull(provider.accountRevision.first())
         assertCodeOf(SourceErrorCode.AUTH_REQUIRED) { provider.search("harbor", ContentType.TRACK, page) }
+    }
+
+    @Test fun coldStartTreatsARestoringSessionAsReadyAndWaitsForIt() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val mutable = MutableStateFlow<AppleMusicSessionState>(AppleMusicSessionState.SignedOut)
+        val restoringSession = object : AppleMusicSession {
+            override val state: StateFlow<AppleMusicSessionState> = mutable
+            override val current: AppleMusicSessionState get() = mutable.value
+            override val isRestoring: Boolean get() = !gate.isCompleted
+            override suspend fun awaitRestored() { gate.await() }
+            override suspend fun signIn(host: ComponentActivity) {}
+            override suspend fun signOut() {}
+        }
+        val backend = object : AppleMusicBackend by FakeAppleMusicBackend() {
+            override val session: AppleMusicSession = restoringSession
+        }
+        val provider = AppleMusicProvider(backend)
+        assertEquals(SourceStatus.READY, provider.status)
+
+        val revision = async(start = CoroutineStart.UNDISPATCHED) { provider.accountRevision.first() }
+        val load = async(start = CoroutineStart.UNDISPATCHED) { provider.getFeed(FeedKind.HOME, null, page) }
+        assertFalse(revision.isCompleted)
+        assertFalse(load.isCompleted)
+
+        mutable.value = AppleMusicSessionState.SignedIn("restored")
+        gate.complete(Unit)
+        assertEquals("restored", revision.await())
+        assertTrue(load.await().sections.isNotEmpty())
+        assertEquals(SourceStatus.READY, provider.status)
+    }
+
+    @Test fun coldStartWaitsForRestoreBeforeReportingSignedOut() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val restoringSession = object : AppleMusicSession {
+            override val state: StateFlow<AppleMusicSessionState> = MutableStateFlow(AppleMusicSessionState.SignedOut)
+            override val current: AppleMusicSessionState get() = AppleMusicSessionState.SignedOut
+            override val isRestoring: Boolean get() = !gate.isCompleted
+            override suspend fun awaitRestored() { gate.await() }
+            override suspend fun signIn(host: ComponentActivity) {}
+            override suspend fun signOut() {}
+        }
+        val backend = object : AppleMusicBackend by FakeAppleMusicBackend() {
+            override val session: AppleMusicSession = restoringSession
+        }
+        val provider = AppleMusicProvider(backend)
+        assertEquals(SourceStatus.READY, provider.status)
+        val search = async(start = CoroutineStart.UNDISPATCHED) { provider.search("harbor", ContentType.TRACK, page) }
+        assertFalse(search.isCompleted)
+
+        gate.complete(Unit)
+        assertCodeOf(SourceErrorCode.AUTH_REQUIRED) { search.await() }
+        assertEquals(SourceStatus.NEEDS_CONFIGURATION, provider.status)
     }
 
     @Test fun signedInCatalogIsDelegatedToTheSeamWithAppleReferences() = runTest {

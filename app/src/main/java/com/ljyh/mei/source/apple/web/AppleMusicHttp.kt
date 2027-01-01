@@ -172,9 +172,7 @@ class AppleMusicHttp @Inject constructor(
     }
 
     override suspend fun stationAssets(params: Map<String, String>, revision: String): JsonObject {
-        val url = "https://api.music.apple.com/v1/play/assets".toHttpUrl().newBuilder()
-        params.forEach { (key, value) -> url.addQueryParameter(key, value) }
-        return stationRequest(url.build(), null, revision)
+        return stationRequest(stationAssetsUrl(params), null, revision)
     }
 
     override suspend fun stationLicense(server: String, body: JsonObject, revision: String): JsonObject {
@@ -201,8 +199,8 @@ class AppleMusicHttp @Inject constructor(
         val raw = if (first.code == HTTP_UNAUTHORIZED) request(developerToken.refresh()) else first
         // Asset URLs can contain signed parameters. Log only the operation and HTTP status.
         val operation = if (body == null) "assets" else "license"
-        Timber.tag("Station").i("%s HTTP %d in %dms", operation, raw.code,
-            (System.nanoTime() - started) / NANOS_PER_MILLI)
+        Timber.tag("Station").i("%s HTTP %d in %dms host=%s", operation, raw.code,
+            (System.nanoTime() - started) / NANOS_PER_MILLI, url.host)
         if (raw.code == HTTP_FORBIDDEN) throw SourceException(SourceErrorCode.PERMISSION_DENIED)
         return interpretResponse(method, raw)
     }
@@ -427,6 +425,13 @@ internal fun stationLicenseUrl(server: String): HttpUrl? {
         url.host.endsWith(".apple.com") -> WEB_LICENSE_URL
         else -> null
     }
+}
+
+/** `/v1/play/assets` is an amp-api endpoint; `api.music.apple.com` rejects the account token (401). */
+internal fun stationAssetsUrl(params: Map<String, String>): HttpUrl {
+    val url = "$APPLE_API_ORIGIN/v1/play/assets".toHttpUrl().newBuilder()
+    params.forEach { (key, value) -> url.addQueryParameter(key, value) }
+    return url.build()
 }
 
 internal fun Request.withStationHeaders(user: String): Request = newBuilder()

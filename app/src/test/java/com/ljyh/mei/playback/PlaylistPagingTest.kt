@@ -20,7 +20,11 @@ import com.ljyh.mei.source.api.SourceException
 import com.ljyh.mei.source.api.SourcePage
 import com.ljyh.mei.source.api.Track
 import com.ljyh.mei.source.api.TrackRef
+import kotlinx.coroutines.CompletableDeferred
 import kotlin.random.Random
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -48,6 +52,27 @@ class PlaylistPagingTest {
             source.accountRevision.value = account
             assertEquals(source.takeIf { account == "old" }, owner.await())
         }
+    }
+
+    @Test fun readyRestoringProviderStillWaitsForItsRevisionFlow() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val revision = MutableStateFlow<String?>(null)
+        val source = object : MusicProvider, AccountRevisionCapability {
+            override val id = ProviderIds.APPLE_MUSIC
+            override val displayName = "Fixture"
+            override val capabilities = setOf(SourceCapability.PLAYLIST)
+            override val status = SourceStatus.READY
+            override val accountRevision: Flow<String?> = flow {
+                gate.await()
+                emitAll(revision)
+            }
+        }
+        val registry = ProviderRegistry(listOf(source))
+        val owner = async(start = CoroutineStart.UNDISPATCHED) { registry.playlistOwner(source.id, "old") }
+        assertFalse(owner.isCompleted)
+        revision.value = "old"
+        gate.complete(Unit)
+        assertEquals(source, owner.await())
     }
 
     @Test fun networkRecoveryRetriesTheSamePageAndStopsOnQueueChange() = runTest {

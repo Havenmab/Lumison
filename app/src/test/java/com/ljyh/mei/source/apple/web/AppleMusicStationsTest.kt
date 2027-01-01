@@ -64,6 +64,15 @@ class AppleMusicStationsTest {
             .forEach { assertNull(stationMediaUrl(it)) }
     }
 
+    @Test fun liveAssetsAreRequestedFromTheAmpApiHost() {
+        val url = stationAssetsUrl(mapOf("id" to "ra.1", "kind" to "radioStation",
+            "format" to "stream", "keyFormat" to "web"))
+        assertEquals("amp-api.music.apple.com", url.host)
+        assertEquals("/v1/play/assets", url.encodedPath)
+        assertEquals("radioStation", url.queryParameter("kind"))
+        assertEquals("web", url.queryParameter("keyFormat"))
+    }
+
     @Test fun stationLicenseDestinationsStayOnTrustedHosts() {
         for (host in listOf("linear.tv.apple.com", "play-edge.itunes.apple.com", "play.itunes.apple.com",
             "play.music.apple.com", "api.music.apple.com")) {
