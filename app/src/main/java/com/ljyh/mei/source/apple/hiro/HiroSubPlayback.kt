@@ -147,7 +147,7 @@ internal object HiroSubPlayback {
         }
     }
 
-    fun acquireCkc(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, authorization: HiroAuthorization, spc: ByteArray, keyUri: String, adamId: Long): ByteArray =
+    fun acquireCkc(client: HiroStoreClient, session: HiroStoreSession, tokens: HiroTokenState, authorization: HiroAuthorization, spc: ByteArray, keyUri: String, adamId: Long, offline: Boolean = false): ByteArray =
         protocol("apple_fps_failed") {
             if (adamId != authorization.adamId && adamId != 0L || spc.isEmpty() || spc.size > 1_048_576 || !keyUri.startsWith("skd://") || keyUri.length > 16_384 || tokens.musicUserToken.isEmpty()) {
                 Timber.tag(TAG).w("FPS precheck failed: adam=$adamId authAdam=${authorization.adamId} spc=${spc.size} " +
@@ -157,11 +157,16 @@ internal object HiroSubPlayback {
             renew(client, session, authorization)
             if (adamId == authorization.adamId) authorization.inlineCkc?.let { return@protocol it.copyOf() }
             // This is Hiro's store FPS request, not the main-process Widevine/catalog transport.
-            val body = JSONObject().put("guid", session.guid).put("offline", "true").put("adamId", adamId.toString())
-                .put("spc", HiroCrypto.b64(spc)).put("keyUri", keyUri).toString().toByteArray(Charsets.UTF_8)
+            // Online playback keys omit `offline`; sending `"offline":"true"` asks for an offline
+            // lease and Apple answers status -1004 when the account has no free offline slot (which
+            // is all streaming needs and why Hiro's CLI download default fails here).
+            val payload = JSONObject().put("guid", session.guid)
+            if (offline) payload.put("offline", "true")
+            payload.put("adamId", adamId.toString()).put("spc", HiroCrypto.b64(spc)).put("keyUri", keyUri)
+            val body = payload.toString().toByteArray(Charsets.UTF_8)
             Timber.tag(TAG).d("FPS request adam=$adamId key=${keyUri.substringAfterLast('/')} spc=${spc.size}B " +
                 "guidLen=${session.guid.length} dsidLen=${session.dsid.length} pwdLen=${session.passwordToken.length} " +
-                "sap=${client.sap != null} region=${session.storefront}")
+                "sap=${client.sap != null} region=${session.storefront} offline=$offline")
             val response = try {
                 client.request(session, FPS, body, "POST", mapOf("Content-Type" to "application/json"))
             } catch (failure: HiroError) {
