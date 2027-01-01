@@ -29,6 +29,14 @@ class PortraitArtworkTest {
         assertEquals(1f, portraitCardAlpha(1.1f), 0f)
     }
 
+    @Test fun aReadyPortraitRemovesTheCardImmediatelyInsteadOfOverlappingIt() {
+        assertEquals(0f, portraitCardBase(true, true, 0f), 0f)
+        assertEquals(0.5f, portraitCardBase(true, true, 0.5f), 0f)
+        assertEquals(1f, portraitCardBase(true, false, 0f), 0f)
+        assertEquals(1f, portraitCardBase(false, true, 0f), 0f)
+        assertEquals(1f, portraitCardBase(true, true, 1f), 0f)
+    }
+
     @Test fun portraitKeepsItsAspectAndTracksTheMovingCardInBothDirections() {
         val viewport = Size(400f, 880f)
         val album = Rect(26f, 108f, 374f, 456f)

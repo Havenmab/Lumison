@@ -455,11 +455,11 @@ internal fun AppleMusicPlayer(
         val artworkOpacity = {
             val p = lyricAnimFraction.value
             val base = portraitCardAlpha(p)
-            val reveal = if (portraitReady) portraitReveal.value else 0f
-            // Keep the card while the tall frame loads, then cross-fade it into the wallpaper. Once
-            // the incoming tall clip is ready its reveal starts at 1, so a keyed AutoMix handoff
-            // never shows the card again; if it is still loading the card stays as the fallback.
-            val cardBase = if (!wallpaperShown) 1f else base + (1f - base) * (1f - reveal)
+            // Keep the card while the tall frame loads. As soon as the tall portrait is ready, hide
+            // the card instead of cross-fading it with the wallpaper: drawing both at once made the
+            // square still and the full-bleed moving cover overlap on quick opens and rotation. The
+            // fluid backdrop already covers the page while the wallpaper fades in over it.
+            val cardBase = portraitCardBase(wallpaperShown, portraitReady, base)
             val cardAlpha = when {
                 hasIncomingTallLayer -> if (headerInteractive) cardBase
                     else cardBase * (1f - incomingOverlayAlpha())

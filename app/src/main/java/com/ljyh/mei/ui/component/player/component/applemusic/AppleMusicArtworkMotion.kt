@@ -155,6 +155,21 @@ internal fun appleMusicQueueArtworkTarget(
 internal fun portraitCardAlpha(progress: Float): Float =
     (2f * progress - 1f).coerceIn(0f, 1f)
 
+/**
+ * The square card's opacity while the portrait wallpaper loads. Once the tall portrait is ready
+ * the card is removed immediately, so the still card and the moving wallpaper never draw together;
+ * the full-bleed layer fades in over the fluid backdrop on its own.
+ */
+internal fun portraitCardBase(
+    wallpaperShown: Boolean,
+    portraitReady: Boolean,
+    base: Float,
+): Float = when {
+    !wallpaperShown -> 1f
+    portraitReady -> base
+    else -> 1f
+}
+
 /** Follow the moving square's top edge while keeping the whole composition in proportion. */
 internal fun portraitArtworkBounds(viewport: Size, square: Rect, progress: Float): Rect {
     val p = progress.coerceIn(0f, 1f)
