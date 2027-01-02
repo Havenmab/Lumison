@@ -13,24 +13,25 @@ Lumison 是基于 [MeiloX](https://github.com/MeiloX/MeiloX) 改造的第三方 
 
 - **登录**：支持在 App 内登录 Apple 账户。
 - **浏览与搜索**：首页推荐、新发现、广播、资料库（播放列表 / 艺人 / 专辑 / 歌曲 / 最近播放）、目录与资料库搜索。
-- **详情页与管理**：专辑页、艺人页（含全部作品与动态头图）、将歌曲设为喜爱；支持动态封面与动态头图。
+- **详情页与管理**：专辑页、艺人页、将歌曲设为喜爱；支持动态封面与艺人页动态头图。
 - **歌词**：优先使用 Apple Music 官方 TTML 歌词（逐字、翻译、注音），没有官方歌词时回退到 [amll-ttml-db](https://github.com/amll-dev/amll-ttml-db)。
 
 ### 播放与音质
 
 - **在线音质**：高效 AAC、高质量 AAC 256 kbps、ALAC 无损（最高 24 bit / 48 kHz）、高解析度无损（最高 24 bit / 192 kHz）与 Dolby Atmos（E-AC-3 JOC）。
 - **空间音频**：通过「空间音频」开关请求 Dolby Atmos。
+- **广播电台**：支持为用户提供个性化推荐的广播电台，以及实时直播的 Apple 官方在线广播电台，完整 DRM 解密路径。
 - **均衡器**：10 段均衡器。
 - **音量平衡**：自动平衡不同歌曲的响度。
 
 ### 歌曲过渡
 
 - **模式**：自动过渡（AutoMix）与交叉淡入淡出。
-- **效果**：增益、滤波、延迟、混响、Repeater 等 DSP，以及 Dolby Atmos 空间化路径上的过渡调度。
+- **效果**：和 iOS 同款的增益、滤波、延迟、混响、Repeater 等 DSP，并支持 Dolby Atmos 空间化路径上的过渡调度。
 
 ### 唱歌
 
-- 内置 [StarryStream](https://github.com/MeteorProject/StarryStream) 流式人声分离引擎（混合 INT8，LiteRT）。
+- 内置 [StarryStream](https://github.com/MeteorProject/StarryStream) 流式人声分离引擎。
 - 播放器内的唱歌按钮和滑块可开关唱歌功能，或调节人声消除强度。
 - 支持 44.1 / 48 / 96 / 192 kHz 重采样；支持 Dolby Atmos 的人声消除。
 
@@ -62,7 +63,7 @@ git clone https://github.com/NEORUAA/Glasmio.git ../Glasmio
 (cd ../Glasmio && git checkout 7dcec5a4e0170f0fd78aa5aa8fc0155b735a5c7d)
 # 也可复制到其他位置并用 -Pglasmio.sourceDir=/绝对路径/Glasmio 指定
 
-# 2) 构建 ALAC / E-AC-3 解码 JNI 库（MIT Rust crates）
+# 2) 构建 ALAC / E-AC-3 解码 JNI 库
 rustup target add aarch64-linux-android
 scripts/build-codecs-native.sh
 
@@ -101,10 +102,10 @@ app/                     Android 应用模块
     ui/                    Compose 界面
     widget/                桌面小组件
     mcp/                   本地 MCP 服务
-  src/main/java/app/cadence/backend/   保留的 Cadence MIT 流式/容器工具与解码包装
+  src/main/java/app/cadence/backend/   Cadence 流式/容器工具与解码包装
   src/main/java/com/ljyh/mei/source/apple/hiro/  Hiro/Kotone 协议 Kotlin 移植
   src/main/cpp/            StarryStream DSP / 多声道掩码、kissfft 与 native 音频输出
-native/                  ALAC / E-AC-3 解码 Rust 源码与 JNI 包装（MIT）
+native/                  ALAC / E-AC-3 解码 Rust 源码与 JNI 包装
 automix/                 自动过渡决策、规划与调度模块
 lyrics/                  LyricKt 歌词模块
 docs/                    接入记录、实测报告与排障文档
@@ -121,9 +122,9 @@ Lumison 的诞生离不开以下开源项目与贡献者（排名不分先后）
 - [Glasmio](https://github.com/NEORUAA/Glasmio)：液态玻璃材质、组件与动效框架；
 - [LyricKt](https://github.com/Zennmn/LyricKt)：歌词渲染与歌词模型；
 - [amll-ttml-db](https://github.com/amll-dev/amll-ttml-db)：高质量逐字歌词数据；
-- [Hiro](https://github.com/SyngUp/Hiro) / [Kotone](https://github.com/SyngUp/Kotone)：Apple Music 登录、设备供应、FairPlay 密钥交换与 fMP4 解密协议（经 Fantastic-Android 的 Kotlin/JCA 移植引入）；
-- [Cadence](https://github.com/dstdoll/cadence)：保留的流式缓存/容器工具与 ALAC/E-AC-3 解码器（MIT）；
-- [And-Mix](https://github.com/yuanxiaona09/And-Mix)：自动过渡的决策表、过渡样式与 DSP 参考实现；
+- [Hiro](https://github.com/SyngUp/Hiro) / [Kotone](https://github.com/SyngUp/Kotone)：Apple Music 登录、设备供应、FairPlay 密钥交换与 fMP4 解密协议；
+- [Cadence](https://github.com/dstdoll/cadence)：流式缓存/容器工具与 ALAC/E-AC-3 解码器；
+- [And-Mix](https://github.com/yuanxiaona09/And-Mix)：自动过渡的决策表、过渡样式与 DSP 移植参考；
 - [StarryStream](https://github.com/MeteorProject/StarryStream)：内置唱歌人声分离模型与流式 STFT/iSTFT 参考实现（Powered by StarryStream by Mrs4s）；
 - [kissfft](https://github.com/mborgerding/kissfft)：唱歌模型所使用的快速傅里叶变换实现；
 - [Lyricon](https://github.com/tomakino/lyricon)：系统歌词桥接与歌词模型；
@@ -134,6 +135,6 @@ Lumison 的诞生离不开以下开源项目与贡献者（排名不分先后）
 
 - 本项目以 **AGPL-3.0-only** 发布，见 [LICENSE](LICENSE)。基于 [MeiloX](https://github.com/MeiloX/MeiloX) 的衍生代码同时按 GPL-3.0 提供，见 [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt)。分发 APK 时须按 AGPL 提供完整对应源码，包括 `lyrics/` 的源码与改动说明。
 - 第三方组件、字体与素材的版权和许可声明见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
-- **解密与 Apple 条款**：当前实现不再分发 Apple FairPlay / StoreServices 预编译库；登录/密钥/解密由 `source/apple/hiro/` 的纯 Kotlin Hiro 协议移植完成，ALAC/E-AC-3 解码由仓库内 MIT Rust 解码器构建。绕过 FairPlay 与使用 Apple 私有接口仍可能受 Apple 服务条款及反规避规定约束，使用或分发前请自行评估。
+- **解密与 Apple 条款**：绕过 FairPlay 与使用 Apple 私有接口可能受到 Apple 服务条款及反规避规定的约束，使用或分发前请自行评估。
 - **Apple 字体与素材**：SF Pro 字体、Apple Music Sing 图标等 Apple 资产仅供个人研究、学习之用，公开分发前请自行复核 Apple 的许可条款。
 - 本项目与 Apple 无关联，不是 Apple 官方客户端，仅供学习、研究与个人使用；请自行确保使用行为符合 Apple 服务条款与当地法律。
