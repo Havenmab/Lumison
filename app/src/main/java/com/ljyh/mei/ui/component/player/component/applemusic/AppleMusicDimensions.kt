@@ -16,6 +16,8 @@ internal object AppleMusicDimensions {
     val lyricBottomFade = 0.dp
     val headerTopInset = 42.dp
     val controlsGap = 24.dp
+    /** Gap between the lyric tools row (translate/sing) and the progress rail's section. */
+    val lyricToolsGap = 26.dp
     val minimumControlsGap = 8.dp
     val artworkHandleGap = 16.dp
     val handleHeight = 4.dp

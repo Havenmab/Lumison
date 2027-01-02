@@ -828,6 +828,10 @@
   <string name="player_quality_change_in_settings">設定で音質を変更</string>
   <string name="player_quality_spatial">空間オーディオ</string>
   <string name="player_quality_lossless_spec">%1$s · %2$d ビット/%3$s kHz</string>
+  <string name="player_quality_alert_detail">%1$d ビット/%2$s kHz ALAC</string>
+  <string name="player_quality_alert_hires_available">ハイレゾロスレスが利用できます。</string>
+  <string name="player_quality_alert_settings">音質設定</string>
+  <string name="player_quality_alert_ok">OK</string>
   <string name="track_quality_hires">ハイレゾロスレス</string>
   <string name="track_quality_dolby">Dolby Atmos</string>
   <string name="track_quality_loading">利用できる音質を確認中…</string>

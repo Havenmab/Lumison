@@ -13,20 +13,16 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -39,21 +35,21 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.drawOutline
-import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
@@ -72,7 +68,7 @@ import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.kyant.capsule.ContinuousCapsule
+import com.kyant.shapes.Capsule
 import com.ljyh.mei.R
 import com.ljyh.mei.constants.LyricRomanizationEnabledKey
 import com.ljyh.mei.constants.LyricTranslationEnabledKey
@@ -80,9 +76,19 @@ import com.ljyh.mei.playback.PlayerConnection
 import com.ljyh.mei.sing.KaraokeSettings
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.utils.rememberPreference
+import io.github.neoruaa.glasmio.core.LocalGlassColors
+import io.github.neoruaa.glasmio.core.glasmioSafeDrawing
+import io.github.neoruaa.glasmio.glass.GlassEmphasis
+import io.github.neoruaa.glasmio.glass.GlassSurface
+import io.github.neoruaa.glasmio.glass.LocalGlassBackdrop
+import io.github.neoruaa.glasmio.glass.NavigationGlassMaterial
+import io.github.neoruaa.glasmio.glass.glasmioMenuAnchor
+import io.github.neoruaa.glasmio.glass.rememberGlasmioMenuAnchorState
+import io.github.neoruaa.glasmio.glass.render.Backdrop
 import io.github.neoruaa.glasmio.icons.SfIcon
-import io.github.neoruaa.glasmio.ui.GlasmioMenu
-import io.github.neoruaa.glasmio.ui.GlasmioMenuItem
+import io.github.neoruaa.glasmio.ui.GlasmioCascadingMenu
+import io.github.neoruaa.glasmio.ui.GlasmioCascadingMenuItem
+import io.github.neoruaa.glasmio.ui.GlasmioIconButton
 import io.github.zennmn.lyrickt.LyricSong
 import io.github.zennmn.lyrickt.LyricVoice
 import kotlin.math.abs
@@ -95,16 +101,19 @@ private val KARAOKE_SLIDER_HEIGHT = LYRIC_TOOL_BUTTON_SIZE * 2.5f
 private val KARAOKE_DRAG_HEIGHT = KARAOKE_SLIDER_HEIGHT * KARAOKE_PRESS_SCALE
 private val ANNOTATION_ICON_SIZE = 28.dp
 private val AnnotationMenuGap = 8.dp
+// Two rows (44dp each) plus the menu's 20dp vertical content padding.
+private val AnnotationMenuEstimatedHeight = 108.dp
+private val LyricMenuIconSize = 20.dp
+// The active tool shows a dark glyph on the white prominent glass; this approximates the
+// cutout glyph of the reference while still rendering a real glyph over the glass material.
+private const val ACTIVE_TOOL_ICON_ALPHA = 0.72f
+private const val INACTIVE_TOOL_GLYPH_ALPHA = 0.55f
+// One step lighter than the previous FontWeight.Black (SF Heavy / W800).
+private val TRANSLATE_ICON_WEIGHT = FontWeight.ExtraBold
+// One step heavier than GlasmioMenuItem's default Normal symbol weight.
+private val LYRIC_MENU_ICON_WEIGHT = FontWeight.Medium
 
 private val KARAOKE_MIN_VALUE = KaraokeSettings.MIN_LEVEL
-private const val INACTIVE_TOOL_OPACITY = 0.12f
-
-private fun Modifier.activeLyricToolLayer(active: Boolean): Modifier =
-    if (active) playerAdditiveLayer().graphicsLayer {
-        // Match the toolbar: cut out the glyph before fading and adding the surface to the backdrop.
-        alpha = PLAYER_ACTION_OPACITY
-        compositingStrategy = CompositingStrategy.Offscreen
-    } else this
 
 internal fun LyricSong?.hasTranslation(): Boolean =
     this?.lines?.any { line ->
@@ -126,100 +135,196 @@ private fun PlayerLyricAnnotationButton(
     onTranslationChange: (Boolean) -> Unit,
     onRomanizationChange: (Boolean) -> Unit,
     onMenuOpenChanged: (Boolean) -> Unit,
+    backdrop: Backdrop,
     menuOpensDownward: Boolean = false,
+    centerMenuHorizontally: Boolean = false,
 ) {
     if (!translationAvailable && !romanizationAvailable) return
 
-    var expanded by remember { mutableStateOf(false) }
-    var anchorTop by remember { mutableFloatStateOf(0f) }
-    val window = LocalWindowInfo.current.containerSize
-    val gap = with(LocalDensity.current) { AnnotationMenuGap.toPx() }
-    // Glasmio's above placement normally aligns to the anchor's bottom edge.
-    val viewport = if (!menuOpensDownward && anchorTop > gap) {
-        Rect(0f, 0f, window.width.toFloat(), anchorTop - gap)
-    } else null
     val showPronunciation = romanizationAvailable && romanizationEnabled
     val showTranslation = translationAvailable && translationEnabled
     val active = showPronunciation || showTranslation
+    val description = stringResource(R.string.player_lyrics_annotations)
+    val density = LocalDensity.current
+    val window = LocalWindowInfo.current.containerSize
+    val gapPx = with(density) { AnnotationMenuGap.toPx() }
+    val menuHeightPx = with(density) { AnnotationMenuEstimatedHeight.roundToPx() }
+    val safeTopPx = WindowInsets.glasmioSafeDrawing.getTop(density)
+    val menuAnchor = rememberGlasmioMenuAnchorState()
+    var expanded by remember { mutableStateOf(false) }
     val currentOnMenuOpenChanged by rememberUpdatedState(onMenuOpenChanged)
+    val openMenu: () -> Unit = {
+        if (!expanded) {
+            expanded = true
+            currentOnMenuOpenChanged(true)
+        }
+    }
     DisposableEffect(Unit) {
         onDispose { currentOnMenuOpenChanged(false) }
     }
-    GlasmioMenu(
-        expanded = expanded,
-        onExpandedChange = {
-            expanded = it
-            if (it) onMenuOpenChanged(true)
-        },
-        onClosed = { onMenuOpenChanged(false) },
-        itemCount = 2,
-        morphFromAnchor = false,
-        keepAnchorVisible = true,
-        alignToAnchorStart = !menuOpensDownward,
-        expandFromAnchor = Alignment.CenterHorizontally,
-        forceBelowAnchor = menuOpensDownward,
-        viewportBounds = viewport,
-        modifier = Modifier.onGloballyPositioned { coordinates ->
-            if (!menuOpensDownward) anchorTop = coordinates.boundsInWindow().top
-        },
-        anchor = { openMenu ->
-            Box(
-                modifier = Modifier
-                    .size(LYRIC_TOOL_BUTTON_SIZE)
-                    .activeLyricToolLayer(active)
-                    .background(Color.White.copy(alpha = if (active) 1f else INACTIVE_TOOL_OPACITY), CircleShape)
-                    .semantics { selected = active }
-                    .clickable(
-                        interactionSource = null,
-                        indication = null,
-                        role = Role.Button,
-                        onClick = openMenu,
+    // Glasmio aligns an upward menu bottom to the anchor bottom; clipping the viewport to the
+    // anchor top with a gap both forces the upward direction and keeps the menu clear of the
+    // button. Freeze it for this open session so the morph does not move the popup.
+    val viewportBounds = remember(
+        expanded, menuOpensDownward, window.width, gapPx, menuHeightPx, safeTopPx,
+    ) {
+        if (!expanded || menuOpensDownward) {
+            null
+        } else {
+            menuAnchor.bounds?.takeIf { bounds ->
+                bounds.top - gapPx - safeTopPx >= menuHeightPx
+            }?.let { bounds ->
+                Rect(0f, 0f, window.width.toFloat(), bounds.top - gapPx)
+            }
+        }
+    }
+    GlasmioIconButton(
+        onClick = openMenu,
+        modifier = Modifier
+            .glasmioMenuAnchor(menuAnchor, onOpenMenu = openMenu)
+            .semantics { selected = active },
+        backdrop = backdrop,
+        emphasis = if (active) GlassEmphasis.Prominent else GlassEmphasis.Regular,
+        navigationSurfaceColor = if (active) Color.White else null,
+        size = LYRIC_TOOL_BUTTON_SIZE,
+    ) {
+        SfIcon(
+            systemName = "translate",
+            contentDescription = description,
+            tint = if (active) {
+                Color.Black.copy(alpha = ACTIVE_TOOL_ICON_ALPHA)
+            } else {
+                Color.White.copy(alpha = INACTIVE_TOOL_GLYPH_ALPHA)
+            },
+            size = ANNOTATION_ICON_SIZE,
+            weight = TRANSLATE_ICON_WEIGHT,
+        )
+    }
+    if (expanded) {
+        GlasmioCascadingMenu(
+            anchorBounds = menuAnchor.bounds,
+            menuAnchorState = menuAnchor,
+            items = listOf(
+                GlasmioCascadingMenuItem(
+                    title = stringResource(
+                        if (showPronunciation) {
+                            R.string.player_hide_pronunciation
+                        } else {
+                            R.string.player_show_pronunciation
+                        },
                     ),
-                contentAlignment = Alignment.Center,
-            ) {
-                SfIcon(
-                    systemName = "translate",
-                    contentDescription = stringResource(R.string.player_lyrics_annotations),
-                    modifier = Modifier.playerIconCutout(active),
-                    tint = Color.White,
-                    size = ANNOTATION_ICON_SIZE,
-                    weight = FontWeight.Black,
+                    enabled = romanizationAvailable,
+                    icon = {
+                        LyricAnnotationMenuIcon(
+                            systemName = "captions.bubble",
+                            slashed = showPronunciation,
+                            clearGlyphUnderSlash = true,
+                            contentDescription = null,
+                        )
+                    },
+                    onClick = { onRomanizationChange(!romanizationEnabled) },
+                ),
+                GlasmioCascadingMenuItem(
+                    title = stringResource(
+                        if (showTranslation) {
+                            R.string.player_hide_translation
+                        } else {
+                            R.string.player_show_translation
+                        },
+                    ),
+                    enabled = translationAvailable,
+                    icon = {
+                        LyricAnnotationMenuIcon(
+                            systemName = "character.bubble",
+                            slashed = showTranslation,
+                            clearGlyphUnderSlash = false,
+                            contentDescription = null,
+                        )
+                    },
+                    onClick = { onTranslationChange(!translationEnabled) },
+                ),
+            ),
+            title = description,
+            expandedDescription = stringResource(R.string.menu_expanded),
+            collapsedDescription = stringResource(R.string.menu_collapsed),
+            onDismiss = {
+                expanded = false
+                currentOnMenuOpenChanged(false)
+            },
+            useAccentIcons = false,
+            // Portrait clamps the menu to the left edge beside the translate button; landscape
+            // anchors near the window centre, where centring the menu keeps it above the button.
+            centerHorizontally = centerMenuHorizontally,
+            expandFromAnchor = Alignment.CenterHorizontally,
+            forceBelowAnchor = menuOpensDownward,
+            morphFromAnchor = false,
+            viewportBounds = viewportBounds,
+        )
+    }
+}
+
+/**
+ * Menu-row symbol for the annotation actions. The pronunciation action uses a caption bubble
+ * with pronunciation marks; enabling slashes the bubble and cuts a gap through the inner glyph so
+ * the marks stay readable, while the translation action draws its slash directly over the glyph.
+ */
+@Composable
+private fun LyricAnnotationMenuIcon(
+    systemName: String,
+    slashed: Boolean,
+    clearGlyphUnderSlash: Boolean,
+    contentDescription: String?,
+) {
+    val tint = LocalGlassColors.current.content
+    val slot = LyricMenuIconSize
+    Box(
+        modifier = Modifier
+            .size(slot)
+            .then(
+                if (slashed && clearGlyphUnderSlash) {
+                    Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        SfIcon(
+            systemName = systemName,
+            contentDescription = contentDescription,
+            tint = tint,
+            size = slot,
+            weight = LYRIC_MENU_ICON_WEIGHT,
+        )
+        if (slashed) {
+            Canvas(Modifier.matchParentSize()) {
+                val extent = size.minDimension
+                // The slash spans the symbol's ink corners (SfIcon fits ink to 88% of the slot).
+                val start = Offset(extent * 0.07f, extent * 0.055f)
+                val end = Offset(extent * 0.93f, extent * 0.94f)
+                val slashWidth = extent * 0.085f
+                if (clearGlyphUnderSlash) {
+                    // Clear a band orthogonal to the slash so the pronunciation marks are split on
+                    // either side of the slash instead of being covered by it. The band leaves
+                    // ~1.2dp of clearance on each side (measured from the Figure 2 menu icons).
+                    drawLine(
+                        color = Color.Black,
+                        start = start,
+                        end = end,
+                        strokeWidth = slashWidth + extent * 0.12f,
+                        cap = StrokeCap.Round,
+                        blendMode = BlendMode.Clear,
+                    )
+                }
+                drawLine(
+                    color = tint,
+                    start = start,
+                    end = end,
+                    strokeWidth = slashWidth,
+                    cap = StrokeCap.Round,
                 )
             }
-        },
-    ) { childBackdrop, close ->
-        GlasmioMenuItem(
-            title = stringResource(
-                if (showPronunciation) {
-                    R.string.player_hide_pronunciation
-                } else {
-                    R.string.player_show_pronunciation
-                },
-            ),
-            systemName = "text.bubble",
-            enabled = romanizationAvailable,
-            backdrop = childBackdrop,
-            onClick = {
-                onRomanizationChange(!romanizationEnabled)
-                close()
-            },
-        )
-        GlasmioMenuItem(
-            title = stringResource(
-                if (showTranslation) {
-                    R.string.player_hide_translation
-                } else {
-                    R.string.player_show_translation
-                },
-            ),
-            systemName = "character.bubble",
-            enabled = translationAvailable,
-            backdrop = childBackdrop,
-            onClick = {
-                onTranslationChange(!translationEnabled)
-                close()
-            },
-        )
+        }
     }
 }
 
@@ -229,8 +334,8 @@ private fun PlayerKaraokeButton(
     resumeLevel: Float,
     onValueChange: (Float) -> Unit,
     onLevelPreview: (Float) -> Unit,
-    onPressedChanged: (Boolean) -> Unit,
     growDownward: Boolean,
+    backdrop: Backdrop,
 ) {
     val expanded = level < 1f
     val density = LocalDensity.current
@@ -279,7 +384,6 @@ private fun PlayerKaraokeButton(
     val currentResumeLevel by rememberUpdatedState(resumeLevel)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnLevelPreview by rememberUpdatedState(onLevelPreview)
-    val currentOnPressedChanged by rememberUpdatedState(onPressedChanged)
     val label = stringResource(R.string.player_karaoke)
     val fraction = expansion.coerceIn(0f, 1f)
     val press = pressProgress.coerceIn(0f, 1f)
@@ -289,7 +393,6 @@ private fun PlayerKaraokeButton(
     val glyphSlot = lerp(LYRIC_TOOL_BUTTON_SIZE, KARAOKE_DRAG_WIDTH, press)
     val width = glyphSlot - 4.dp * abs(stretchProgress)
     val stretchesAbove = growDownward && stretchProgress > 0f
-    val cutout = fraction > 0f
     Box(
         modifier = Modifier
             .width(width)
@@ -323,7 +426,6 @@ private fun PlayerKaraokeButton(
                     val down = awaitFirstDown(pass = PointerEventPass.Main)
                     val dragBase = currentLevel
                     val wasExpanded = dragBase < 1f
-                    currentOnPressedChanged(true)
                     holding = wasExpanded
                     var dragging = false
                     var displacement = Offset.Zero
@@ -362,7 +464,6 @@ private fun PlayerKaraokeButton(
                         }
                     } finally {
                         if (dragging) sheet?.lyricsGestureActive = false
-                        currentOnPressedChanged(false)
                         holding = false
                         pressed = false
                         dragLevel = null
@@ -372,36 +473,51 @@ private fun PlayerKaraokeButton(
             }
             .graphicsLayer {
                 translationY = if (!growDownward && stretchProgress < 0f) extraHeight.toPx() else 0f
-            }
-            .activeLyricToolLayer(cutout)
-            .drawWithCache {
-                val capsule = ContinuousCapsule.createOutline(size, layoutDirection, this)
-                val layerOpacity = if (cutout) PLAYER_ACTION_OPACITY else 1f
-                val trackOpacity = 0.18f
-                val fillOpacity = 0.18f + fraction * (PLAYER_ACTION_OPACITY - 0.18f)
-                val trackColor = Color.White.copy(alpha = trackOpacity / layerOpacity)
-                val fillColor = Color.White.copy(alpha = fillOpacity / layerOpacity)
-                onDrawBehind {
-                    val fillTop = size.height * (1f - animatedLevel.value)
-                    // Use the same outline so both portions share the curve through the end caps.
-                    if (fraction == 0f || fillTop == 0f) {
-                        drawOutline(capsule, fillColor)
-                    } else {
-                        clipRect(bottom = fillTop) {
-                            drawOutline(capsule, trackColor)
-                        }
-                        clipRect(top = fillTop) {
-                            drawOutline(capsule, fillColor)
-                        }
-                    }
-                }
             },
-        contentAlignment = Alignment.BottomCenter,
     ) {
-        KaraokeGlyph(
-            active = expanded,
-            modifier = Modifier.size(glyphSlot).playerIconCutout(cutout),
-        )
+        GlassSurface(
+            modifier = Modifier.matchParentSize(),
+            backdrop = backdrop,
+            shape = Capsule(),
+            material = NavigationGlassMaterial.RegularSmall,
+            emphasis = GlassEmphasis.Regular,
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            if (fraction > 0f || press > 0f) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clip(Capsule())
+                        .drawWithCache {
+                            val fillTop = size.height * (1f - animatedLevel.value)
+                            // Keep the previous on-screen weight of the level track and fill:
+                            // the old additive layer halved these alphas through its alpha layer.
+                            val trackColor = Color.White.copy(alpha = 0.18f)
+                            val fillColor = Color.White.copy(
+                                alpha = 0.18f + fraction * (PLAYER_ACTION_OPACITY - 0.18f),
+                            )
+                            onDrawBehind {
+                                if (fillTop <= 0f) {
+                                    drawRect(fillColor)
+                                } else {
+                                    drawRect(trackColor, size = Size(size.width, fillTop))
+                                    drawRect(
+                                        color = fillColor,
+                                        topLeft = Offset(0f, fillTop),
+                                        size = Size(size.width, size.height - fillTop),
+                                    )
+                                }
+                            }
+                        },
+                )
+            }
+            KaraokeGlyph(
+                active = expanded,
+                modifier = Modifier
+                    .size(glyphSlot)
+                    .graphicsLayer { alpha = if (expanded) 1f else INACTIVE_TOOL_GLYPH_ALPHA },
+            )
+        }
     }
 }
 
@@ -452,6 +568,7 @@ internal fun PlayerLyricTools(
     onKaraokeLevelChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
     vertical: Boolean = false,
+    centerMenuHorizontally: Boolean = false,
     onInteractionChanged: (Boolean) -> Unit = {},
     onKaraokeLevelPreview: (Float) -> Unit = {},
 ) {
@@ -461,13 +578,16 @@ internal fun PlayerLyricTools(
     val pronunciationAvailable = remember(song) { song.hasPronunciation() }
     val translation = rememberPreference(LyricTranslationEnabledKey, true)
     val romanization = rememberPreference(LyricRomanizationEnabledKey, true)
-    var karaokePressed by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     val currentOnInteractionChanged by rememberUpdatedState(onInteractionChanged)
-    SideEffect { currentOnInteractionChanged(menuOpen || karaokePressed) }
+    // Only the annotation menu blocks the controls' auto-hide; an expanded karaoke slider does not.
+    SideEffect { currentOnInteractionChanged(menuOpen) }
     DisposableEffect(Unit) {
         onDispose { currentOnInteractionChanged(false) }
     }
+    // The host supplies a backdrop without the lyric tools' own layer (portrait wraps this
+    // composition with a background-only rasterized backdrop; landscape already does).
+    val glassBackdrop = LocalGlassBackdrop.current
 
     val annotationButton: @Composable () -> Unit = {
         PlayerLyricAnnotationButton(
@@ -478,7 +598,9 @@ internal fun PlayerLyricTools(
             onTranslationChange = { translation.value = it },
             onRomanizationChange = { romanization.value = it },
             onMenuOpenChanged = { menuOpen = it },
+            backdrop = glassBackdrop,
             menuOpensDownward = vertical,
+            centerMenuHorizontally = centerMenuHorizontally,
         )
     }
     val karaokeButton: @Composable () -> Unit = {
@@ -487,8 +609,8 @@ internal fun PlayerLyricTools(
             resumeLevel = karaokeResumeLevel,
             onValueChange = onKaraokeLevelChange,
             onLevelPreview = onKaraokeLevelPreview,
-            onPressedChanged = { karaokePressed = it },
             growDownward = vertical,
+            backdrop = glassBackdrop,
         )
     }
     if (vertical) {

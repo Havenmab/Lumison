@@ -47,6 +47,7 @@ import com.ljyh.mei.R
 import com.ljyh.mei.playback.LocalPlaybackInfo
 import com.ljyh.mei.playback.StreamQuality
 import com.ljyh.mei.sing.KaraokeRuntimeState
+import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.ui.local.LocalPlayerConnection
 import io.github.neoruaa.glasmio.ui.GlasmioMenuItem
 import io.github.neoruaa.glasmio.ui.GlasmioMenu
@@ -102,10 +103,17 @@ internal fun streamQualityTitle(quality: StreamQuality, includeSpec: Boolean = f
         }
     )
     if (!includeSpec || !quality.isLossless || quality.bitDepth <= 0 || quality.sampleRate <= 0) return label
-    val rate = quality.sampleRate
-    val khz = if (rate % 1_000 == 0) "${rate / 1_000}" else String.format(Locale.ROOT, "%.1f", rate / 1_000f)
-    return stringResource(R.string.player_quality_lossless_spec, label, quality.bitDepth, khz)
+    return stringResource(
+        R.string.player_quality_lossless_spec,
+        label,
+        quality.bitDepth,
+        sampleRateKhz(quality.sampleRate),
+    )
 }
+
+/** Sample rate for the quality lines: whole kHz without a trailing `.0`, one decimal otherwise. */
+internal fun sampleRateKhz(rate: Int): String =
+    if (rate % 1_000 == 0) "${rate / 1_000}" else String.format(Locale.ROOT, "%.1f", rate / 1_000f)
 
 /**
  * 进度条下方那枚徽标当前该显示什么：音质、自动混音、还是唱歌。
@@ -117,8 +125,9 @@ private enum class ProgressBadgeMode { Quality, AutoMix, Karaoke }
 
 /**
  * The badge under the progress bar. It names the rendition the source really served, so a lossless,
- * hi-res or Dolby Atmos stream is announced and a lossy one says nothing. Tapping it shows the
- * rendition's details, offers a downloaded copy of the track, and leads to the audio quality settings.
+ * hi-res or Dolby Atmos stream is announced and a lossy one says nothing. Tapping a lossless or
+ * hi-res badge opens the quality alert; local playback and spatial audio keep the menu that offers
+ * the downloaded copy of the track and leads to the audio quality settings.
  *
  * 同一枚位置还会被自动混音的"混音中"和唱歌的"唱歌"占用（见 [ProgressBadgeMode]）。
  */
@@ -195,10 +204,25 @@ fun PlayerQualityDropdown(
         val title = if (isPlayingLocalSource) localPlaybackQualityTitle(localPlaybackInfo) else onlineTitle
         // Nothing worth announcing: a lossy stream, or a source that has not resolved yet.
         if (title == null) return@AnimatedContent
+        val onlineQuality = quality?.takeIf { !isPlayingLocalSource }
+        val isDolby = onlineQuality?.tier == StreamQuality.Tier.ATMOS
+        // Only an online lossless / Hi-Res rendition opens the quality alert. Local playback and
+        // spatial audio keep the menu with the source switch and the settings entry.
+        val losslessQuality = onlineQuality?.takeIf { it.isLossless }
+        val sheet = LocalPlayerSheet.current
+        val mediaMetadata = connection?.mediaMetadata?.collectAsStateWithLifecycle()?.value
         var expanded by remember { mutableStateOf(false) }
         val menuVisibilityChanged by rememberUpdatedState(onMenuVisibilityChanged)
-        LaunchedEffect(isMixing) {
-            if (isMixing) expanded = false
+        // Controls may not auto-hide while either overlay is open: [expanded] is the alert's
+        // visible state and the menu's expanded state, reported again by onClosed after collapse.
+        LaunchedEffect(expanded) {
+            menuVisibilityChanged(expanded)
+        }
+        // Switching away from a lossless badge (Dolby, local, spatial, mixing) drops any open alert;
+        // a lossless track change keeps it open and refreshes the details.
+        val hasLosslessBadge = losslessQuality != null
+        LaunchedEffect(isMixing, isDolby, hasLosslessBadge) {
+            if (isMixing || isDolby || !hasLosslessBadge) expanded = false
         }
         DisposableEffect(Unit) {
             onDispose { menuVisibilityChanged(false) }
@@ -208,12 +232,9 @@ fun PlayerQualityDropdown(
             // Animatable follows the system animator duration scale, including disabled motion.
             titleAlpha.animateTo(1f, tween(160))
         }
-        val isDolby = !isPlayingLocalSource && quality?.tier == StreamQuality.Tier.ATMOS
-        val isLossless = !isPlayingLocalSource &&
-            (quality?.tier == StreamQuality.Tier.LOSSLESS || quality?.tier == StreamQuality.Tier.HIRES)
         if (isDolby) {
             // Apple's official double-D + Dolby Atmos wordmark, shown bare and intentionally not
-            // clickable: only the lossless/quality badge opens the quality menu.
+            // clickable: only the lossless/quality badge opens the quality alert or menu.
             Image(
                 painter = painterResource(R.drawable.ic_apple_music_dolby_atmos),
                 contentDescription = title,
@@ -226,7 +247,33 @@ fun PlayerQualityDropdown(
             )
             return@AnimatedContent
         }
-        val detailTitle = quality?.takeIf { !isPlayingLocalSource }?.let { streamQualityTitle(it, includeSpec = true) }
+        if (losslessQuality != null) {
+            QualityBadge(
+                title = title,
+                lossless = true,
+                style = style,
+                color = color,
+                backgroundColor = backgroundColor,
+                cornerRadius = cornerRadius,
+                titleAlpha = { titleAlpha.value },
+                enabled = !isMixing,
+                onClick = { expanded = true },
+            )
+            PlayerQualityAlert(
+                visible = expanded,
+                quality = losslessQuality,
+                audioTraits = mediaMetadata?.audioTraits.orEmpty(),
+                onDismissRequest = { expanded = false },
+                onOpenQualitySettings = {
+                    // Dismiss the alert, collapse the player, then open the quality settings page.
+                    expanded = false
+                    sheet?.collapse()
+                    onOpenQualitySettings()
+                },
+            )
+            return@AnimatedContent
+        }
+        val detailTitle = onlineQuality?.let { streamQualityTitle(it, includeSpec = true) }
 
         GlasmioMenu(
             expanded = expanded,
@@ -240,51 +287,17 @@ fun PlayerQualityDropdown(
             viewportBounds = viewportBounds,
             anchorEnabled = !isMixing,
             anchor = { onClick ->
-                Row(
-                    modifier = Modifier
-                        .background(backgroundColor, ContinuousRoundedRectangle(cornerRadius))
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                        .clickable(
-                            interactionSource = null,
-                            indication = null,
-                            enabled = !isMixing,
-                            role = Role.Button,
-                            onClick = onClick,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    if (isLossless) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_apple_music_lossless),
-                            contentDescription = null,
-                            colorFilter = ColorFilter.tint(color),
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .padding(end = 4.dp)
-                                .height(10.dp)
-                                .aspectRatio(14f / 9f),
-                        )
-                    } else {
-                        SfIcon(
-                            systemName = "waveform",
-                            contentDescription = null,
-                            tint = color,
-                            size = 10.dp,
-                            modifier = Modifier.padding(end = 4.dp),
-                        )
-                    }
-                    Text(
-                        text = title,
-                        style = style,
-                        color = color,
-                        modifier = Modifier.widthIn(max = 136.dp)
-                            .graphicsLayer { alpha = titleAlpha.value },
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                QualityBadge(
+                    title = title,
+                    lossless = false,
+                    style = style,
+                    color = color,
+                    backgroundColor = backgroundColor,
+                    cornerRadius = cornerRadius,
+                    titleAlpha = { titleAlpha.value },
+                    enabled = !isMixing,
+                    onClick = onClick,
+                )
             },
         ) { childBackdrop, close ->
             detailTitle?.let {
@@ -317,5 +330,65 @@ fun PlayerQualityDropdown(
                 backdrop = childBackdrop,
             )
         }
+    }
+}
+
+/** The quality pill under the progress bar, shared by the alert and menu branches. */
+@Composable
+private fun QualityBadge(
+    title: String,
+    lossless: Boolean,
+    style: TextStyle,
+    color: Color,
+    backgroundColor: Color,
+    cornerRadius: Dp,
+    titleAlpha: () -> Float,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .background(backgroundColor, ContinuousRoundedRectangle(cornerRadius))
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clickable(
+                interactionSource = null,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (lossless) {
+            Image(
+                painter = painterResource(R.drawable.ic_apple_music_lossless),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(color),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .height(10.dp)
+                    .aspectRatio(14f / 9f),
+            )
+        } else {
+            SfIcon(
+                systemName = "waveform",
+                contentDescription = null,
+                tint = color,
+                size = 10.dp,
+                modifier = Modifier.padding(end = 4.dp),
+            )
+        }
+        Text(
+            text = title,
+            style = style,
+            color = color,
+            modifier = Modifier.widthIn(max = 136.dp)
+                .graphicsLayer { alpha = titleAlpha() },
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

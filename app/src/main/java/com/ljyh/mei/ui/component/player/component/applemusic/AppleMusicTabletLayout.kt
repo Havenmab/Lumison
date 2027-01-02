@@ -66,8 +66,14 @@ import com.ljyh.mei.constants.LoopPlaybackKey
 import com.ljyh.mei.ui.component.player.component.LyricScreen
 import com.ljyh.mei.ui.component.player.component.KARAOKE_DRAG_WIDTH
 import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BUTTON_SIZE
+import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BADGE_END_OUTSET
+import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BADGE_OFFSET_X
+import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BADGE_OFFSET_Y
+import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BADGE_TOP_OUTSET
 import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_OPACITY
+import com.ljyh.mei.ui.component.player.component.PlaylistModeBadge
 import com.ljyh.mei.ui.component.player.component.rememberLyricsAvailable
+import com.ljyh.mei.ui.component.player.component.playlistModeBadgeSymbol
 import io.github.zennmn.lyrickt.LyricTypography
 import com.ljyh.mei.ui.component.player.component.AudioOutputButton
 import com.ljyh.mei.ui.component.player.component.PlayerControls
@@ -425,27 +431,43 @@ fun AppleMusicTabletLayout(
                         karaokeLevelPreference.value = level
                         karaokeEnabledPreference.value = level < 1f
                     }
-                    PlayerLyricTools(
-                        playerConnection = stateContainer.playerConnection,
-                        karaokeLevel = stateContainer.karaokeLevel,
-                        karaokeResumeLevel = stateContainer.karaokeResumeLevel,
-                        onKaraokeLevelChange = stateContainer::updateKaraokeLevel,
-                        onKaraokeLevelPreview = stateContainer::previewKaraokeLevel,
-                        modifier = Modifier
-                            .zIndex(2f)
-                            .align(Alignment.TopEnd)
-                            .padding(
-                                top = tabletMargin + 12.dp,
-                                end = actionEnd - (KARAOKE_DRAG_WIDTH - PLAYER_ACTION_BUTTON_SIZE) / 2,
-                            )
-                            .width(KARAOKE_DRAG_WIDTH),
-                        vertical = true,
-                    )
+                    // The lyric-tool glass sits inside playerContentBackdrop; sample the
+                    // background-only queue backdrop so the tools do not feed themselves.
+                    CompositionLocalProvider(
+                        LocalGlassBackdrop provides queueBackdrop,
+                        LocalBlurBackdrop provides queueBackdrop,
+                    ) {
+                        PlayerLyricTools(
+                            playerConnection = stateContainer.playerConnection,
+                            karaokeLevel = stateContainer.karaokeLevel,
+                            karaokeResumeLevel = stateContainer.karaokeResumeLevel,
+                            onKaraokeLevelChange = stateContainer::updateKaraokeLevel,
+                            onKaraokeLevelPreview = stateContainer::previewKaraokeLevel,
+                            modifier = Modifier
+                                .zIndex(2f)
+                                .align(Alignment.TopEnd)
+                                .padding(
+                                    top = tabletMargin + 12.dp,
+                                    end = actionEnd - (KARAOKE_DRAG_WIDTH - PLAYER_ACTION_BUTTON_SIZE) / 2,
+                                )
+                                .width(KARAOKE_DRAG_WIDTH),
+                            vertical = true,
+                        )
+                    }
                 }
+                // Keep the buttons anchored to the same bottom-end origin, but grow the additive
+                // layer by the badge overhang so the badge's top/right edge is not clipped.
                 Row(
                     Modifier.align(Alignment.BottomEnd)
-                        .padding(end = actionEnd, bottom = actionBottom)
-                        .playerAdditiveBlend().alpha(PLAYER_ACTION_OPACITY),
+                        .padding(
+                            end = (actionEnd - PLAYER_ACTION_BADGE_END_OUTSET).coerceAtLeast(0.dp),
+                            bottom = actionBottom,
+                        )
+                        .playerAdditiveBlend()
+                        .padding(
+                            top = PLAYER_ACTION_BADGE_TOP_OUTSET,
+                            end = PLAYER_ACTION_BADGE_END_OUTSET,
+                        ),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -464,23 +486,38 @@ fun AppleMusicTabletLayout(
                         },
                         iconSize = 22.dp,
                         pressedAlpha = 0.6f,
+                        modifier = Modifier.alpha(PLAYER_ACTION_OPACITY),
                     )
-                    PlayerPageActionButton(
-                        systemName = "list.bullet",
-                        contentDescription = stringResource(R.string.player_action_queue),
-                        isSelected = showDetail && isShowingPlaylist,
-                        onClick = {
-                            if (showDetail && isShowingPlaylist) {
-                                showDetail = false
-                            } else {
-                                isShowingPlaylist = true
-                                showDetail = true
-                            }
-                        },
-                        iconSize = 22.dp,
-                        iconWeight = FontWeight.SemiBold,
-                        pressedAlpha = 0.6f,
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        // Match the button's active state (used for hide and selection): the queue
+                        // flag can stay true after closing the queue detail, when the page is gone.
+                        val playlistActive = showDetail && isShowingPlaylist
+                        PlayerPageActionButton(
+                            systemName = "list.bullet",
+                            contentDescription = stringResource(R.string.player_action_queue),
+                            isSelected = playlistActive,
+                            onClick = {
+                                if (showDetail && isShowingPlaylist) {
+                                    showDetail = false
+                                } else {
+                                    isShowingPlaylist = true
+                                    showDetail = true
+                                }
+                            },
+                            iconSize = 22.dp,
+                            iconWeight = FontWeight.SemiBold,
+                            pressedAlpha = 0.6f,
+                            modifier = Modifier.alpha(PLAYER_ACTION_OPACITY),
+                        )
+                        PlaylistModeBadge(
+                            symbol = if (playlistActive) null
+                            else playlistModeBadgeSymbol(shuffleEnabled, repeatMode),
+                            modifier = Modifier.offset(
+                                x = PLAYER_ACTION_BADGE_OFFSET_X,
+                                y = PLAYER_ACTION_BADGE_OFFSET_Y,
+                            ),
+                        )
+                    }
                 }
             }
         }

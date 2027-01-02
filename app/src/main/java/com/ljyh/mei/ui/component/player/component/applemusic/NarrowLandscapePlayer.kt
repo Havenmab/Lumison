@@ -38,20 +38,29 @@ import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.shapes.Capsule
+import com.ljyh.mei.sing.KaraokeEnabledKey
+import com.ljyh.mei.sing.KaraokeLevelKey
+import com.ljyh.mei.ui.component.player.OverlayState
+import com.ljyh.mei.ui.component.player.component.KARAOKE_DRAG_WIDTH
+import com.ljyh.mei.ui.component.player.component.LYRIC_TOOL_BUTTON_SIZE
 import com.ljyh.mei.ui.component.player.component.LyricScreen
 import io.github.zennmn.lyrickt.LyricTypography
 import com.ljyh.mei.ui.component.player.component.PlayerActionToolbar
 import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_BUTTON_SIZE
 import com.ljyh.mei.ui.component.player.component.PLAYER_ACTION_CIRCLE_SIZE
 import com.ljyh.mei.ui.component.player.component.PlayerControls
+import com.ljyh.mei.ui.component.player.component.PlayerLyricTools
 import com.ljyh.mei.ui.component.player.component.PlayerProgressSection
 import com.ljyh.mei.ui.component.player.component.SystemVolumeSlider
 import com.ljyh.mei.ui.component.player.overlay.PlayerOverlayHandler
 import com.ljyh.mei.ui.component.player.state.PlayerStateContainer
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
+import com.ljyh.mei.utils.rememberPreference
 import kotlin.math.roundToInt
 
 private val LandscapeProgressInset = 1.dp
+/** Figure 3: lyric tool centres sit 71dp above the action-row centres. */
+private val LandscapeToolCenterLift = 71.dp
 // The selected circle sits 6dp inside the 48dp action button; overhanging the toolbar by the
 // remainder after the 1dp progress inset puts the circle's outer edge on the progress rail's end.
 private val LandscapeActionEdgeOverhang =
@@ -82,6 +91,7 @@ internal fun NarrowLandscapePlayer(
     val showDetail = page != AppleMusicPlayerPage.Artwork
     val showLyrics = page == AppleMusicPlayerPage.Lyrics
     val showQueue = page == AppleMusicPlayerPage.Queue
+    var lyricToolsInteracting by remember { mutableStateOf(false) }
     LaunchedEffect(page) { state.controlsVisible = true }
     val queueSelected by state.queueSelected
     val entry = animateFloatAsState(
@@ -306,7 +316,10 @@ internal fun NarrowLandscapePlayer(
                             onToggleControls = { state.controlsVisible = it },
                             controlsTapContainer = { rightCoordinates },
                             controlsHeightPx = bottomControlsHeightPx,
-                            controlsAutoHideBlocked = state.qualityMenuVisible,
+                            controlsAutoHideBlocked =
+                                state.qualityMenuVisible ||
+                                    lyricToolsInteracting ||
+                                    overlay.currentOverlayValue != OverlayState.None,
                             seekPreviewMs = state.seekPreviewMs,
                             // 容器高度已经扣掉底部控件，这里不需要再让出遮挡。
                             bottomObstructionPx = 0f,
@@ -353,6 +366,43 @@ internal fun NarrowLandscapePlayer(
                 }
                 .narrowPlayerLayer(opacity = headerOpacity, enabled = active))
 
+            if (showLyrics) {
+                val karaokeEnabledPreference = rememberPreference(KaraokeEnabledKey, false)
+                val karaokeLevelPreference = rememberPreference(KaraokeLevelKey, 1f)
+                LaunchedEffect(state.karaokeLevel) {
+                    val level = state.karaokeLevel
+                    karaokeLevelPreference.value = level
+                    karaokeEnabledPreference.value = level < 1f
+                }
+                val toolCenterLiftPx = with(density) { LandscapeToolCenterLift.toPx() }
+                val toolRadiusPx = with(density) { LYRIC_TOOL_BUTTON_SIZE.toPx() } / 2f
+                // Figure 3: the tool row sits above the action toolbar, aligned with the lyrics
+                // and playlist buttons' centres. Bottom-anchoring this layer keeps the karaoke
+                // slider's bottom fixed while it grows upward.
+                Box(
+                    Modifier.fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .offset {
+                            val toolbarTop = heightPx - obstruction()
+                            val toolbarCenter = toolbarTop + toolbarHeightPx / 2f
+                            val toolsBottom = toolbarCenter - toolCenterLiftPx + toolRadiusPx
+                            IntOffset(0, (toolsBottom - heightPx).roundToInt())
+                        }
+                        .narrowPlayerLayer(opacity = { toolbarVisibility.value }, enabled = active && controlsShown),
+                ) {
+                    PlayerLyricTools(
+                        playerConnection = state.playerConnection,
+                        karaokeLevel = state.karaokeLevel,
+                        karaokeResumeLevel = state.karaokeResumeLevel,
+                        onKaraokeLevelChange = state::updateKaraokeLevel,
+                        onKaraokeLevelPreview = state::previewKaraokeLevel,
+                        onInteractionChanged = { lyricToolsInteracting = it },
+                        centerMenuHorizontally = true,
+                        modifier = Modifier.landscapeLyricToolRow(),
+                    )
+                }
+            }
+
             Box(Modifier.fillMaxWidth()
                 .offset {
                     IntOffset(0, (heightPx - obstruction()).roundToInt())
@@ -372,6 +422,19 @@ internal fun NarrowLandscapePlayer(
         }
     }
 }
+
+/**
+ * Figure 3 aligns the tool circles with the toolbar's outer circle centres: the translate circle's
+ * outer edge sits on the 1dp progress inset at the pane start, and the karaoke circle's outer edge
+ * sits on the same inset at the pane end. PlayerLyricTools reports the annotation at BottomStart
+ * and the 54dp karaoke drag slot at BottomEnd, so widen the row by the slot's overhang.
+ */
+private fun Modifier.landscapeLyricToolRow(): Modifier = layout { measurable, constraints ->
+    val overhang = ((KARAOKE_DRAG_WIDTH - LYRIC_TOOL_BUTTON_SIZE) / 2 - LandscapeProgressInset).roundToPx()
+    val width = constraints.maxWidth + overhang
+    val placeable = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+    layout(constraints.maxWidth, placeable.height) { placeable.place(0, 0) }
+}.padding(start = LandscapeProgressInset)
 
 /** Keep fading layers measured, but remove hidden input targets. */
 private fun Modifier.narrowPlayerLayer(

@@ -104,6 +104,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.media3.common.util.UnstableApi
+import io.github.neoruaa.glasmio.glass.LocalGlassBackdrop
+import io.github.neoruaa.glasmio.glass.rememberRasterizedBackdrop
 import io.github.neoruaa.glasmio.glass.render.Backdrop
 import io.github.neoruaa.glasmio.glass.render.backdrops.LayerBackdrop
 import io.github.neoruaa.glasmio.glass.render.backdrops.layerBackdrop
@@ -113,6 +115,7 @@ import com.ljyh.mei.constants.MiniPlayerHeight
 import com.ljyh.mei.constants.PlayerHorizontalPadding
 import com.ljyh.mei.constants.ThumbnailCornerRadius
 import com.ljyh.mei.ui.component.player.MiniPlayerActions
+import com.ljyh.mei.ui.component.player.OverlayState
 import com.ljyh.mei.ui.component.player.component.FluidBackground
 import com.ljyh.mei.ui.component.player.component.LyricScreen
 import com.ljyh.mei.ui.component.player.component.rememberLyricsAvailable
@@ -254,6 +257,12 @@ internal fun AppleMusicPlayer(
     val sheetContentVisible by remember(state, sheetLayers) {
         derivedStateOf { state.isContentVisible || sheetLayers?.isTransitioning == true }
     }
+    // Lyric glass samples the fluid background only: the tools live inside playerContentBackdrop,
+    // so sampling the combined player backdrop would feed their own glass back into the material.
+    val lyricToolsBackdrop = rememberRasterizedBackdrop(
+        playerBackgroundBackdrop,
+        enabled = sheetContentVisible,
+    )
     val wallpaperShown = portraitUrl != null
     // AutoMix hands the cover from the outgoing track to the incoming track before the decks swap.
     // The incoming clip is already resolved/cached, so its layer fades in at the same artwork
@@ -384,13 +393,14 @@ internal fun AppleMusicPlayer(
         )
         val recoveredControlSpace = if (isCompactControls) 0f else (defaultControlGap - controlGap) * 2f
         val measuredControlsHeight = baselineControlsHeight - recoveredControlSpace
-        val lyricToolGap = 8.dp
+        val lyricToolGap = AppleMusicDimensions.lyricToolsGap
         val lyricControlsHeight = measuredControlsHeight + with(density) {
             (LYRIC_TOOL_BUTTON_SIZE + lyricToolGap).toPx()
         }
-        // The lyrics give way as the controls slide in and take the space back when they leave.
+        // Lyrics fade at the progress bar, not at the lyric-tool row above it: the tools float over
+        // the faded text while the visible lyric area ends at the progress rail's section top.
         val lyricBottomObstruction by animateFloatAsState(
-            if (stateContainer.controlsVisible) lyricControlsHeight else 0f,
+            if (stateContainer.controlsVisible) measuredControlsHeight else 0f,
             spring(stiffness = Spring.StiffnessMediumLow),
             label = "LyricBottomObstruction",
         )
@@ -759,7 +769,9 @@ internal fun AppleMusicPlayer(
                                     controlsTapContainer = { playerCoordinates },
                                     controlsHeightPx = lyricControlsHeight,
                                     controlsAutoHideBlocked =
-                                        stateContainer.qualityMenuVisible || lyricToolsInteracting,
+                                        stateContainer.qualityMenuVisible ||
+                                            lyricToolsInteracting ||
+                                            overlayHandler.currentOverlayValue != OverlayState.None,
                                 )
                             },
                         )
@@ -919,22 +931,26 @@ internal fun AppleMusicPlayer(
                                     karaokeLevelPreference.value = level
                                     karaokeEnabledPreference.value = level < 1f
                                 }
-                                PlayerLyricTools(
-                                    playerConnection = stateContainer.playerConnection,
-                                    karaokeLevel = stateContainer.karaokeLevel,
-                                    karaokeResumeLevel = stateContainer.karaokeResumeLevel,
-                                    onKaraokeLevelChange = stateContainer::updateKaraokeLevel,
-                                    onKaraokeLevelPreview = stateContainer::previewKaraokeLevel,
-                                    // Measure the playback controls first so the tools can grow into the lyrics.
-                                    modifier = Modifier.weight(1f, fill = false).fillMaxWidth()
-                                        .padding(
-                                            start = AppleMusicDimensions.progressInset,
-                                            end = AppleMusicDimensions.progressInset -
-                                                (KARAOKE_DRAG_WIDTH - LYRIC_TOOL_BUTTON_SIZE) / 2,
-                                            bottom = lyricToolGap,
-                                        ),
-                                    onInteractionChanged = { lyricToolsInteracting = it },
-                                )
+                                CompositionLocalProvider(
+                                    LocalGlassBackdrop provides lyricToolsBackdrop,
+                                ) {
+                                    PlayerLyricTools(
+                                        playerConnection = stateContainer.playerConnection,
+                                        karaokeLevel = stateContainer.karaokeLevel,
+                                        karaokeResumeLevel = stateContainer.karaokeResumeLevel,
+                                        onKaraokeLevelChange = stateContainer::updateKaraokeLevel,
+                                        onKaraokeLevelPreview = stateContainer::previewKaraokeLevel,
+                                        // Measure the playback controls first so the tools can grow into the lyrics.
+                                        modifier = Modifier.weight(1f, fill = false).fillMaxWidth()
+                                            .padding(
+                                                start = AppleMusicDimensions.progressInset,
+                                                end = AppleMusicDimensions.progressInset -
+                                                    (KARAOKE_DRAG_WIDTH - LYRIC_TOOL_BUTTON_SIZE) / 2,
+                                                bottom = lyricToolGap,
+                                            ),
+                                        onInteractionChanged = { lyricToolsInteracting = it },
+                                    )
+                                }
                             }
                             PlayerControlsSection(
                                 position = { stateContainer.sliderPosition.toLong() },

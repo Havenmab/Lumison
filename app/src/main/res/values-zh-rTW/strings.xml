@@ -835,6 +835,10 @@
     <string name="player_quality_change_in_settings">在設定中更改音訊品質</string>
     <string name="player_quality_spatial">空間音訊</string>
     <string name="player_quality_lossless_spec">%1$s · %2$d 位/%3$s kHz</string>
+    <string name="player_quality_alert_detail">%1$d 位/%2$s kHz ALAC</string>
+    <string name="player_quality_alert_hires_available">提供高解析度無損。</string>
+    <string name="player_quality_alert_settings">音訊品質設定</string>
+    <string name="player_quality_alert_ok">好</string>
     <string name="track_quality_hires">高解析度無損</string>
     <string name="track_quality_dolby">杜比全景聲</string>
     <string name="track_quality_loading">正在查詢可用音質…</string>
