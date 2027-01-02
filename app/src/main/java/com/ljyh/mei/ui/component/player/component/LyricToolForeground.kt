@@ -70,11 +70,13 @@ internal fun BoxScope.LyricToolForeground(
 ) {
     if (activation > 0f) {
         val sampleBackdrop = LocalGlassAppearance.current.usesBackdrop && isRuntimeShaderSupported()
-        val white = remember(backdrop, shape, sampleBackdrop) {
+        val tint = remember(backdrop, shape, sampleBackdrop) {
             if (sampleBackdrop) {
                 Modifier.drawBackdrop(
                     backdrop = backdrop,
                     shape = { shape },
+                    // Preserve the coverage of the antialiased white silhouette underneath.
+                    layerBlock = { blendMode = BlendMode.SrcAtop },
                     shadow = null,
                     highlight = { FillHighlight },
                     samplingScale = { _, _ -> 0.5f },
@@ -84,7 +86,7 @@ internal fun BoxScope.LyricToolForeground(
                     },
                 )
             } else {
-                Modifier.background(Color.White, shape)
+                Modifier
             }
         }
         Box(
@@ -102,7 +104,10 @@ internal fun BoxScope.LyricToolForeground(
                         val top = level?.let { lyricFillTop(size.height, it.value) } ?: 0f
                         clipRect(top = top) { this@drawWithContent.drawContent() }
                     }
-                    .then(white),
+                    // Draw the outline at display resolution. The glass effect's hardware
+                    // clip can quantize a continuous capsule at the start of each curve.
+                    .background(Color.White, shape)
+                    .then(tint),
             )
             // XOR cuts out the glyph over opaque fill and paints it white over the empty
             // track. A single microphone and sparkle mask straddles the moving level.

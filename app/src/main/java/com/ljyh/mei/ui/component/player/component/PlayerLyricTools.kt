@@ -499,31 +499,31 @@ private fun PlayerKaraokeButton(
                 translationY = if (!growDownward && stretchProgress < 0f) extraHeight.toPx() else 0f
             },
     ) {
+        // Both siblings follow the same press and stretch bounds. Keep the fill outside
+        // GlassSurface's foreground clip so the curved edge gets antialiased only once.
         GlassSurface(
             modifier = Modifier.matchParentSize(),
             backdrop = backdrop,
             shape = capsule,
             material = NavigationGlassMaterial.RegularSmall,
             emphasis = GlassEmphasis.Regular,
-            contentAlignment = Alignment.BottomCenter,
+        ) {}
+        LyricToolForeground(
+            backdrop = backdrop,
+            shape = capsule,
+            activation = maxOf(fraction, press),
+            level = animatedLevel,
+            alignment = Alignment.BottomCenter,
         ) {
-            LyricToolForeground(
-                backdrop = backdrop,
-                shape = capsule,
-                activation = maxOf(fraction, press),
-                level = animatedLevel,
-                alignment = Alignment.BottomCenter,
-            ) {
-                Box(Modifier.size(glyphSlot)) {
-                    Image(
-                        painter = painterResource(R.drawable.player_sing_microphone),
-                        contentDescription = null,
-                        modifier = Modifier.matchParentSize(),
-                    )
-                    KaraokeSparkle(R.drawable.player_sing_sparkle_top, topSparkle)
-                    KaraokeSparkle(R.drawable.player_sing_sparkle_right, rightSparkle)
-                    KaraokeSparkle(R.drawable.player_sing_sparkle_bottom, bottomSparkle)
-                }
+            Box(Modifier.size(glyphSlot)) {
+                Image(
+                    painter = painterResource(R.drawable.player_sing_microphone),
+                    contentDescription = null,
+                    modifier = Modifier.matchParentSize(),
+                )
+                KaraokeSparkle(R.drawable.player_sing_sparkle_top, topSparkle)
+                KaraokeSparkle(R.drawable.player_sing_sparkle_right, rightSparkle)
+                KaraokeSparkle(R.drawable.player_sing_sparkle_bottom, bottomSparkle)
             }
         }
     }

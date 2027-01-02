@@ -71,6 +71,51 @@ class LyricToolForegroundTest {
     }
 
     @Test
+    fun tintPreservesTheSmoothBottomCornersAtRestAndWhileDragging() {
+        assumeTrue(isRuntimeShaderSupported())
+        val dimensions = mutableStateOf(36.dp to 90.dp)
+        val reduced = mutableStateOf(false)
+        val level = mutableFloatStateOf(0.5f)
+        compose.setContent {
+            val (width, height) = dimensions.value
+            CompositionLocalProvider(LocalGlassAppearance provides GlassAppearance(reduceTransparency = reduced.value)) {
+                Box(Modifier.size(width, height).background(Color.Black).testTag("contour")) {
+                    // A white sample isolates coverage from artwork hue. Omit the microphone.
+                    LyricToolForeground(rememberCanvasBackdrop(Color.White), Capsule(), 1f, level) {}
+                }
+            }
+        }
+        val node = compose.onNodeWithTag("contour")
+        for (size in listOf(36.dp to 90.dp, 54.dp to 135.dp, 50.dp to 160.dp)) {
+            compose.runOnIdle {
+                dimensions.value = size
+                reduced.value = true
+            }
+            val plain = node.captureToImage().toPixelMap()
+            compose.runOnIdle { reduced.value = false }
+            val tinted = node.captureToImage().toPixelMap()
+            // Normalize out the different opacity of the two materials.
+            val center = plain.width / 2
+            val y = plain.height * 3 / 4
+            val white = plain[center, y].green
+            val peak = tinted[center, y].green
+            assertTrue(white > 0.85f && peak > 0.9f)
+            for (side in listOf(0 until center, center until plain.width)) {
+                var partial = 0
+                for (row in plain.height - plain.width until plain.height) {
+                    for (x in side) {
+                        val expected = plain[x, row].green / white
+                        val actual = tinted[x, row].green / peak
+                        if (actual in 0.05f..0.95f) partial++
+                        assertEquals(expected, actual, 0.035f)
+                    }
+                }
+                assertTrue("No smooth edge on $side at $size", partial >= plain.width / 5)
+            }
+        }
+    }
+
+    @Test
     fun movingLevelSeparatesWhiteInkFromCutoutWithoutWashingOutTheTrack() {
         val level = mutableFloatStateOf(0.2f)
         val reduced = mutableStateOf(false)

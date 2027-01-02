@@ -31,6 +31,7 @@ import com.ljyh.mei.ui.component.player.state.PlayerStateContainer
 import com.ljyh.mei.ui.component.sheet.BottomSheet
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.ui.component.sheet.isUsable
+import com.ljyh.mei.ui.component.sheet.rememberWidePlayerTransitionBackdrop
 import com.ljyh.mei.ui.component.utils.rememberDeviceInfo
 import io.github.neoruaa.glasmio.glass.LocalBlurBackdrop
 import io.github.neoruaa.glasmio.glass.LocalGlassBackdrop
@@ -62,9 +63,15 @@ internal fun AppleMusicLandscapePlayer(
     val tablet = rememberDeviceInfo().usesTabletLayout
     val sheetPresentation = rememberPlayerSheetPresentation(state)
     val playerVisible = sheetPresentation.isContentVisible
-    val queueBackdrop = rememberRasterizedBackdrop(playerBackgroundBackdrop, enabled = playerVisible)
-
     val sheetLayers = LocalPlayerSheet.current
+    val movingBackground = if (sheetLayers?.isTransitioning == true) {
+        rememberWidePlayerTransitionBackdrop { sheetLayers.pageBounds.topLeft }
+    } else null
+    val queueBackdrop = rememberRasterizedBackdrop(
+        movingBackground ?: playerBackgroundBackdrop,
+        enabled = playerVisible,
+    )
+
     val expandPlayer: () -> Unit = { sheetLayers?.expand() }
     val scope = rememberCoroutineScope()
     var pendingExpansion by remember { mutableStateOf<Job?>(null) }
@@ -120,6 +127,7 @@ internal fun AppleMusicLandscapePlayer(
         collapsedDragHeight = if (LocalMiniPlayerAccessoryLayout.current == null) LandscapeMiniPlayerHeight else MiniPlayerHeight,
         topDragHeight = if (tablet) 96.dp else 0.dp,
         transitionBackdrop = collapsedBackdrop,
+        transitionBackground = movingBackground,
         onDismiss = {
             stateContainer.playerConnection.player.stop()
             stateContainer.playerConnection.player.clearMediaItems()

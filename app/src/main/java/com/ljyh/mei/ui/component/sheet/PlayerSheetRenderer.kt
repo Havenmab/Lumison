@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -96,6 +97,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.neoruaa.glasmio.glass.render.Backdrop
+import io.github.neoruaa.glasmio.glass.render.backdrops.LayerBackdrop
+import io.github.neoruaa.glasmio.glass.render.backdrops.layerBackdrop
+import io.github.neoruaa.glasmio.glass.render.backdrops.rememberLayerBackdrop
+import io.github.neoruaa.glasmio.glass.trackBackdropPosition
 import com.kyant.capsule.ContinuousRoundedRectangle
 import com.kyant.capsule.Continuity
 import com.kyant.capsule.continuities.G1Continuity
@@ -837,6 +842,19 @@ private fun Modifier.clipPlayerBackground(
     }
 }
 
+// Wide content is recorded at the origin and translated only on replay. Undo that
+// translation in the capture so even the topmost tablet controls sample inside the sheet.
+@Composable
+internal fun rememberWidePlayerTransitionBackdrop(pageOrigin: () -> Offset): LayerBackdrop =
+    rememberLayerBackdrop {
+        val origin = pageOrigin()
+        translate(-origin.x, -origin.y) { this@rememberLayerBackdrop.drawContent() }
+    }
+
+// Record the moving glass and the fading mesh as one display list, without any controls.
+internal fun Modifier.capturePlayerBackground(backdrop: LayerBackdrop?): Modifier =
+    if (backdrop == null) this else layerBackdrop(backdrop).trackBackdropPosition(backdrop).graphicsLayer()
+
 @Composable
 fun BottomSheet(
     state: GlasmioBottomSheetState,
@@ -845,6 +863,7 @@ fun BottomSheet(
     collapsedDragHeight: Dp = 0.dp,
     topDragHeight: Dp = 0.dp,
     transitionBackdrop: Backdrop,
+    transitionBackground: LayerBackdrop? = null,
     onDismiss: (() -> Unit)? = null,
     onHorizontalSwipe: ((HorizontalSwipeDirection) -> Unit)? = null,
     backgroundContent: @Composable BoxScope.() -> Unit = {},
@@ -923,26 +942,28 @@ fun BottomSheet(
                 collapsedContent(Modifier.sheetGestures(state, layers, onHorizontalSwipe))
             }
         }
-        // Keep the live glass through the portrait handoff, including the release spring.
-        if (!portraitTransition && (active || collapsed) && transitionGeometryReady) {
-            PlayerTransitionGlass(
-                layers = layers,
-                renderer = transitionGlassRenderer,
-                expandedCornerRadius = expandedCornerRadius,
-                active = active,
-            )
-        }
-        // Place both endpoints before takeover so the first drag does not own their
-        // initial layout and display-list preparation. Hidden mesh frames stay stopped.
-        Box(
-            Modifier.fillMaxSize()
-                .graphicsLayer {
-                    alpha = if (active || expanded) 1f else 0f
-                }
-                .clipPlayerBackground(layers, expandedCornerRadius)
-                .clearAndSetSemantics { },
-        ) {
-            backgroundContent()
+        Box(Modifier.fillMaxSize().capturePlayerBackground(transitionBackground)) {
+            // Keep the live glass through the portrait handoff, including the release spring.
+            if (!portraitTransition && (active || collapsed) && transitionGeometryReady) {
+                PlayerTransitionGlass(
+                    layers = layers,
+                    renderer = transitionGlassRenderer,
+                    expandedCornerRadius = expandedCornerRadius,
+                    active = active,
+                )
+            }
+            // Place both endpoints before takeover so the first drag does not own their
+            // initial layout and display-list preparation. Hidden mesh frames stay stopped.
+            Box(
+                Modifier.fillMaxSize()
+                    .graphicsLayer {
+                        alpha = if (active || expanded) 1f else 0f
+                    }
+                    .clipPlayerBackground(layers, expandedCornerRadius)
+                    .clearAndSetSemantics { },
+            ) {
+                backgroundContent()
+            }
         }
         run {
             val visible = active || expanded
