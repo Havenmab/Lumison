@@ -191,12 +191,12 @@ private fun Modifier.playlistBadgeLayerBounds(endOutset: Dp): Modifier = layout 
 }
 
 /**
- * Map the player's active mode to the queue badge glyph. Shuffle wins when shuffle and repeat
- * are both on, matching PlayerConnection's shuffle-first UI mapping; repeat off has no badge.
+ * Map the player's active mode to the queue badge glyph. Single-track repeat wins over shuffle,
+ * then shuffle wins over repeat-all; repeat off has no badge.
  */
 internal fun playlistModeBadgeSymbol(shuffleEnabled: Boolean, repeatMode: Int): String? = when {
-    shuffleEnabled -> "shuffle"
     repeatMode == Player.REPEAT_MODE_ONE -> "repeat.1"
+    shuffleEnabled -> "shuffle"
     repeatMode == Player.REPEAT_MODE_ALL -> "repeat"
     else -> null
 }

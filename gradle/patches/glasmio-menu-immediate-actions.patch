@@ -1,0 +1,21 @@
+diff --git a/glasmio-ui/src/main/java/io/github/neoruaa/glasmio/ui/IosCascadingMenu.kt b/glasmio-ui/src/main/java/io/github/neoruaa/glasmio/ui/IosCascadingMenu.kt
+index 887f45f..c3b16b6 100644
+--- a/glasmio-ui/src/main/java/io/github/neoruaa/glasmio/ui/IosCascadingMenu.kt
++++ b/glasmio-ui/src/main/java/io/github/neoruaa/glasmio/ui/IosCascadingMenu.kt
+@@ -204,6 +204,7 @@ fun GlasmioCascadingMenu(
+     viewportBounds: Rect? = null,
+     itemHeight: Dp = DefaultMenuItemHeight,
+     separatorHeight: Dp = MenuSeparatorHeight,
++    executeItemActionsImmediately: Boolean = false,
+ ) {
+     var open by remember { mutableStateOf(true) }
+     var submenu by remember { mutableStateOf<OpenSubmenu?>(null) }
+@@ -355,7 +356,7 @@ fun GlasmioCascadingMenu(
+ 
+     fun close(action: (() -> Unit)? = null) {
+         if (!open) return
+-        pendingAction = action
++        if (executeItemActionsImmediately) action?.invoke() else pendingAction = action
+         childExpanded = false
+         open = false
+     }

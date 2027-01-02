@@ -54,6 +54,7 @@ if (providers.gradleProperty("glasmio.source").orNull == "true") {
         file("gradle/patches/glasmio-settings-rows.patch"),
         file("gradle/patches/glasmio-horizontal-toolbar.patch"),
         file("gradle/patches/glasmio-horizontal-accessory.patch"),
+        file("gradle/patches/glasmio-menu-immediate-actions.patch"),
     )
     val patchedSource = file(".gradle/glasmio-player-menu/source")
     val sourceStamp = patchedSource.resolveSibling("inputs")

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -102,11 +103,11 @@ internal val KARAOKE_DRAG_WIDTH = LYRIC_TOOL_BUTTON_SIZE * KARAOKE_PRESS_SCALE
 private val KARAOKE_SLIDER_HEIGHT = LYRIC_TOOL_BUTTON_SIZE * 2.5f
 private val KARAOKE_DRAG_HEIGHT = KARAOKE_SLIDER_HEIGHT * KARAOKE_PRESS_SCALE
 private val ANNOTATION_ICON_SIZE = 28.dp
-private val AnnotationMenuGap = 8.dp
+private val AnnotationMenuGap = 0.dp
 // Two rows (44dp each) plus the menu's 20dp vertical content padding.
 private val AnnotationMenuEstimatedHeight = 108.dp
 private val LyricMenuIconSize = 20.dp
-private const val INACTIVE_TOOL_GLYPH_ALPHA = 0.55f
+private const val INACTIVE_TOOL_GLYPH_ALPHA = 0.84f
 // The karaoke slider's level indicator is a translucent white overlay over the dark glass
 // capsule; keep it subtle so the expanded slider never reads as a white slab.
 private const val KARAOKE_TRACK_ALPHA = 0.14f
@@ -165,9 +166,7 @@ private fun PlayerLyricAnnotationButton(
     DisposableEffect(Unit) {
         onDispose { currentOnMenuOpenChanged(false) }
     }
-    // Glasmio aligns an upward menu bottom to the anchor bottom; clipping the viewport to the
-    // anchor top with a gap both forces the upward direction and keeps the menu clear of the
-    // button. Freeze it for this open session so the morph does not move the popup.
+    // Keep the upward menu's lower edge at the anchor so it opens directly from the button.
     val viewportBounds = remember(
         expanded, menuOpensDownward, window.width, gapPx, menuHeightPx, safeTopPx,
     ) {
@@ -181,20 +180,10 @@ private fun PlayerLyricAnnotationButton(
             }
         }
     }
-    // The active button is white prominent glass with a true cutout glyph: the glass and the
-    // DstOut glyph share one offscreen layer, so the glyph erases the glass and lets the player
-    // backdrop show through. The icon is hidden while the menu owns the anchor so the source
-    // morph does not carry a duplicated glyph.
+    // Keep the glass in its own layer. The active white tint and cutout share a second layer,
+    // which lets the icon reveal the glass beneath it without punching through to the artwork.
     Box(
-        modifier = Modifier
-            .size(LYRIC_TOOL_BUTTON_SIZE)
-            .then(
-                if (active) {
-                    Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                } else {
-                    Modifier
-                },
-            ),
+        modifier = Modifier.size(LYRIC_TOOL_BUTTON_SIZE),
         contentAlignment = Alignment.Center,
     ) {
         GlasmioIconButton(
@@ -206,8 +195,7 @@ private fun PlayerLyricAnnotationButton(
                     if (active) contentDescription = description
                 },
             backdrop = backdrop,
-            emphasis = if (active) GlassEmphasis.Prominent else GlassEmphasis.Regular,
-            navigationSurfaceColor = if (active) Color.White else null,
+            emphasis = GlassEmphasis.Regular,
             size = LYRIC_TOOL_BUTTON_SIZE,
         ) {
             if (!active) {
@@ -221,19 +209,25 @@ private fun PlayerLyricAnnotationButton(
             }
         }
         if (active && !expanded) {
-            SfIcon(
-                systemName = "translate",
-                contentDescription = null,
+            Box(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .graphicsLayer {
-                        blendMode = BlendMode.DstOut
-                        compositingStrategy = CompositingStrategy.Offscreen
-                    },
-                tint = Color.White,
-                size = ANNOTATION_ICON_SIZE,
-                weight = TRANSLATE_ICON_WEIGHT,
-            )
+                    .size(LYRIC_TOOL_BUTTON_SIZE)
+                    .clip(CircleShape)
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(Modifier.matchParentSize()) {
+                    drawCircle(Color.White.copy(alpha = 0.48f))
+                }
+                SfIcon(
+                    systemName = "translate",
+                    contentDescription = null,
+                    modifier = Modifier.graphicsLayer { blendMode = BlendMode.DstOut },
+                    tint = Color.White,
+                    size = ANNOTATION_ICON_SIZE,
+                    weight = TRANSLATE_ICON_WEIGHT,
+                )
+            }
         }
     }
     if (expanded) {
@@ -297,6 +291,7 @@ private fun PlayerLyricAnnotationButton(
             // Modifier.glasmioMenuAnchor above, so the menu transfers the button's glass.
             morphFromAnchor = true,
             viewportBounds = viewportBounds,
+            executeItemActionsImmediately = true,
         )
     }
 }
