@@ -128,6 +128,8 @@ import com.ljyh.mei.sing.KaraokeLevelKey
 import com.ljyh.mei.utils.rememberPreference
 import com.ljyh.mei.ui.component.player.component.PlayerLyricTools
 import com.ljyh.mei.ui.component.player.component.playerAdditiveLayer
+import com.ljyh.mei.ui.component.player.component.rememberPlayerControlsInteractionState
+import com.ljyh.mei.ui.component.player.component.trackPlayerControlsInteraction
 import com.ljyh.mei.ui.component.player.overlay.PlayerOverlayHandler
 import com.ljyh.mei.ui.component.player.state.PlayerStateContainer
 import com.ljyh.mei.ui.component.sheet.BottomSheet
@@ -170,6 +172,8 @@ internal fun AppleMusicPlayer(
     val lyricsAvailable = rememberLyricsAvailable(stateContainer.playerConnection)
     val showLyrics = page == AppleMusicPlayerPage.Lyrics
     var lyricToolsInteracting by remember { mutableStateOf(false) }
+    // Touching any control blocks auto-hide mid-gesture and restarts its delay on release.
+    val controlsInteraction = rememberPlayerControlsInteractionState()
     // A track the source says has no lyrics closes the page on its own.
     LaunchedEffect(lyricsAvailable) {
         if (!lyricsAvailable && page == AppleMusicPlayerPage.Lyrics) page = AppleMusicPlayerPage.Artwork
@@ -772,6 +776,8 @@ internal fun AppleMusicPlayer(
                                         stateContainer.qualityMenuVisible ||
                                             lyricToolsInteracting ||
                                             overlayHandler.currentOverlayValue != OverlayState.None,
+                                    controlsAutoHideInteractionActive = controlsInteraction.active,
+                                    controlsAutoHideInteractionRevision = controlsInteraction.revision,
                                 )
                             },
                         )
@@ -921,7 +927,10 @@ internal fun AppleMusicPlayer(
                         DisposableEffect(Unit) {
                             onDispose { progressTrackTopInRoot = null }
                         }
-                        Column(Modifier.playerContentFade(controlsAlpha)) {
+                        Column(
+                            Modifier.playerContentFade(controlsAlpha)
+                                .trackPlayerControlsInteraction(controlsInteraction),
+                        ) {
                             if (showLyrics) {
                                 // 唱歌按钮就是开关与档位：写进偏好，音频处理器按快照生效。
                                 val karaokeEnabledPreference = rememberPreference(KaraokeEnabledKey, false)

@@ -97,6 +97,8 @@ fun LyricScreen(
     controlsTapContainer: () -> LayoutCoordinates? = { null },
     controlsHeightPx: Float = 0f,
     controlsAutoHideBlocked: Boolean = false,
+    controlsAutoHideInteractionActive: Boolean = false,
+    controlsAutoHideInteractionRevision: Long = 0L,
     seekPreviewMs: Long? = null,
     bottomObstructionPx: Float = 0f,
     focusCenterPx: Float? = null,
@@ -144,7 +146,9 @@ fun LyricScreen(
 
     if (onToggleControls != null) {
         PlayerLyricsControlsAutoHide(
-            controlsVisible, expanded, active, isPlaying, controlsAutoHideBlocked,
+            controlsVisible, expanded, active, isPlaying,
+            blocked = controlsAutoHideBlocked || controlsAutoHideInteractionActive,
+            interactionRevision = controlsAutoHideInteractionRevision,
             onHide = { onToggleControls(false) },
         )
     }
@@ -381,9 +385,10 @@ internal fun PlayerLyricsControlsAutoHide(
     active: Boolean,
     isPlaying: Boolean,
     blocked: Boolean,
+    interactionRevision: Long = 0L,
     onHide: () -> Unit,
 ) {
-    LifecycleStartedEffect(controlsVisible, expanded, active, isPlaying, blocked) {
+    LifecycleStartedEffect(controlsVisible, expanded, active, isPlaying, blocked, interactionRevision) {
         if (controlsVisible && expanded && active && isPlaying && !blocked) {
             delay(5_000)
             onHide()

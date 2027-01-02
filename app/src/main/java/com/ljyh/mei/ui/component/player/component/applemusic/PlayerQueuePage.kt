@@ -136,6 +136,8 @@ import com.kyant.capsule.ContinuousRoundedRectangle
 import com.kyant.shapes.Capsule
 import com.ljyh.mei.R
 import com.ljyh.mei.constants.AutoMixEnabledKey
+import com.ljyh.mei.constants.AutoMixMode
+import com.ljyh.mei.constants.AutoMixModeKey
 import com.ljyh.mei.constants.LoopPlaybackKey
 import com.ljyh.mei.constants.AudioOutputMode
 import com.ljyh.mei.constants.AudioOutputModeKey
@@ -660,6 +662,7 @@ fun PlayerQueuePage(
     val queueAutoplayEnabled by playerConnection.service.queueManager.queueAutoplayEnabled.collectAsStateWithLifecycle()
     val autoplayIds by playerConnection.service.queueManager.queueAutoplayEntryIds.collectAsStateWithLifecycle()
     val (autoMixEnabled, setAutoMixEnabled) = rememberPreference(AutoMixEnabledKey, false)
+    val (autoMixMode, _) = rememberEnumPreference(AutoMixModeKey, AutoMixMode.Smart)
     // USB bit-perfect output bypasses the mixer, so there is nothing to crossfade into.
     val (audioOutputMode, _) = rememberEnumPreference(AudioOutputModeKey, AudioOutputMode.AudioTrack)
     val autoMixAvailable = audioOutputMode != AudioOutputMode.UsbBitPerfect
@@ -1231,7 +1234,7 @@ fun PlayerQueuePage(
             )
             QueueModeButton(
                 indication = indication,
-                systemName = "circlebadge.2",
+                transitionMode = autoMixMode,
                 label = stringResource(R.string.automix),
                 selected = autoMixEnabled && autoMixAvailable,
                 enabled = autoMixAvailable,
@@ -1278,7 +1281,7 @@ fun PlayerQueuePage(
                 onClick = { playerConnection.service.queueManager.setQueueAutoplayEnabled(!queueAutoplayEnabled) },
             )
             QueueModeButton(
-                systemName = "circlebadge.2", label = stringResource(R.string.automix),
+                transitionMode = autoMixMode, label = stringResource(R.string.automix),
                 selected = autoMixEnabled && autoMixAvailable, modifier = Modifier.width(buttonWidth),
                 enabled = autoMixAvailable,
                 indication = indication,
@@ -2202,13 +2205,14 @@ private class QueueViewportFadeNode(
 
 @Composable
 private fun QueueModeButton(
-    systemName: String,
     label: String,
     selected: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     indication: Indication? = LocalIndication.current,
-    onClick: () -> Unit,
+    systemName: String? = null,
+    transitionMode: AutoMixMode? = null,
 ) {
     GlasmioTooltip(text = label, modifier = modifier) {
         Box(
@@ -2228,17 +2232,28 @@ private fun QueueModeButton(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            SfIcon(
-                systemName = systemName,
-                contentDescription = label,
-                tint = if (selected) Color.White else Color.White.copy(alpha = if (enabled) 0.8f else 0.3f),
-                size = 22.dp,
-                weight = FontWeight.Medium,
-                modifier = if (selected) Modifier.graphicsLayer {
-                    blendMode = BlendMode.DstOut
-                    compositingStrategy = CompositingStrategy.Offscreen
-                } else Modifier,
-            )
+            val tint = if (selected) Color.White else Color.White.copy(alpha = if (enabled) 0.8f else 0.3f)
+            val cutoutModifier = if (selected) Modifier.graphicsLayer {
+                blendMode = BlendMode.DstOut
+                compositingStrategy = CompositingStrategy.Offscreen
+            } else Modifier
+            if (transitionMode != null) {
+                QueueTransitionIcon(
+                    mode = transitionMode,
+                    tint = tint,
+                    description = label,
+                    modifier = cutoutModifier,
+                )
+            } else {
+                SfIcon(
+                    systemName = checkNotNull(systemName) { "QueueModeButton needs systemName or transitionMode" },
+                    contentDescription = label,
+                    tint = tint,
+                    size = 22.dp,
+                    weight = FontWeight.Medium,
+                    modifier = cutoutModifier,
+                )
+            }
         }
     }
 }

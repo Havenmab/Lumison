@@ -52,6 +52,8 @@ import com.ljyh.mei.ui.component.player.component.PlayerControls
 import com.ljyh.mei.ui.component.player.component.PlayerLyricTools
 import com.ljyh.mei.ui.component.player.component.PlayerProgressSection
 import com.ljyh.mei.ui.component.player.component.SystemVolumeSlider
+import com.ljyh.mei.ui.component.player.component.rememberPlayerControlsInteractionState
+import com.ljyh.mei.ui.component.player.component.trackPlayerControlsInteraction
 import com.ljyh.mei.ui.component.player.overlay.PlayerOverlayHandler
 import com.ljyh.mei.ui.component.player.state.PlayerStateContainer
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
@@ -92,6 +94,7 @@ internal fun NarrowLandscapePlayer(
     val showLyrics = page == AppleMusicPlayerPage.Lyrics
     val showQueue = page == AppleMusicPlayerPage.Queue
     var lyricToolsInteracting by remember { mutableStateOf(false) }
+    val controlsInteraction = rememberPlayerControlsInteractionState()
     LaunchedEffect(page) { state.controlsVisible = true }
     val queueSelected by state.queueSelected
     val entry = animateFloatAsState(
@@ -320,6 +323,8 @@ internal fun NarrowLandscapePlayer(
                                 state.qualityMenuVisible ||
                                     lyricToolsInteracting ||
                                     overlay.currentOverlayValue != OverlayState.None,
+                            controlsAutoHideInteractionActive = controlsInteraction.active,
+                            controlsAutoHideInteractionRevision = controlsInteraction.revision,
                             seekPreviewMs = state.seekPreviewMs,
                             // 容器高度已经扣掉底部控件，这里不需要再让出遮挡。
                             bottomObstructionPx = 0f,
@@ -388,6 +393,7 @@ internal fun NarrowLandscapePlayer(
                             val toolsBottom = toolbarCenter - toolCenterLiftPx + toolRadiusPx
                             IntOffset(0, (toolsBottom - heightPx).roundToInt())
                         }
+                        .trackPlayerControlsInteraction(controlsInteraction)
                         .narrowPlayerLayer(opacity = { toolbarVisibility.value }, enabled = active && controlsShown),
                 ) {
                     PlayerLyricTools(
@@ -408,6 +414,7 @@ internal fun NarrowLandscapePlayer(
                     IntOffset(0, (heightPx - obstruction()).roundToInt())
                 }
                 .onSizeChanged { toolbarHeightPx = it.height }
+                .trackPlayerControlsInteraction(controlsInteraction)
                 .narrowPlayerLayer(opacity = { toolbarVisibility.value }, enabled = active && controlsShown)) {
                 PlayerActionToolbar(
                     modifier = Modifier.playerAdditiveBlend(),

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -77,6 +78,7 @@ import com.ljyh.mei.sing.KaraokeSettings
 import com.ljyh.mei.ui.component.sheet.LocalPlayerSheet
 import com.ljyh.mei.utils.rememberPreference
 import io.github.neoruaa.glasmio.core.LocalGlassColors
+import io.github.neoruaa.glasmio.core.defaultGlassColors
 import io.github.neoruaa.glasmio.core.glasmioSafeDrawing
 import io.github.neoruaa.glasmio.glass.GlassEmphasis
 import io.github.neoruaa.glasmio.glass.GlassSurface
@@ -104,10 +106,11 @@ private val AnnotationMenuGap = 8.dp
 // Two rows (44dp each) plus the menu's 20dp vertical content padding.
 private val AnnotationMenuEstimatedHeight = 108.dp
 private val LyricMenuIconSize = 20.dp
-// The active tool shows a dark glyph on the white prominent glass; this approximates the
-// cutout glyph of the reference while still rendering a real glyph over the glass material.
-private const val ACTIVE_TOOL_ICON_ALPHA = 0.72f
 private const val INACTIVE_TOOL_GLYPH_ALPHA = 0.55f
+// The karaoke slider's level indicator is a translucent white overlay over the dark glass
+// capsule; keep it subtle so the expanded slider never reads as a white slab.
+private const val KARAOKE_TRACK_ALPHA = 0.14f
+private const val KARAOKE_LEVEL_FILL_ALPHA = 0.42f
 // One step lighter than the previous FontWeight.Black (SF Heavy / W800).
 private val TRANSLATE_ICON_WEIGHT = FontWeight.ExtraBold
 // One step heavier than GlasmioMenuItem's default Normal symbol weight.
@@ -178,27 +181,60 @@ private fun PlayerLyricAnnotationButton(
             }
         }
     }
-    GlasmioIconButton(
-        onClick = openMenu,
+    // The active button is white prominent glass with a true cutout glyph: the glass and the
+    // DstOut glyph share one offscreen layer, so the glyph erases the glass and lets the player
+    // backdrop show through. The icon is hidden while the menu owns the anchor so the source
+    // morph does not carry a duplicated glyph.
+    Box(
         modifier = Modifier
-            .glasmioMenuAnchor(menuAnchor, onOpenMenu = openMenu)
-            .semantics { selected = active },
-        backdrop = backdrop,
-        emphasis = if (active) GlassEmphasis.Prominent else GlassEmphasis.Regular,
-        navigationSurfaceColor = if (active) Color.White else null,
-        size = LYRIC_TOOL_BUTTON_SIZE,
+            .size(LYRIC_TOOL_BUTTON_SIZE)
+            .then(
+                if (active) {
+                    Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        SfIcon(
-            systemName = "translate",
-            contentDescription = description,
-            tint = if (active) {
-                Color.Black.copy(alpha = ACTIVE_TOOL_ICON_ALPHA)
-            } else {
-                Color.White.copy(alpha = INACTIVE_TOOL_GLYPH_ALPHA)
-            },
-            size = ANNOTATION_ICON_SIZE,
-            weight = TRANSLATE_ICON_WEIGHT,
-        )
+        GlasmioIconButton(
+            onClick = openMenu,
+            modifier = Modifier
+                .glasmioMenuAnchor(menuAnchor, onOpenMenu = openMenu)
+                .semantics {
+                    selected = active
+                    if (active) contentDescription = description
+                },
+            backdrop = backdrop,
+            emphasis = if (active) GlassEmphasis.Prominent else GlassEmphasis.Regular,
+            navigationSurfaceColor = if (active) Color.White else null,
+            size = LYRIC_TOOL_BUTTON_SIZE,
+        ) {
+            if (!active) {
+                SfIcon(
+                    systemName = "translate",
+                    contentDescription = description,
+                    tint = Color.White.copy(alpha = INACTIVE_TOOL_GLYPH_ALPHA),
+                    size = ANNOTATION_ICON_SIZE,
+                    weight = TRANSLATE_ICON_WEIGHT,
+                )
+            }
+        }
+        if (active && !expanded) {
+            SfIcon(
+                systemName = "translate",
+                contentDescription = null,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .graphicsLayer {
+                        blendMode = BlendMode.DstOut
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    },
+                tint = Color.White,
+                size = ANNOTATION_ICON_SIZE,
+                weight = TRANSLATE_ICON_WEIGHT,
+            )
+        }
     }
     if (expanded) {
         GlasmioCascadingMenu(
@@ -257,7 +293,9 @@ private fun PlayerLyricAnnotationButton(
             centerHorizontally = centerMenuHorizontally,
             expandFromAnchor = Alignment.CenterHorizontally,
             forceBelowAnchor = menuOpensDownward,
-            morphFromAnchor = false,
+            // Native liquid morph from the glass anchor: the state is attached through
+            // Modifier.glasmioMenuAnchor above, so the menu transfers the button's glass.
+            morphFromAnchor = true,
             viewportBounds = viewportBounds,
         )
     }
@@ -334,6 +372,7 @@ private fun PlayerKaraokeButton(
     resumeLevel: Float,
     onValueChange: (Float) -> Unit,
     onLevelPreview: (Float) -> Unit,
+    onTouchChanged: (Boolean) -> Unit,
     growDownward: Boolean,
     backdrop: Backdrop,
 ) {
@@ -384,6 +423,7 @@ private fun PlayerKaraokeButton(
     val currentResumeLevel by rememberUpdatedState(resumeLevel)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnLevelPreview by rememberUpdatedState(onLevelPreview)
+    val currentOnTouchChanged by rememberUpdatedState(onTouchChanged)
     val label = stringResource(R.string.player_karaoke)
     val fraction = expansion.coerceIn(0f, 1f)
     val press = pressProgress.coerceIn(0f, 1f)
@@ -430,6 +470,9 @@ private fun PlayerKaraokeButton(
                     var dragging = false
                     var displacement = Offset.Zero
                     try {
+                        // A finger resting on the slider (collapsed or expanded) keeps the
+                        // controls on screen; releasing an expanded slider unblocks auto-hide.
+                        currentOnTouchChanged(true)
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -463,6 +506,7 @@ private fun PlayerKaraokeButton(
                             stretch = (excess / stretchDistance).coerceIn(-1f, 1f)
                         }
                     } finally {
+                        currentOnTouchChanged(false)
                         if (dragging) sheet?.lyricsGestureActive = false
                         holding = false
                         pressed = false
@@ -490,11 +534,11 @@ private fun PlayerKaraokeButton(
                         .clip(Capsule())
                         .drawWithCache {
                             val fillTop = size.height * (1f - animatedLevel.value)
-                            // Keep the previous on-screen weight of the level track and fill:
-                            // the old additive layer halved these alphas through its alpha layer.
-                            val trackColor = Color.White.copy(alpha = 0.18f)
+                            // Translucent white level overlay on the dark glass capsule.
+                            val trackColor = Color.White.copy(alpha = KARAOKE_TRACK_ALPHA)
                             val fillColor = Color.White.copy(
-                                alpha = 0.18f + fraction * (PLAYER_ACTION_OPACITY - 0.18f),
+                                alpha = KARAOKE_TRACK_ALPHA +
+                                    fraction * (KARAOKE_LEVEL_FILL_ALPHA - KARAOKE_TRACK_ALPHA),
                             )
                             onDrawBehind {
                                 if (fillTop <= 0f) {
@@ -579,15 +623,24 @@ internal fun PlayerLyricTools(
     val translation = rememberPreference(LyricTranslationEnabledKey, true)
     val romanization = rememberPreference(LyricRomanizationEnabledKey, true)
     var menuOpen by remember { mutableStateOf(false) }
+    var karaokeTouching by remember { mutableStateOf(false) }
+    // Read the interaction state in composition so the parent recomposes and updates its
+    // auto-hide blocker when it changes. The open annotation menu and a finger resting on the
+    // karaoke slider block auto-hide; an expanded slider left alone after release does not.
+    val interacting = menuOpen || karaokeTouching
     val currentOnInteractionChanged by rememberUpdatedState(onInteractionChanged)
-    // Only the annotation menu blocks the controls' auto-hide; an expanded karaoke slider does not.
-    SideEffect { currentOnInteractionChanged(menuOpen) }
+    SideEffect { currentOnInteractionChanged(interacting) }
     DisposableEffect(Unit) {
         onDispose { currentOnInteractionChanged(false) }
     }
     // The host supplies a backdrop without the lyric tools' own layer (portrait wraps this
     // composition with a background-only rasterized backdrop; landscape already does).
     val glassBackdrop = LocalGlassBackdrop.current
+    // The player UI is always dark over artwork and lyrics, independent of the app theme. The
+    // tools and their popup menu resolve the dark glass palette so glass stays transparent with
+    // a dark rim instead of turning into the light theme's opaque grey/white fills. Kept stable
+    // across dynamic-accent animations because the tools never tint with the accent.
+    val playerGlassColors = remember { defaultGlassColors(isDark = true) }
 
     val annotationButton: @Composable () -> Unit = {
         PlayerLyricAnnotationButton(
@@ -609,29 +662,32 @@ internal fun PlayerLyricTools(
             resumeLevel = karaokeResumeLevel,
             onValueChange = onKaraokeLevelChange,
             onLevelPreview = onKaraokeLevelPreview,
+            onTouchChanged = { karaokeTouching = it },
             growDownward = vertical,
             backdrop = glassBackdrop,
         )
     }
-    if (vertical) {
-        Column(
-            modifier = modifier,
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            karaokeButton()
-            annotationButton()
-        }
-    } else {
-        Box(modifier) {
-            Box(Modifier.align(Alignment.BottomStart)) {
-                annotationButton()
-            }
-            Box(
-                modifier = Modifier.align(Alignment.BottomEnd).width(KARAOKE_DRAG_WIDTH),
-                contentAlignment = Alignment.BottomCenter,
+    CompositionLocalProvider(LocalGlassColors provides playerGlassColors) {
+        if (vertical) {
+            Column(
+                modifier = modifier,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 karaokeButton()
+                annotationButton()
+            }
+        } else {
+            Box(modifier) {
+                Box(Modifier.align(Alignment.BottomStart)) {
+                    annotationButton()
+                }
+                Box(
+                    modifier = Modifier.align(Alignment.BottomEnd).width(KARAOKE_DRAG_WIDTH),
+                    contentAlignment = Alignment.BottomCenter,
+                ) {
+                    karaokeButton()
+                }
             }
         }
     }
