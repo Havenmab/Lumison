@@ -1,0 +1,115 @@
+package com.ljyh.mei.ui.component.player.component
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.unit.dp
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.kyant.shapes.Capsule
+import io.github.neoruaa.glasmio.core.GlassAppearance
+import io.github.neoruaa.glasmio.core.LocalGlassAppearance
+import io.github.neoruaa.glasmio.glass.render.backdrops.rememberCanvasBackdrop
+import io.github.neoruaa.glasmio.glass.render.isRuntimeShaderSupported
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class LyricToolForegroundTest {
+    @get:Rule val compose = createComposeRule()
+
+    // Distinct colors make it possible to detect a cutout that also erases the glass.
+    private val artwork = Color(0xFF6B578F)
+    private val glass = Color(0xFF806AA9)
+
+    private fun assertColor(expected: Color, actual: Color) {
+        assertEquals(expected.red, actual.red, 0.02f)
+        assertEquals(expected.green, actual.green, 0.02f)
+        assertEquals(expected.blue, actual.blue, 0.02f)
+    }
+
+    @Test
+    fun translationKeepsTheArtworkTintAndRevealsGlassInsideTheGlyph() {
+        assumeTrue(isRuntimeShaderSupported())
+        val background = mutableStateOf(artwork)
+        compose.setContent {
+            Box(Modifier.size(36.dp).background(glass).testTag("translation")) {
+                LyricToolForeground(rememberCanvasBackdrop(background.value), CircleShape, activation = 1f) {
+                    Spacer(Modifier.size(10.dp).background(Color.White))
+                }
+            }
+        }
+        val node = compose.onNodeWithTag("translation")
+        val purple = node.captureToImage().toPixelMap()
+        val y = purple.height / 2
+        assertColor(glass, purple[purple.width / 2, y])
+        assertColor(glass, purple[0, 0])
+        val fill = purple[purple.width / 4, y]
+        assertColor(Color(0xFFF4E9FE), fill)
+        // The first pixel may be antialiased at the tangent of the circle.
+        assertTrue(purple[0, y].green > 0.80f)
+        assertColor(fill, purple[1, y])
+        compose.runOnIdle { background.value = Color.Gray }
+        val neutral = node.captureToImage().toPixelMap()[purple.width / 4, y]
+        assertEquals(neutral.blue, neutral.green, 0.01f)
+    }
+
+    @Test
+    fun movingLevelSeparatesWhiteInkFromCutoutWithoutWashingOutTheTrack() {
+        val level = mutableFloatStateOf(0.2f)
+        val reduced = mutableStateOf(false)
+        compose.setContent {
+            CompositionLocalProvider(LocalGlassAppearance provides GlassAppearance(reduceTransparency = reduced.value)) {
+                Box(Modifier.size(36.dp, 90.dp).background(glass).testTag("sing")) {
+                    LyricToolForeground(
+                        backdrop = rememberCanvasBackdrop(artwork),
+                        shape = Capsule(),
+                        activation = 1f,
+                        level = level,
+                        alignment = Alignment.BottomCenter,
+                    ) {
+                        // A solid probe crosses the level at the centre of the microphone slot.
+                        Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                            Spacer(Modifier.size(8.dp, 16.dp).background(Color.White))
+                        }
+                    }
+                }
+            }
+        }
+        val node = compose.onNodeWithTag("sing")
+        for (reduceTransparency in listOf(false, true)) {
+            compose.runOnIdle {
+                reduced.value = reduceTransparency
+                level.floatValue = 0.2f
+            }
+            val split = node.captureToImage().toPixelMap()
+            val x = split.width / 2
+            val y = split.height * 3 / 4
+            assertColor(glass, split[split.width / 4, y])
+            assertTrue(split[x, y].green > 0.9f)
+            assertColor(glass, split[x, split.height * 17 / 20])
+            compose.runOnIdle { level.floatValue = 0.5f }
+            val raised = node.captureToImage().toPixelMap()
+            assertColor(glass, raised[x, y])
+            val side = raised.height * 3 / 5
+            assertTrue(raised[0, side].green > 0.85f)
+            assertColor(raised[0, side], raised[raised.width - 1, side])
+        }
+    }
+}

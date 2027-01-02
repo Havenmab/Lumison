@@ -4,56 +4,61 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import io.github.neoruaa.glasmio.core.LocalGlassAppearance
 import io.github.neoruaa.glasmio.glass.render.Backdrop
 import io.github.neoruaa.glasmio.glass.render.GlassColorSpaceShaderFunctions
-import io.github.neoruaa.glasmio.glass.render.drawPlainBackdrop
+import io.github.neoruaa.glasmio.glass.render.drawBackdrop
 import io.github.neoruaa.glasmio.glass.render.effects.blur
 import io.github.neoruaa.glasmio.glass.render.effects.runtimeShaderEffect
+import io.github.neoruaa.glasmio.glass.render.highlight.Highlight
+import io.github.neoruaa.glasmio.glass.render.highlight.HighlightStyle
 import io.github.neoruaa.glasmio.glass.render.isRuntimeShaderSupported
 
 // Adapted from HyperAppleGlass 473100f, src/demo_material_shader.h (Apache-2.0).
-// MiGlass supplies the white mix and gain per control. Keep a bright, softly tinted
-// white over Lumison's dark glass and leave the rim and the cutout to the glass below.
+// Apply the white lift to luminance alone so the MiGlass tint keeps the artwork's hue.
 private const val LyricWhiteShader = GlassColorSpaceShaderFunctions + """
 uniform shader content;
 half4 main(float2 position) {
     float4 sampleColor = content.eval(position);
     float3 rgb = glassWorkingToNativeGamma(sampleColor.rgb / max(sampleColor.a, 0.0001));
-    float3 backdrop = mix(clamp(rgb, 0.0, 1.0), float3(1.0), 0.68);
-    float luma = dot(backdrop, float3(0.2126, 0.7152, 0.0722));
+    float3 backdrop = clamp(rgb, 0.0, 1.0);
+    float3 weights = float3(0.2126, 0.7152, 0.0722);
+    float luma = dot(backdrop, weights);
     float burn = luma - 0.5;
     float ratio = 0.8 * mix(luma, 1.0, 1.587 * burn * burn * burn + 0.5);
     float3 tint = mix(float3(1.0), backdrop, ratio);
-    float mean = dot(tint, float3(1.0 / 3.0));
-    tint = mix(float3(mean), tint, smoothstep(0.0, 0.4, length(backdrop - mean)));
-    tint = mix(tint, float3(1.0), 0.85);
-    float opacity = 0.83 + 0.17 * ratio;
-    return half4(glassNativeGammaToWorking(tint) * opacity, opacity);
+    float lightness = dot(tint, weights);
+    float spread = max(max(tint.r, tint.g), tint.b) - min(min(tint.r, tint.g), tint.b);
+    float3 chroma = (tint - lightness) * min(1.0, 0.12 / max(spread, 0.0001));
+    float3 white = clamp(mix(1.0, lightness, 0.17) + chroma, 0.0, 1.0);
+    return half4(glassNativeGammaToWorking(white), 1.0);
 }
 """
 
-// Retain a visible cutout even when the level falls below the microphone.
-private const val TrackOpacity = 0.30f
+// The glass already draws the exterior shadow. Reapply its directional highlight only
+// to filled pixels, preserving their alpha for the glyph mask.
+private val FillHighlight = Highlight(
+    alpha = 0.55f,
+    style = HighlightStyle.Default(blendMode = BlendMode.SrcAtop),
+)
 
 internal fun lyricFillTop(height: Float, level: Float): Float =
     height * (1f - level.coerceIn(0f, 1f))
 
-/** The glass surface owns the transform. Only its foreground is a DST_OUT destination. */
+/** The glass owns the transform and the rim. Only this foreground participates in the cutout. */
 @Composable
 internal fun BoxScope.LyricToolForeground(
     backdrop: Backdrop,
@@ -67,9 +72,11 @@ internal fun BoxScope.LyricToolForeground(
         val sampleBackdrop = LocalGlassAppearance.current.usesBackdrop && isRuntimeShaderSupported()
         val white = remember(backdrop, shape, sampleBackdrop) {
             if (sampleBackdrop) {
-                Modifier.drawPlainBackdrop(
+                Modifier.drawBackdrop(
                     backdrop = backdrop,
                     shape = { shape },
+                    shadow = null,
+                    highlight = { FillHighlight },
                     samplingScale = { _, _ -> 0.5f },
                     effects = {
                         blur(8.dp.toPx())
@@ -77,34 +84,34 @@ internal fun BoxScope.LyricToolForeground(
                     },
                 )
             } else {
-                Modifier.background(Color.White.copy(alpha = 0.92f), shape)
+                Modifier.background(Color.White, shape)
             }
         }
         Box(
             Modifier.matchParentSize().graphicsLayer {
                 compositingStrategy = CompositingStrategy.Offscreen
-                alpha = activation
+                // Keep the fill opaque for the glyph mask, then fade the whole foreground.
+                alpha = activation * if (sampleBackdrop) 0.985f else 0.92f
             },
             contentAlignment = alignment,
         ) {
             Spacer(
                 Modifier.matchParentSize()
-                    .padding(1.dp)
                     .drawWithContent {
-                        drawContent()
-                        if (level != null) {
-                            // Attenuate the unfilled part of one continuous material. The level
-                            // is read at draw time so a drag never rebuilds the backdrop shader.
-                            drawRect(
-                                color = Color.Black.copy(alpha = 1f - TrackOpacity),
-                                size = Size(size.width, lyricFillTop(size.height, level.value)),
-                                blendMode = BlendMode.DstOut,
-                            )
-                        }
+                        // Clip only the fill. Dragging changes neither the shader nor the glass.
+                        val top = level?.let { lyricFillTop(size.height, it.value) } ?: 0f
+                        clipRect(top = top) { this@drawWithContent.drawContent() }
                     }
                     .then(white),
             )
-            Box(Modifier.playerIconCutout(true)) { glyph() }
+            // XOR cuts out the glyph over opaque fill and paints it white over the empty
+            // track. A single microphone and sparkle mask straddles the moving level.
+            Box(
+                Modifier.graphicsLayer {
+                    compositingStrategy = CompositingStrategy.Offscreen
+                    blendMode = BlendMode.Xor
+                },
+            ) { glyph() }
         }
     }
     if (activation < 1f) {

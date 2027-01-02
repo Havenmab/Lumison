@@ -106,8 +106,7 @@ private val ANNOTATION_ICON_SIZE = 28.dp
 // Two rows (44dp each) plus the menu's 20dp vertical content padding.
 private val AnnotationMenuEstimatedHeight = 108.dp
 private val LyricMenuIconSize = 20.dp
-// One step lighter than the previous FontWeight.Black (SF Heavy / W800).
-private val TRANSLATE_ICON_WEIGHT = FontWeight.ExtraBold
+private val TRANSLATE_ICON_WEIGHT = FontWeight.Bold
 // One step heavier than GlasmioMenuItem's default Normal symbol weight.
 private val LYRIC_MENU_ICON_WEIGHT = FontWeight.Medium
 
