@@ -74,6 +74,13 @@ https://github.com/Nevodev/SFCompose/blob/4e37eea0b40bb5443bf104d2bc637e706b73a8
 The Apache license text is available at:
 https://www.apache.org/licenses/LICENSE-2.0
 
+HyperAppleGlass
+---------------
+The lyric tool foreground adapts the MiGlass tint curve from
+https://github.com/NEORUAA/HyperAppleGlass/blob/473100f41b3217763ce923311b146a211e2dfe2e/src/demo_material_shader.h
+for a translucent AGSL overlay on Glasmio glass. Copyright 2026 Kyant.
+Apache License, Version 2.0 (see licenses/HyperAppleGlass-Apache-2.0.txt).
+
 Lyricon Provider
 ----------------
 The `io.github.proify.lyricon:provider:0.1.70` dependency and its lyric model
