@@ -583,11 +583,10 @@ internal fun PlayerLyricTools(
     // The host supplies a backdrop without the lyric tools' own layer (portrait wraps this
     // composition with a background-only rasterized backdrop; landscape already does).
     val glassBackdrop = LocalGlassBackdrop.current
-    // The player UI is always dark over artwork and lyrics, independent of the app theme. The
-    // tools and their popup menu resolve the dark glass palette so glass stays transparent with
-    // a dark rim instead of turning into the light theme's opaque grey/white fills. Kept stable
-    // across dynamic-accent animations because the tools never tint with the accent.
-    val playerGlassColors = remember { defaultGlassColors(isDark = true) }
+    // Share the app appearance with both buttons and the morphing menu. Ignore animated
+    // artwork accents so their neutral glass palette stays stable between theme changes.
+    val isDark = LocalGlassColors.current.isDark
+    val playerGlassColors = remember(isDark) { defaultGlassColors(isDark = isDark) }
 
     val annotationButton: @Composable () -> Unit = {
         PlayerLyricAnnotationButton(
