@@ -48,8 +48,7 @@ half4 main(float2 position) {
 }
 """
 
-// The glass already draws the exterior shadow. Reapply its directional highlight only
-// to filled pixels, preserving their alpha for the glyph mask.
+// Reapply the directional highlight only to filled pixels, preserving their alpha for the glyph mask.
 private val FillHighlight = Highlight(
     alpha = 0.55f,
     style = HighlightStyle.Default(blendMode = BlendMode.SrcAtop),

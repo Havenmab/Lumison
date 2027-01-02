@@ -44,6 +44,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -81,7 +82,6 @@ import com.ljyh.mei.utils.rememberPreference
 import io.github.neoruaa.glasmio.core.LocalGlassColors
 import io.github.neoruaa.glasmio.core.defaultGlassColors
 import io.github.neoruaa.glasmio.core.glasmioSafeDrawing
-import io.github.neoruaa.glasmio.glass.GlassEmphasis
 import io.github.neoruaa.glasmio.glass.GlassSurface
 import io.github.neoruaa.glasmio.glass.LocalGlassBackdrop
 import io.github.neoruaa.glasmio.glass.NavigationGlassMaterial
@@ -91,7 +91,7 @@ import io.github.neoruaa.glasmio.glass.render.Backdrop
 import io.github.neoruaa.glasmio.icons.SfIcon
 import io.github.neoruaa.glasmio.ui.GlasmioCascadingMenu
 import io.github.neoruaa.glasmio.ui.GlasmioCascadingMenuItem
-import io.github.neoruaa.glasmio.ui.GlasmioIconButton
+import io.github.neoruaa.glasmio.ui.LocalGlasmioSidebarPressReset
 import io.github.zennmn.lyrickt.LyricSong
 import io.github.zennmn.lyrickt.LyricVoice
 import kotlin.math.abs
@@ -103,6 +103,7 @@ internal val KARAOKE_DRAG_WIDTH = LYRIC_TOOL_BUTTON_SIZE * KARAOKE_PRESS_SCALE
 private val KARAOKE_SLIDER_HEIGHT = LYRIC_TOOL_BUTTON_SIZE * 2.5f
 private val KARAOKE_DRAG_HEIGHT = KARAOKE_SLIDER_HEIGHT * KARAOKE_PRESS_SCALE
 private val ANNOTATION_ICON_SIZE = 28.dp
+private val LyricButtonColors = defaultGlassColors(isDark = true)
 // Two rows (44dp each) plus the menu's 20dp vertical content padding.
 private val AnnotationMenuEstimatedHeight = 108.dp
 private val LyricMenuIconSize = 20.dp
@@ -140,6 +141,29 @@ internal fun lyricMenuViewport(
     else -> null
 }
 
+// Clear keeps the dark glass black point and rim lighting without dimming the artwork.
+// Scope the palette to the surface so the menu can resolve its own target appearance.
+@Composable
+internal fun LyricToolGlassSurface(
+    modifier: Modifier,
+    backdrop: Backdrop,
+    shape: Shape,
+    onClick: (() -> Unit)? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    CompositionLocalProvider(LocalGlassColors provides LyricButtonColors) {
+        GlassSurface(
+            modifier = modifier,
+            backdrop = backdrop,
+            shape = shape,
+            material = NavigationGlassMaterial.Clear,
+            pressResetKey = if (onClick != null) LocalGlasmioSidebarPressReset.current else null,
+            onClick = onClick,
+            content = content,
+        )
+    }
+}
+
 @Composable
 private fun PlayerLyricAnnotationButton(
     translationEnabled: Boolean,
@@ -173,17 +197,17 @@ private fun PlayerLyricAnnotationButton(
     }
     // Keep the complete foreground in the button's press transform and menu preview,
     // including while the menu is returning to its source.
-    GlasmioIconButton(
-        onClick = openMenu,
+    LyricToolGlassSurface(
         modifier = Modifier
             .glasmioMenuAnchor(menuAnchor, onOpenMenu = openMenu)
             .semantics {
                 selected = active
                 contentDescription = description
-            },
+            }
+            .size(LYRIC_TOOL_BUTTON_SIZE),
         backdrop = backdrop,
-        emphasis = GlassEmphasis.Regular,
-        size = LYRIC_TOOL_BUTTON_SIZE,
+        shape = CircleShape,
+        onClick = openMenu,
     ) {
         LyricToolForeground(
             backdrop = backdrop,
@@ -199,7 +223,12 @@ private fun PlayerLyricAnnotationButton(
             )
         }
     }
-    if (expanded) {
+    if (!expanded) return
+
+    // Only the popup follows the app appearance. Keep animated artwork accents out of its palette.
+    val isDark = LocalGlassColors.current.isDark
+    val menuColors = remember(isDark) { defaultGlassColors(isDark = isDark) }
+    CompositionLocalProvider(LocalGlassColors provides menuColors) {
         val density = LocalDensity.current
         val window = LocalWindowInfo.current.containerSize
         val safeTop = WindowInsets.glasmioSafeDrawing.getTop(density)
@@ -501,12 +530,10 @@ private fun PlayerKaraokeButton(
     ) {
         // Both siblings follow the same press and stretch bounds. Keep the fill outside
         // GlassSurface's foreground clip so the curved edge gets antialiased only once.
-        GlassSurface(
+        LyricToolGlassSurface(
             modifier = Modifier.matchParentSize(),
             backdrop = backdrop,
             shape = capsule,
-            material = NavigationGlassMaterial.RegularSmall,
-            emphasis = GlassEmphasis.Regular,
         ) {}
         LyricToolForeground(
             backdrop = backdrop,
@@ -583,11 +610,6 @@ internal fun PlayerLyricTools(
     // The host supplies a backdrop without the lyric tools' own layer (portrait wraps this
     // composition with a background-only rasterized backdrop; landscape already does).
     val glassBackdrop = LocalGlassBackdrop.current
-    // Share the app appearance with both buttons and the morphing menu. Ignore animated
-    // artwork accents so their neutral glass palette stays stable between theme changes.
-    val isDark = LocalGlassColors.current.isDark
-    val playerGlassColors = remember(isDark) { defaultGlassColors(isDark = isDark) }
-
     val annotationButton: @Composable () -> Unit = {
         PlayerLyricAnnotationButton(
             translationEnabled = translation.value,
@@ -613,27 +635,25 @@ internal fun PlayerLyricTools(
             backdrop = glassBackdrop,
         )
     }
-    CompositionLocalProvider(LocalGlassColors provides playerGlassColors) {
-        if (vertical) {
-            Column(
-                modifier = modifier,
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                karaokeButton()
+    if (vertical) {
+        Column(
+            modifier = modifier,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            karaokeButton()
+            annotationButton()
+        }
+    } else {
+        Box(modifier) {
+            Box(Modifier.align(Alignment.BottomStart)) {
                 annotationButton()
             }
-        } else {
-            Box(modifier) {
-                Box(Modifier.align(Alignment.BottomStart)) {
-                    annotationButton()
-                }
-                Box(
-                    modifier = Modifier.align(Alignment.BottomEnd).width(KARAOKE_DRAG_WIDTH),
-                    contentAlignment = Alignment.BottomCenter,
-                ) {
-                    karaokeButton()
-                }
+            Box(
+                modifier = Modifier.align(Alignment.BottomEnd).width(KARAOKE_DRAG_WIDTH),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                karaokeButton()
             }
         }
     }

@@ -2,6 +2,7 @@ package com.ljyh.mei.ui.component.player.component
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -21,6 +22,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.kyant.shapes.Capsule
 import io.github.neoruaa.glasmio.core.GlassAppearance
 import io.github.neoruaa.glasmio.core.LocalGlassAppearance
+import io.github.neoruaa.glasmio.core.LocalGlassColors
+import io.github.neoruaa.glasmio.core.defaultGlassColors
 import io.github.neoruaa.glasmio.glass.render.backdrops.rememberCanvasBackdrop
 import io.github.neoruaa.glasmio.glass.render.isRuntimeShaderSupported
 import org.junit.Assert.assertEquals
@@ -42,6 +45,56 @@ class LyricToolForegroundTest {
         assertEquals(expected.red, actual.red, 0.02f)
         assertEquals(expected.green, actual.green, 0.02f)
         assertEquals(expected.blue, actual.blue, 0.02f)
+    }
+
+    @Test
+    fun buttonGlassKeepsTheArtworkColorAndLightnessAcrossThemes() {
+        assumeTrue(isRuntimeShaderSupported())
+        val dark = mutableStateOf(false)
+        val reduced = mutableStateOf(false)
+        val blue = Color(0xFF49626D)
+        val olive = Color(0xFF6F712A)
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalGlassColors provides defaultGlassColors(isDark = dark.value),
+                LocalGlassAppearance provides GlassAppearance(reduceTransparency = reduced.value),
+            ) {
+                Row {
+                    LyricToolGlassSurface(
+                        modifier = Modifier.size(36.dp).background(blue).testTag("translationGlass"),
+                        backdrop = rememberCanvasBackdrop(blue),
+                        shape = CircleShape,
+                        onClick = {},
+                    ) {}
+                    LyricToolGlassSurface(
+                        modifier = Modifier.size(36.dp, 90.dp).background(olive).testTag("singGlass"),
+                        backdrop = rememberCanvasBackdrop(olive),
+                        shape = Capsule(),
+                    ) {}
+                }
+            }
+        }
+        // Sample the bare glass away from the rim, using the two iOS reference backgrounds.
+        fun center(tag: String): Color {
+            val image = compose.onNodeWithTag(tag).captureToImage().toPixelMap()
+            return image[image.width / 2, image.height / 2]
+        }
+        val translation = center("translationGlass")
+        val sing = center("singGlass")
+        assertColor(Color(0xFF627F8C), translation)
+        assertColor(Color(0xFF8B8E3F), sing)
+        compose.runOnIdle { dark.value = true }
+        assertColor(translation, center("translationGlass"))
+        assertColor(sing, center("singGlass"))
+
+        // Reduced transparency uses the dark fallback even with a light host.
+        compose.runOnIdle {
+            dark.value = false
+            reduced.value = true
+        }
+        val solid = defaultGlassColors(isDark = true).container
+        assertColor(solid, center("translationGlass"))
+        assertColor(solid, center("singGlass"))
     }
 
     @Test
